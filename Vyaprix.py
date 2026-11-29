@@ -27,7 +27,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from enum import Enum
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Type
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
 
 # --- Standard Library: Lazy Imports ---
 lazy import csv
@@ -64,7 +64,7 @@ from PySide6.QtWidgets import (
     QColorDialog, QComboBox, QCompleter, QDateEdit, QDialog, QFileDialog, QFormLayout, QFrame, QGraphicsOpacityEffect,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QStackedWidget, QTabWidget,
+    QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTabWidget,
     QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -125,8 +125,8 @@ else:
 # build to that file.
 APP_NAME: str          = "Vyaprix"
 APP_VERSION: str       = "v2.5"
-APP_BUILD_VERSION: str = "2.5.100"
-APP_RELEASE_DATE: str  = "27 November 2026"
+APP_BUILD_VERSION: str = "2.5.107"
+APP_RELEASE_DATE: str  = "29 November 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -403,6 +403,37 @@ QUOTE_BADGE: Dict[str, str] = {
 }
 #: How long a new quotation stays valid unless the person says otherwise (days)
 QUOTE_DEFAULT_VALID_DAYS: int = 30
+
+# ---- recurring invoices -------------------------------------------------------------------------------------- #
+# A recurring invoice is a standing order to make the same invoice again and again (rent, a retainer, a subscription). It
+# is not an invoice: it owes nothing and shows nowhere on the Invoices page until Vyaprix makes an invoice from it on one of
+# its dates. Active: making invoices. Paused: waiting. Finished: its last date, or its number of invoices, has been reached.
+RECURRING_ACTIVE, RECURRING_PAUSED, RECURRING_FINISHED = "Active", "Paused", "Finished"
+RECURRING_STATUSES: Tuple[str, ...] = (RECURRING_ACTIVE, RECURRING_PAUSED, RECURRING_FINISHED)
+#: What the Recurring Invoices page can be filtered by, in the order of its drop-down: (status or "", wording)
+RECURRING_FILTERS: List[Tuple[str, str]] = [("", "All recurring invoices"), (RECURRING_ACTIVE, "Active"),
+                                            (RECURRING_PAUSED, "Paused"), (RECURRING_FINISHED, "Finished")]
+#: The "Repeats" list of the form: (caption, every, unit) -- unit is "week", "month" or "year"
+RECURRING_REPEAT_CHOICES: List[Tuple[str, int, str]] = [
+    ("Every week", 1, "week"), ("Every 2 weeks", 2, "week"), ("Every month", 1, "month"), ("Every 2 months", 2, "month"),
+    ("Every 3 months (quarterly)", 3, "month"), ("Every 6 months", 6, "month"), ("Every year", 1, "year"),
+]
+RECURRING_DEFAULT_REPEAT: int = 2                       # "Every month"
+#: When a schedule stops: never, after a number of invoices, or after a last date
+RECURRING_END_NEVER, RECURRING_END_COUNT, RECURRING_END_DATE = "never", "count", "date"
+RECURRING_END_CHOICES: List[Tuple[str, str]] = [(RECURRING_END_NEVER, "Never, until I stop it"),
+                                                (RECURRING_END_COUNT, "After a number of invoices"),
+                                                (RECURRING_END_DATE, "After a last date")]
+RECURRING_TONES: Dict[str, str] = {RECURRING_ACTIVE: "success", RECURRING_PAUSED: "warning", RECURRING_FINISHED: "secondary"}
+RECURRING_BADGE: Dict[str, str] = {RECURRING_ACTIVE: "#10B981", RECURRING_PAUSED: "#F59E0B", RECURRING_FINISHED: "#6B7280"}
+#: The most invoices one recurring invoice makes in one go when many of its dates have passed while Vyaprix was closed (the
+#: rest are made the next time Vyaprix looks, which is at once on the next start)
+RECURRING_CATCH_UP_LIMIT: int = 60
+#: The most invoices "After a number of invoices" can be set to
+RECURRING_COUNT_MAX: int = 999
+#: How often Vyaprix looks for recurring invoices whose date has come while it stays open (minutes). It also looks every
+#: time it starts, and right after a recurring invoice is saved or resumed.
+RECURRING_CHECK_MINUTES: int = 30
 
 
 # =============================================================================
@@ -917,6 +948,86 @@ def quote_as_invoice(quote: Any) -> Dict[str, Any]:
     return d
 
 
+def recurring_date(start: datetime.date, every: int, unit: str, n: int) -> datetime.date:
+    """The date of the n-th invoice (0 is the first) of a recurring invoice that starts on `start` and repeats every `every`
+    weeks, months or years. It is always worked out from `start`, so a schedule that starts on the 31st lands on the last day
+    of a short month and then goes back to the 31st (31 Jan, 28 Feb, 31 Mar ...) instead of drifting to the 28th for good."""
+    every = max(1, int(every or 1))
+    if unit == "week":
+        return start + datetime.timedelta(weeks=every * n)
+    return add_months(start, every * n * (12 if unit == "year" else 1))
+
+
+def recurring_repeat_text(every: Any, unit: Any) -> str:
+    """"Every week", "Every 2 weeks", "Every month", "Every 3 months", "Every year" ..."""
+    every = max(1, int(every or 1))
+    word = unit if unit in ("week", "month", "year") else "month"
+    return f"Every {word}" if every == 1 else f"Every {every} {word}s"
+
+
+def recurring_has_ended(rec: Mapping[str, Any], invoices_made: int, next_day: datetime.date) -> bool:
+    """True when a recurring invoice has nothing left to make: it has made all the invoices it was told to make, or its next
+    date comes after its last date."""
+    mode = rec.get("end_mode") or RECURRING_END_NEVER
+    if mode == RECURRING_END_COUNT:
+        return invoices_made >= int(rec.get("end_count") or 0)
+    if mode == RECURRING_END_DATE and rec.get("end_date"):
+        return next_day.strftime(DB_DATE_FORMAT) > str(rec["end_date"])
+    return False
+
+
+def recurring_upcoming(rec: Mapping[str, Any], count: int) -> List[datetime.date]:
+    """The next `count` invoice dates of a recurring invoice (a stored one, or the values on the form): from the date it is
+    due next, up to the end of the schedule."""
+    try:
+        start = datetime.datetime.strptime(str(rec["start_date"]), DB_DATE_FORMAT).date()
+    except (KeyError, TypeError, ValueError):
+        return []
+    position, made = int(rec.get("made_count") or 0), int(rec.get("invoices_made") or 0)
+    dates: List[datetime.date] = []
+    while len(dates) < count:
+        day = recurring_date(start, rec.get("repeat_every") or 1, rec.get("repeat_unit") or "month", position)
+        if recurring_has_ended(rec, made, day):
+            break
+        dates.append(day)
+        position += 1
+        made += 1
+    return dates
+
+
+def recurring_as_invoice(rec: Any) -> Dict[str, Any]:
+    """A stored recurring invoice as an invoice-shaped dict -- what the form and the totals read: recurring_number ->
+    invoice_number, start_date -> invoice_date. It has no due date of its own (each invoice made from it gets one from
+    the payment terms), no payments and no free-of-charge flag."""
+    d = dict(rec)
+    d.update(invoice_number=d.get("recurring_number"), invoice_date=d.get("start_date"), due_date=None,
+             is_complimentary=0, pdf_watermark="", amount_paid=0.0, total_paid=0.0)
+    return d
+
+
+def recurring_end_text(rec: Mapping[str, Any]) -> str:
+    """How a recurring invoice ends, in a few words: "Repeats until you stop it", "Stops after 12 invoices" ..."""
+    mode = rec.get("end_mode") or RECURRING_END_NEVER
+    if mode == RECURRING_END_COUNT:
+        n = int(rec.get("end_count") or 0)
+        return f"Stops after {n} invoice{'' if n == 1 else 's'}"
+    if mode == RECURRING_END_DATE and rec.get("end_date"):
+        return "Stops after " + parse_date(str(rec["end_date"]), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)
+    return "Repeats until you stop it"
+
+
+def recurring_made_text(made: List[Mapping[str, Any]]) -> str:
+    """One plain sentence saying which invoices the recurring invoices have just made (what the pop-up message shows)."""
+    if not made:
+        return ""
+    if len(made) == 1:
+        one = made[0]
+        return f"Invoice {one['invoice_number']} made for {one['bill_to']} from recurring invoice {one['recurring_number']}."
+    numbers = [str(m["invoice_number"]) for m in made]
+    listed = ", ".join(numbers[:3]) + (f" and {len(numbers) - 3} more" if len(numbers) > 3 else "")
+    return f"{len(made)} invoices made from your recurring invoices: {listed}."
+
+
 # =============================================================================
 #  9. DATABASE LAYER
 # =============================================================================
@@ -1109,6 +1220,52 @@ class DatabaseManager:
                 c.execute("CREATE INDEX IF NOT EXISTS idx_quotations_status  ON quotations(status)")
                 c.execute("CREATE INDEX IF NOT EXISTS idx_quotations_date    ON quotations(quotation_date)")
                 c.execute("CREATE INDEX IF NOT EXISTS idx_quotations_billto  ON quotations(bill_to)")
+
+                # --- recurring invoices: standing orders that make an invoice on each of their dates ------------
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS recurring_invoices (
+                        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                        recurring_number      TEXT UNIQUE NOT NULL,
+                        bill_to               TEXT NOT NULL,
+                        client_contact        TEXT,
+                        client_gstin          TEXT,
+                        your_name             TEXT NOT NULL,
+                        your_contact          TEXT,
+                        items                 TEXT NOT NULL,
+                        tax_rate              REAL    DEFAULT 0,
+                        payment_terms         TEXT,
+                        is_gst_invoice        INTEGER DEFAULT 1,
+                        global_discount_value REAL    DEFAULT 0,
+                        global_discount_type  TEXT    DEFAULT 'amount',
+                        gst_type              TEXT    DEFAULT 'CGST/SGST',
+                        notes                 TEXT    DEFAULT '',
+                        tax_mode              TEXT    DEFAULT 'overall',
+                        round_off             INTEGER DEFAULT 0,
+                        place_of_supply       TEXT    DEFAULT '',
+                        po_number             TEXT    DEFAULT '',
+                        reverse_charge        INTEGER DEFAULT 0,
+                        customer_notes        TEXT    DEFAULT '',
+                        terms                 TEXT    DEFAULT '',
+                        pdf_template          TEXT    DEFAULT '',
+                        print_extras          TEXT    DEFAULT 'both',
+                        show_qr_code          INTEGER DEFAULT 1,
+                        repeat_every          INTEGER DEFAULT 1,
+                        repeat_unit           TEXT    DEFAULT 'month',
+                        start_date            TEXT,
+                        made_count            INTEGER DEFAULT 0,
+                        next_date             TEXT,
+                        end_mode              TEXT    DEFAULT 'never',
+                        end_count             INTEGER DEFAULT 0,
+                        end_date              TEXT,
+                        status                TEXT    DEFAULT 'Active',
+                        grand_total           REAL    DEFAULT 0,
+                        invoices_made         INTEGER DEFAULT 0,
+                        last_invoice_number   TEXT    DEFAULT '',
+                        last_invoice_date     TEXT,
+                        created_ts            REAL    DEFAULT 0
+                    )
+                """)
+                c.execute("CREATE INDEX IF NOT EXISTS idx_recurring_next    ON recurring_invoices(status, next_date)")
 
                 # --- indexes for search / sort / filter perf ----------------
                 # One per column DashboardFrame can sort by server-side
@@ -2083,31 +2240,259 @@ class DatabaseManager:
                         return False, f"{which} has already been made from this quotation."
                     if quote["status"] == QUOTE_DECLINED:
                         return False, "This quotation was declined. Mark it as Open or Accepted first if the customer agrees after all."
-                    invoice_number = self.get_next_invoice_number()
-                    for _ in range(10000):                  # the next free number, even when a number further on is already used
-                        if not c.execute("SELECT 1 FROM invoices WHERE invoice_number=?", (invoice_number,)).fetchone():
-                            break
-                        invoice_number = bump_number(invoice_number)
-                    days = due_days_from_terms(quote.get("payment_terms"))
-                    due = None if days is None else (today + datetime.timedelta(days=days)).strftime(DB_DATE_FORMAT)
-                    note = f"Made from quotation {number}."
-                    if str(quote.get("notes") or "").strip():
-                        note += "\n" + str(quote["notes"]).strip()
-                    data = {col: quote.get(col) for col in QUOTE_SHARED_COLUMNS}
-                    data.update(
-                        invoice_number=invoice_number, invoice_date=today.strftime(DB_DATE_FORMAT), due_date=due,
-                        notes=note, amount_paid=0.0, payment_date=None, status=InvoiceStatus.DUE.value, payment_mode=None,
-                        show_qr_code=1, is_complimentary=0, advance_amount=0.0, advance_date=None, pdf_watermark="",
-                        created_ts=time.time())
-                    ok, err = self._write_invoice(c, data, False, None, [])
-                    if not ok:
-                        return False, err or "The invoice could not be made."
+                    invoice_number, why = self._insert_invoice_from_template(c, quote, today, f"Made from quotation {number}.")
+                    if invoice_number is None:
+                        return False, why or "The invoice could not be made."
                     c.execute("UPDATE quotations SET status=?, invoice_number=? WHERE quotation_number=?",
                               (QUOTE_INVOICED, invoice_number, number))
             return True, invoice_number
         except sqlite3.Error as exc:
             logger.error("Could not make an invoice from quotation %s: %s", number, exc, exc_info=True)
             return False, f"The invoice could not be made.\n\n{exc}"
+
+    def _insert_invoice_from_template(self, c: sqlite3.Connection, template: Dict[str, Any], day: datetime.date,
+                                      first_line: str) -> Tuple[Optional[str], Optional[str]]:
+        """Inside the open transaction `c`: writes a new, unpaid invoice dated `day` from `template` (a quotation or a
+        recurring invoice: the customer, items, tax settings, terms and notes in QUOTE_SHARED_COLUMNS) under the next free
+        invoice number. Its due date follows the payment terms ("Net 15"); its notes start with `first_line`. Returns
+        (the invoice number, None), or (None, a sentence saying why it could not be made)."""
+        invoice_number = self.get_next_invoice_number()
+        for _ in range(10000):                  # the next free number, even when a number further on is already used
+            if not c.execute("SELECT 1 FROM invoices WHERE invoice_number=?", (invoice_number,)).fetchone():
+                break
+            invoice_number = bump_number(invoice_number)
+        days = due_days_from_terms(template.get("payment_terms"))
+        due = None if days is None else (day + datetime.timedelta(days=days)).strftime(DB_DATE_FORMAT)
+        note = first_line
+        if str(template.get("notes") or "").strip():
+            note += "\n" + str(template["notes"]).strip()
+        data = {col: template.get(col) for col in QUOTE_SHARED_COLUMNS}
+        data.update(
+            invoice_number=invoice_number, invoice_date=day.strftime(DB_DATE_FORMAT), due_date=due,
+            notes=note, amount_paid=0.0, payment_date=None, status=InvoiceStatus.DUE.value, payment_mode=None,
+            show_qr_code=int(template.get("show_qr_code", 1) if template.get("show_qr_code") is not None else 1),
+            is_complimentary=0, advance_amount=0.0, advance_date=None, pdf_watermark="", created_ts=time.time())
+        ok, err = self._write_invoice(c, data, False, None, [])
+        return (invoice_number, None) if ok else (None, err or "The invoice could not be made.")
+
+    # ------------------------------------------------------------------ #
+    #  Recurring invoices
+    # ------------------------------------------------------------------ #
+    def get_next_recurring_number(self) -> str:
+        """The number a new recurring invoice starts with: the one after the most recently made one ("REC-004" after
+        "REC-003"), or "REC-001" for the first."""
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT recurring_number FROM recurring_invoices ORDER BY created_ts DESC, id DESC").fetchall()
+        for r in rows:
+            if re.match(r"^(.*-)(\d+)$", r["recurring_number"]):
+                return bump_number(r["recurring_number"])
+        return "REC-001"
+
+    @staticmethod
+    def _recurring_dict(row: Any) -> Dict[str, Any]:
+        d = dict(row)
+        d["repeat_text"] = recurring_repeat_text(d.get("repeat_every"), d.get("repeat_unit"))
+        d["shown_status"] = d.get("status") or RECURRING_ACTIVE
+        return d
+
+    def get_recurring(self, number: str) -> Optional[Dict[str, Any]]:
+        with closing(self._conn()) as c:
+            row = c.execute("SELECT * FROM recurring_invoices WHERE recurring_number=?", (number,)).fetchone()
+        return self._recurring_dict(row) if row else None
+
+    def get_recurring_by_id(self, rec_id: int) -> Optional[Dict[str, Any]]:
+        """The recurring invoice with this row id (what the Recurring Invoices page keeps for each line)."""
+        with closing(self._conn()) as c:
+            row = c.execute("SELECT * FROM recurring_invoices WHERE id=?", (rec_id,)).fetchone()
+        return self._recurring_dict(row) if row else None
+
+    def get_recurring_list(self, search: str = "", status_filter: str = "") -> List[Dict[str, Any]]:
+        """Recurring invoices: the ones making invoices first, soonest date first, then the paused, then the finished.
+        `search` looks in the number, the customer, the customer's reference and the status; `status_filter` is one status."""
+        where, args = [], []
+        if search:
+            pattern = like_pattern(search)
+            where.append("(recurring_number LIKE ? ESCAPE '\\' OR bill_to LIKE ? ESCAPE '\\' OR po_number LIKE ? ESCAPE '\\' "
+                         "OR status LIKE ? ESCAPE '\\')")
+            args += [pattern] * 4
+        if status_filter:
+            where.append("status = ?")
+            args.append(status_filter)
+        sql = ("SELECT * FROM recurring_invoices" + (" WHERE " + " AND ".join(where) if where else "") +
+               " ORDER BY CASE status WHEN 'Active' THEN 0 WHEN 'Paused' THEN 1 ELSE 2 END, next_date, id")
+        with closing(self._conn()) as c:
+            rows = c.execute(sql, args).fetchall()
+        return [self._recurring_dict(r) for r in rows]
+
+    @staticmethod
+    def _recurring_position(rec: Mapping[str, Any], position: int) -> datetime.date:
+        return recurring_date(datetime.datetime.strptime(str(rec["start_date"]), DB_DATE_FORMAT).date(),
+                              rec.get("repeat_every") or 1, rec.get("repeat_unit") or "month", position)
+
+    def save_recurring(self, data: Dict[str, Any], is_update: bool,
+                       original_id: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+        """Saves a recurring invoice. `data` is invoice-shaped (what the form collects: invoice_number = the recurring
+        number, invoice_date = the first invoice's date, the columns in QUOTE_SHARED_COLUMNS) plus repeat_every, repeat_unit,
+        end_mode, end_count and end_date. A new one starts Active, due on its first date. When one is changed, invoice_date is
+        the date of its NEXT invoice: left alone, the schedule goes on exactly as it was; moved, or with a new rhythm, it
+        carries on from that date. Invoices already made are never touched."""
+        try:
+            number = str(data["invoice_number"])
+            row = {col: data[col] for col in QUOTE_SHARED_COLUMNS if col in data}
+            row.update(recurring_number=number, show_qr_code=int(bool(data.get("show_qr_code", 1))),
+                       repeat_every=max(1, int(data.get("repeat_every") or 1)), repeat_unit=data.get("repeat_unit") or "month",
+                       end_mode=data.get("end_mode") or RECURRING_END_NEVER, end_count=int(data.get("end_count") or 0),
+                       end_date=data.get("end_date") or None, grand_total=self.totals_for(data)["grand_total"])
+            with closing(self._conn()) as c:
+                with c:
+                    if is_update:
+                        old = c.execute("SELECT * FROM recurring_invoices WHERE recurring_number=?", (original_id,)).fetchone()
+                        if old is None:
+                            return False, "This recurring invoice no longer exists."
+                        old = dict(old)
+                        if number != original_id and c.execute(
+                                "SELECT 1 FROM recurring_invoices WHERE recurring_number=?", (number,)).fetchone():
+                            return False, f"Recurring invoice number '{number}' already exists."
+                        row["created_ts"] = old["created_ts"] or time.time()
+                        # the form shows (and hands over) the date of the NEXT invoice: when that date and the rhythm are
+                        # unchanged the schedule goes on exactly as it was; otherwise it carries on from the date given
+                        wanted = str(data.get("invoice_date") or old["next_date"])
+                        if wanted == old["next_date"] and (row["repeat_every"], row["repeat_unit"]) == (
+                                old["repeat_every"], old["repeat_unit"]):
+                            start, position = old["start_date"], int(old["made_count"] or 0)
+                        else:
+                            start, position = wanted, 0
+                        row.update(start_date=start, made_count=position)
+                        made = int(old["invoices_made"] or 0)
+                        next_day = self._recurring_position({**row}, position)
+                        row["next_date"] = next_day.strftime(DB_DATE_FORMAT)
+                        ended = recurring_has_ended(row, made, next_day)
+                        row["status"] = (RECURRING_FINISHED if ended else
+                                         RECURRING_PAUSED if old["status"] == RECURRING_PAUSED else RECURRING_ACTIVE)
+                        c.execute(f"UPDATE recurring_invoices SET {', '.join(f'{k}=:{k}' for k in row)} WHERE id=:_id",
+                                  {**row, "_id": old["id"]})
+                    else:
+                        if c.execute("SELECT 1 FROM recurring_invoices WHERE recurring_number=?", (number,)).fetchone():
+                            return False, f"Recurring invoice number '{number}' already exists."
+                        first = datetime.datetime.strptime(str(data["invoice_date"]), DB_DATE_FORMAT).date()
+                        row.update(start_date=first.strftime(DB_DATE_FORMAT), made_count=0, invoices_made=0,
+                                   next_date=first.strftime(DB_DATE_FORMAT), created_ts=time.time(),
+                                   status=RECURRING_FINISHED if recurring_has_ended(row, 0, first) else RECURRING_ACTIVE)
+                        c.execute(f"INSERT INTO recurring_invoices ({', '.join(row)}) VALUES (:{', :'.join(row)})", row)
+            return True, None
+        except (sqlite3.Error, ValueError, KeyError) as exc:
+            return False, str(exc)
+
+    def set_recurring_status(self, number: str, status: str, today: Optional[datetime.date] = None) -> bool:
+        """Pauses (RECURRING_PAUSED) or resumes (RECURRING_ACTIVE) a recurring invoice. A paused one makes nothing, and on
+        resuming it carries on from the first of its dates that has not passed (the dates missed while it was paused are
+        not made later). A finished one cannot be changed. True when the status was changed."""
+        if status not in (RECURRING_ACTIVE, RECURRING_PAUSED):
+            return False
+        today_text = (today or datetime.date.today()).strftime(DB_DATE_FORMAT)
+        with closing(self._conn()) as c:
+            with c:
+                row = c.execute("SELECT * FROM recurring_invoices WHERE recurring_number=?", (number,)).fetchone()
+                if row is None or row["status"] in (status, RECURRING_FINISHED):
+                    return False
+                rec = dict(row)
+                position = int(rec["made_count"] or 0)
+                next_day = self._recurring_position(rec, position)
+                if status == RECURRING_ACTIVE:
+                    for _ in range(100000):
+                        if next_day.strftime(DB_DATE_FORMAT) >= today_text:
+                            break
+                        position += 1
+                        next_day = self._recurring_position(rec, position)
+                    if recurring_has_ended(rec, int(rec["invoices_made"] or 0), next_day):
+                        status = RECURRING_FINISHED
+                c.execute("UPDATE recurring_invoices SET status=?, made_count=?, next_date=? WHERE id=?",
+                          (status, position, next_day.strftime(DB_DATE_FORMAT), rec["id"]))
+        return True
+
+    def skip_recurring(self, number: str) -> bool:
+        """Leaves out the next date of a recurring invoice: no invoice is made for it and the schedule moves on. True when
+        a date was skipped (a finished recurring invoice has none left)."""
+        with closing(self._conn()) as c:
+            with c:
+                row = c.execute("SELECT * FROM recurring_invoices WHERE recurring_number=?", (number,)).fetchone()
+                if row is None or row["status"] == RECURRING_FINISHED:
+                    return False
+                rec = dict(row)
+                position = int(rec["made_count"] or 0) + 1
+                next_day = self._recurring_position(rec, position)
+                status = (RECURRING_FINISHED if recurring_has_ended(rec, int(rec["invoices_made"] or 0), next_day)
+                          else rec["status"])
+                c.execute("UPDATE recurring_invoices SET status=?, made_count=?, next_date=? WHERE id=?",
+                          (status, position, next_day.strftime(DB_DATE_FORMAT), rec["id"]))
+        return True
+
+    def delete_recurring(self, rec_ids: List[int]) -> int:
+        """Deletes the recurring invoices with these row ids. The invoices they have made are not touched."""
+        with closing(self._conn()) as c:
+            with c:
+                c.executemany("DELETE FROM recurring_invoices WHERE id=?", [(int(i),) for i in rec_ids])
+        return len(rec_ids)
+
+    def make_due_recurring(self, today: Optional[datetime.date] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Makes the invoices that have come due: for every Active recurring invoice, one invoice for each of its dates up to
+        and including `today` (dated on that date, so a month that was missed is billed for that month), then it moves on to
+        its next date -- or finishes. Each recurring invoice is done all-or-nothing: if one cannot be finished, it and the
+        invoices it was making are left exactly as they were, and the others still go ahead.
+        Returns (the invoices made, a plain sentence for each recurring invoice that could not be done)."""
+        today = today or datetime.date.today()
+        today_text = today.strftime(DB_DATE_FORMAT)
+        with closing(self._conn()) as c:
+            due = [(r["id"], r["recurring_number"]) for r in c.execute(
+                "SELECT id, recurring_number FROM recurring_invoices WHERE status=? AND next_date IS NOT NULL AND next_date <= ? "
+                "ORDER BY next_date, id", (RECURRING_ACTIVE, today_text))]
+        made: List[Dict[str, Any]] = []
+        problems: List[str] = []
+        for rec_id, number in due:
+            try:
+                made += self._make_recurring_invoices(rec_id, today)
+            except sqlite3.Error as exc:
+                logger.error("Could not make the invoices of recurring invoice %s: %s", number, exc, exc_info=True)
+                problems.append(f"The invoices of recurring invoice {number} could not be made.\n\n{exc}")
+        return made, problems
+
+    def _make_recurring_invoices(self, rec_id: int, today: datetime.date) -> List[Dict[str, Any]]:
+        today_text = today.strftime(DB_DATE_FORMAT)
+        results: List[Dict[str, Any]] = []
+        with closing(self._conn()) as c:
+            with c:
+                row = c.execute("SELECT * FROM recurring_invoices WHERE id=?", (rec_id,)).fetchone()
+                if row is None or row["status"] != RECURRING_ACTIVE:
+                    return results
+                rec = dict(row)
+                number = rec["recurring_number"]
+                position, made_total = int(rec["made_count"] or 0), int(rec["invoices_made"] or 0)
+                last_number, last_day = rec.get("last_invoice_number") or "", rec.get("last_invoice_date")
+                finished = False
+                while len(results) < RECURRING_CATCH_UP_LIMIT:
+                    day = self._recurring_position(rec, position)
+                    if recurring_has_ended(rec, made_total, day):
+                        finished = True
+                        break
+                    if day.strftime(DB_DATE_FORMAT) > today_text:
+                        break
+                    invoice_number, why = self._insert_invoice_from_template(
+                        c, rec, day, f"Made automatically from recurring invoice {number}.")
+                    if invoice_number is None:
+                        raise sqlite3.OperationalError(why or "The invoice could not be made.")
+                    results.append({"recurring_number": number, "bill_to": rec["bill_to"], "invoice_number": invoice_number,
+                                    "invoice_date": day.strftime(DB_DATE_FORMAT), "amount": rec.get("grand_total") or 0.0})
+                    position += 1
+                    made_total += 1
+                    last_number, last_day = invoice_number, day.strftime(DB_DATE_FORMAT)
+                next_day = self._recurring_position(rec, position)
+                if not finished and recurring_has_ended(rec, made_total, next_day):
+                    finished = True
+                c.execute("UPDATE recurring_invoices SET made_count=?, invoices_made=?, next_date=?, status=?, "
+                          "last_invoice_number=?, last_invoice_date=? WHERE id=?",
+                          (position, made_total, next_day.strftime(DB_DATE_FORMAT),
+                           RECURRING_FINISHED if finished else RECURRING_ACTIVE, last_number, last_day, rec_id))
+        return results
 
     def export_to_csv(self, file_path: str, invoice_ids: Optional[List[str]] = None) -> Tuple[bool, Optional[str]]:
         try:
@@ -8012,6 +8397,15 @@ class HelpDialog(QDialog):
          "select the quotation and press Make Invoice: Vyaprix makes the invoice for you with today's date, the same "
          "items and prices, and opens it so you can check it. The quotation then shows as Invoiced.",
          "Make a quotation", "quotation"),
+        ("Make invoices that repeat by themselves",
+         "For rent, a retainer or a subscription, press Recurring at the top of the Invoices page and then New Recurring "
+         "Invoice (or right-click an invoice you already have and choose Repeat This Invoice). Fill it in like an invoice, "
+         "then choose how often it repeats, the date of the first invoice and when it stops. From then on Vyaprix writes "
+         "each invoice for you when its date comes: when you open it, and every half hour while it is open. A date that "
+         "came while Vyaprix was closed is made the next time you open it, dated on the day it belonged to. You can pause a "
+         "recurring invoice, or skip one date. The invoices it makes are ordinary invoices: open, change, print and send "
+         "them as usual.",
+         "Set up a recurring invoice", "recurring"),
         ("Print, save or send an invoice",
          "Select an invoice in the list and press View Invoice. From there you can print it, save a copy, or send it by "
          "WhatsApp or email. In the invoice form you can also choose whether the terms, the notes, both or neither are "
@@ -8100,6 +8494,7 @@ class HelpDialog(QDialog):
             "shortcuts": app.open_shortcuts,
             "statement": app.open_statement,
             "quotation": lambda: app.show_frame_by_name("QuotationFormFrame"),
+            "recurring": lambda: app.show_frame_by_name("RecurringFormFrame"),
         }
         handler = actions.get(action)
         if handler is not None:
@@ -10340,6 +10735,234 @@ class QuotationsFrame(_ManagerFrame):
                 return
 
 
+class RecurringFrame(_ManagerFrame):
+    """The Recurring Invoices page: every standing order that makes an invoice again and again (rent, a retainer, a
+    subscription), with its customer, how often it repeats, the date of its next invoice, the amount and its state. Set one
+    up, change it, pause it, skip its next date or delete it. The invoices themselves are made by Vyaprix
+    (InvoiceApp.make_recurring_invoices) whenever a date comes -- this page looks after the standing orders."""
+
+    TITLE = "Recurring Invoices"
+    SUBTITLE = "Invoices that make themselves: the same invoice, written again every week, month or year."
+    ADD_TEXT = "＋  New Recurring Invoice  (Ctrl+N)"
+    ADD_TIP = "Set up a new recurring invoice (Ctrl+N)"
+    SEARCH_TIP = "Search your recurring invoices by number, customer, reference or status (Ctrl+F)"
+    HINT_NONE = "Click a recurring invoice to change it, pause it or skip its next invoice"
+    EMPTY_NONE = ("You have no recurring invoices yet.\nClick “New Recurring Invoice” for rent, a retainer or a subscription. "
+                  "Vyaprix then writes each invoice for you when its date comes.")
+    COL_DEFS = [
+        ("number", "Number",       100, Qt.AlignmentFlag.AlignLeft),
+        ("client", "Customer",     240, Qt.AlignmentFlag.AlignLeft),
+        ("repeat", "Repeats",      130, Qt.AlignmentFlag.AlignLeft),
+        ("next",   "Next Invoice", 115, Qt.AlignmentFlag.AlignLeft),
+        ("amount", "Each Invoice", 115, Qt.AlignmentFlag.AlignRight),
+        ("made",   "Made",          75, Qt.AlignmentFlag.AlignRight),
+        ("status", "Status",        90, Qt.AlignmentFlag.AlignLeft),
+    ]
+    STATUS_COL = 6
+
+    def __init__(self, parent, controller):
+        self._rows: Dict[int, Dict[str, Any]] = {}          # the recurring invoices on screen, by row id
+        super().__init__(parent, controller)
+
+    def _build(self):
+        super()._build()
+        # the way back to the Invoices page, beside the "New" button
+        head = self.layout().itemAt(0).layout()
+        self.back_btn = make_button("←  Back to Invoices", "secondary-outline", lambda: self.controller.show_frame(DashboardFrame),
+                                    tooltip="Return to your invoices", min_height=38)
+        at = head.indexOf(self.add_btn)
+        head.insertWidget(at, self.back_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.insertSpacing(at + 1, 8)
+
+        # a filter beside the search box
+        self.filter_combo = QComboBox()
+        for key, text in RECURRING_FILTERS:
+            self.filter_combo.addItem(text, key)
+        self.filter_combo.setMinimumWidth(190)
+        self.filter_combo.setToolTip("Show only the recurring invoices that are active, paused or finished")
+        guard_wheel(self.filter_combo)
+        self.filter_combo.currentIndexChanged.connect(lambda _index: self._populate())
+        search_row = self._search_row
+        at = search_row.indexOf(self.search_entry) + 1
+        search_row.insertSpacing(at, 12)
+        search_row.insertWidget(at + 1, self.filter_combo)
+
+        # buttons of this page, before Edit
+        self.skip_btn = make_button("⏭  Skip Next", "secondary", self._skip_next,
+                                    tooltip="Leave out the next invoice: nothing is made for that date and the schedule goes on "
+                                            "with the one after it")
+        self.pause_btn = make_button("⏸  Pause", "secondary", self._toggle_pause)
+        row = self._actions_row
+        before = row.indexOf(self.edit_btn)
+        for offset, widget in enumerate((self.skip_btn, self.pause_btn)):
+            row.insertWidget(before + offset * 2, widget)
+            row.insertSpacing(before + offset * 2 + 1, 8)
+        for button in (self.skip_btn, self.pause_btn):
+            button.setEnabled(False)
+
+        self._ctx.clear()
+        self._edit_action = self._ctx.addAction("✏️  Edit", self._edit_selected)
+        self._pause_action = self._ctx.addAction("⏸  Pause", self._toggle_pause)
+        self._skip_action = self._ctx.addAction("⏭  Skip Next Invoice", self._skip_next)
+        self._ctx.addSeparator()
+        self._ctx.addAction("🗑️  Delete", self._delete_selected)
+
+    # ---- what the page shows ------------------------------------------------------------------------------------ #
+    @staticmethod
+    def _shown(day: Optional[str]) -> str:
+        return parse_date(day, DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if day else "-"
+
+    def _fetch(self, search: str) -> List[Dict]:
+        records = self.db_manager.get_recurring_list(search, self.filter_combo.currentData() or "")
+        self._rows = {int(r["id"]): r for r in records}
+        return records
+
+    def _cells(self, rec: Dict) -> List[str]:
+        made = int(rec.get("invoices_made") or 0)
+        made_text = f"{made} of {int(rec.get('end_count') or 0)}" if rec.get("end_mode") == RECURRING_END_COUNT else str(made)
+        next_day = "-" if rec["status"] == RECURRING_FINISHED else self._shown(rec.get("next_date"))
+        return [rec["recurring_number"], rec["bill_to"], rec["repeat_text"], next_day, fmt_money(rec.get("grand_total")),
+                made_text, rec["shown_status"]]
+
+    def _populate(self):
+        super()._populate()
+        t = self.table
+        for r in range(t.rowCount()):
+            rec = self._rows.get(int(t.item(r, 0).data(Qt.ItemDataRole.UserRole)))
+            if rec is None:
+                continue
+            status = rec["shown_status"]
+            cell = t.item(r, self.STATUS_COL)
+            cell.setForeground(QBrush(QColor(RECURRING_BADGE.get(status, RECURRING_BADGE[RECURRING_ACTIVE]))))
+            font = cell.font()
+            font.setBold(True)
+            cell.setFont(font)
+            t.item(r, 1).setToolTip(rec["bill_to"])
+            t.item(r, 2).setToolTip(recurring_end_text(rec))
+            if status == RECURRING_PAUSED:
+                t.item(r, 3).setToolTip("Paused: no invoice is made until you resume it.")
+            elif status == RECURRING_FINISHED:
+                t.item(r, 3).setToolTip("Nothing is left to make. Change it to make more invoices.")
+            else:
+                t.item(r, 3).setToolTip("Vyaprix makes this invoice by itself on this date.")
+            if rec.get("last_invoice_number"):
+                t.item(r, 5).setToolTip(f"The last one: invoice {rec['last_invoice_number']}, dated "
+                                        f"{self._shown(rec.get('last_invoice_date'))}")
+        if not self._rows and self.filter_combo.currentData():
+            # recurring invoices exist, but none of this kind: say so (not "you have none yet")
+            wording, searching = self.filter_combo.currentText().lower(), self.search_entry.text().strip()
+            self.empty_state.show_message(
+                f"Nothing matches “{searching}” among the {wording} recurring invoices.\nCheck the spelling, or choose "
+                f"“All recurring invoices”." if searching else
+                f"You have no {wording} recurring invoices.\nChoose “All recurring invoices” to see every one.")
+
+    def show_all(self) -> None:
+        """Back to the whole list -- no filter and no search -- so that one that has just been saved can be seen. (The list
+        is redrawn when the page is shown.)"""
+        for widget in (self.filter_combo, self.search_entry):
+            widget.blockSignals(True)
+        self.filter_combo.setCurrentIndex(0)
+        self.search_entry.clear()
+        for widget in (self.filter_combo, self.search_entry):
+            widget.blockSignals(False)
+
+    def _on_select(self):
+        super()._on_select()
+        if not hasattr(self, "pause_btn"):
+            return
+        rec = self._selected_record()                        # None unless exactly one is selected
+        status = rec["status"] if rec else ""
+        paused = status == RECURRING_PAUSED
+        can_change = status in (RECURRING_ACTIVE, RECURRING_PAUSED)
+        self.pause_btn.setText("▶  Resume" if paused else "⏸  Pause")
+        self.pause_btn.setToolTip("Start making invoices again. The dates that passed while it was paused are not made later."
+                                  if paused else "Hold this recurring invoice: no invoice is made until you resume it")
+        self.pause_btn.setEnabled(can_change)
+        self.skip_btn.setEnabled(can_change)
+        self._pause_action.setText("▶  Resume" if paused else "⏸  Pause")
+        self._pause_action.setEnabled(can_change)
+        self._skip_action.setEnabled(can_change)
+        self._edit_action.setEnabled(rec is not None)
+        if rec is not None and status == RECURRING_FINISHED:
+            self.hint_lbl.setText("It has made all its invoices. Change it to make more.")
+
+    # ---- the page's actions ------------------------------------------------------------------------------------- #
+    def _get_by_id(self, rec_id: int) -> Optional[Dict]:
+        return self.db_manager.get_recurring_by_id(rec_id)
+
+    def _open_editor(self, rec: Optional[Dict]):
+        if rec is None:
+            self.controller.show_frame(RecurringFormFrame)
+        else:
+            self.controller.show_frame(RecurringFormFrame, rec["recurring_number"])
+
+    def _delete_ids(self, ids):
+        self.db_manager.delete_recurring(ids)
+
+    def _delete_prompt(self, n):
+        msg = (f"Delete these {n} recurring invoices?" if n > 1 else "Delete this recurring invoice?") + \
+            "\nIt stops making invoices. The invoices it has already made are not affected."
+        return ("Delete Recurring Invoices" if n > 1 else "Delete Recurring Invoice"), msg
+
+    def new_recurring(self):
+        """Ctrl+N on this page: set up a new recurring invoice, exactly like the "＋ New Recurring Invoice" button."""
+        self._open_editor(None)
+
+    def _next_sentence(self, number: str) -> str:
+        """What to say about a recurring invoice's next invoice after something changed it."""
+        rec = self.db_manager.get_recurring(number)
+        if rec is None:
+            return ""
+        if rec["status"] == RECURRING_FINISHED:
+            return f"Recurring invoice {number} has made all its invoices and is finished."
+        return f"Its next invoice is dated {self._shown(rec.get('next_date'))}."
+
+    def _toggle_pause(self):
+        rec = self._selected_record()
+        if rec is None or rec["status"] not in (RECURRING_ACTIVE, RECURRING_PAUSED):
+            return
+        number = rec["recurring_number"]
+        resume = rec["status"] == RECURRING_PAUSED
+        if not self.db_manager.set_recurring_status(number, RECURRING_ACTIVE if resume else RECURRING_PAUSED):
+            return Messagebox.show_info("Recurring Invoice Not Changed",
+                                        f"Recurring invoice {number} can no longer be {'resumed' if resume else 'paused'}.",
+                                        parent=self.controller)
+        made = self.controller.make_recurring_invoices(announce=False) if resume else []
+        self._populate()
+        self.select_number(number)
+        if not resume:
+            notify(self.controller, f"Recurring invoice {number} is paused. No invoice is made until you resume it.")
+            return
+        mine = [m for m in made if m["recurring_number"] == number]
+        notify(self.controller, f"Recurring invoice {number} is active again. " +
+               (f"Invoice {mine[0]['invoice_number']} made." if len(mine) == 1 else
+                f"{len(mine)} invoices made." if mine else self._next_sentence(number)))
+
+    def _skip_next(self):
+        rec = self._selected_record()
+        if rec is None or rec["status"] not in (RECURRING_ACTIVE, RECURRING_PAUSED):
+            return
+        number, day = rec["recurring_number"], self._shown(rec.get("next_date"))
+        if not Messagebox.yesno(
+                "Skip an Invoice",
+                f"Leave out the invoice of recurring invoice {number} that is dated {day}?\n\n"
+                "No invoice is made for that date. The schedule goes on with the one after it.", parent=self.controller):
+            return
+        if not self.db_manager.skip_recurring(number):
+            return Messagebox.show_info("Recurring Invoice Not Changed", f"A date of recurring invoice {number} can no longer be "
+                                        "skipped.", parent=self.controller)
+        self._populate()
+        self.select_number(number)
+        notify(self.controller, f"Skipped {day}. {self._next_sentence(number)}")
+
+    def select_number(self, number: str) -> None:
+        """Selects the line of recurring invoice `number` (after the list was redrawn)."""
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, 0).text() == number:
+                self.table.select_only_row(r)
+                return
+
+
 # -----------------------------------------------------------------------------
 #  Dashboard (invoice list)
 # -----------------------------------------------------------------------------
@@ -10425,6 +11048,12 @@ class DashboardFrame(QWidget):
         new_inv_btn = make_button("＋  New Invoice", "primary",
                                   lambda: self.controller.show_frame(InvoiceFormFrame),
                                   tooltip="Start a new invoice (Ctrl+N)", min_height=38)
+        self.recurring_btn = make_button("🔁  Recurring", "secondary-outline",
+                                         lambda: self.controller.show_frame(RecurringFrame),
+                                         tooltip="Invoices that Vyaprix makes for you again and again: rent, a retainer, a "
+                                                 "subscription (Ctrl+Shift+R)", min_height=38)
+        row.addWidget(self.recurring_btn)
+        row.addSpacing(8)
         row.addWidget(refresh_btn)
         row.addSpacing(8)
         row.addWidget(self.export_csv_btn)
@@ -10598,6 +11227,7 @@ class DashboardFrame(QWidget):
         self._ctx_single.setToolTipsVisible(True)
         self._ctx_single.addAction("📄  Customer Statement", self._act_statement)
         self._ctx_single.addAction("📋  Make a Copy",     self._act_duplicate)
+        self._ctx_single.addAction("🔁  Repeat This Invoice", self._act_repeat)
         self._ctx_single.addAction("🗒  Add or Edit Note", self._act_edit_note)
         self._ctx_single.addSeparator()
         self._ctx_single.addAction("🗑️  Delete",          self._act_delete)
@@ -11069,6 +11699,12 @@ class DashboardFrame(QWidget):
         row = self._row_index.get(self._selected_id() or "")
         if row:
             self.controller.open_statement(str(row.get("bill_to") or ""))
+
+    def _act_repeat(self):
+        """Right-click an invoice > Repeat This Invoice: a new recurring invoice that starts as a copy of this invoice."""
+        number = self._selected_id()
+        if number:
+            self.controller.show_frame(RecurringFormFrame, None, number)
 
     def _act_open_reminders(self):
         """The "Send Reminders" bar: the list of every client who is overdue, to remind one after another."""
@@ -12080,12 +12716,14 @@ class InvoiceFormFrame(QWidget):
     """Create / edit an invoice: billing info, items, tax & discount, and a
     payment history ledger that supports multiple partial payments.
 
-    The quotation form (QuotationFormFrame) is this same form for an offer: NOUN is the word its messages use, and the
-    few things that differ -- where a number comes from, where a document is read from and saved to, what a save says --
-    are small methods a subclass replaces (_next_number, _fetch_document, _fill_payments, _number_in_use, _store,
-    _after_saved)."""
+    The quotation form (QuotationFormFrame) and the recurring invoice form (RecurringFormFrame) are this same form for an
+    offer and for a standing order: NOUN is the word their messages use, and the few things that differ -- where a number
+    comes from, where a document is read from and saved to, what a save says -- are small methods a subclass replaces
+    (_next_number, _fetch_document, _fill_payments, _number_in_use, _before_store, _store, _after_saved, _snapshot_extras)."""
 
     NOUN = "invoice"
+    NOUN_TITLE = "Invoice"          # the name as it stands in a title or on a button: "New Invoice", "Save Invoice"
+    NUMBER_NAME = "Invoice"         # ... and in front of "Number" in a message: "Invoice Number cannot contain ..."
 
     def __init__(self, parent, controller):
         super().__init__(parent)
@@ -12946,9 +13584,14 @@ class InvoiceFormFrame(QWidget):
                 "items":          self._collect_items(),
                 "payments":       self._collect_payments(),
             }
+            state.update(self._snapshot_extras())
             return json.dumps(state, sort_keys=True, default=str)
         except Exception:
             return self._initial_snapshot or ""
+
+    def _snapshot_extras(self) -> Dict[str, Any]:
+        """What a form that has more to fill in than an invoice adds to the state it compares (none here)."""
+        return {}
 
     def has_unsaved_changes(self) -> bool:
         if self._initial_snapshot is None or self._loading:
@@ -13137,7 +13780,7 @@ class InvoiceFormFrame(QWidget):
     def _prepare_new(self):
         """A blank new document: the next number, today's date, and the business details, terms and payment terms
         that Settings holds."""
-        Noun = self.NOUN.capitalize()
+        Noun = self.NOUN_TITLE
         self.editing_id = None
         self.title_lbl.setText(f"New {Noun}")
         self.save_btn.setText(f"💾  Save {Noun}  (Ctrl+S)")
@@ -13212,8 +13855,8 @@ class InvoiceFormFrame(QWidget):
             self._go_back()
             return
         self.editing_id = invoice_id
-        self.title_lbl.setText(f"Editing {self.NOUN.capitalize()} #{invoice_id}")
-        self.save_btn.setText(f"💾  Update {self.NOUN.capitalize()}  (Ctrl+S)")
+        self.title_lbl.setText(f"Editing {self.NOUN_TITLE} #{invoice_id}")
+        self.save_btn.setText(f"💾  Update {self.NOUN_TITLE}  (Ctrl+S)")
         self._fill_from(d)
         self._fill_payments(invoice_id)
 
@@ -13287,8 +13930,13 @@ class InvoiceFormFrame(QWidget):
         self.controller.show_frame(DashboardFrame)
         notify(self.controller, f"Invoice {number} {'updated' if is_update else 'saved'}.")
 
+    def _before_store(self, data: Dict[str, Any]) -> bool:
+        """A last look at the checked, collected `data` before it is written. False stops the save quietly (whatever needed
+        saying has been said)."""
+        return True
+
     def _save(self):
-        noun, Noun = self.NOUN, self.NOUN.capitalize()
+        noun, Noun = self.NOUN, self.NUMBER_NAME
         inv_num = self.invoice_number_entry.text().strip()
         bill_to = self.client_edit.text().strip()
         your_name = self.your_name_entry.text().strip()
@@ -13397,6 +14045,8 @@ class InvoiceFormFrame(QWidget):
             "print_extras": self.print_extras_combo.currentData() or "both",
         }
 
+        if not self._before_store(data):
+            return
         is_update = self.editing_id is not None
         ok, err = self._store(data, is_update, None if no_charge else payments)
         if not ok:
@@ -13467,6 +14117,8 @@ class QuotationFormFrame(InvoiceFormFrame):
     an invoice. Only what differs from the invoice form is here."""
 
     NOUN = "quotation"
+    NOUN_TITLE = "Quotation"
+    NUMBER_NAME = "Quotation"
 
     def __init__(self, parent, controller):
         super().__init__(parent, controller)
@@ -13587,6 +14239,371 @@ class QuotationFormFrame(InvoiceFormFrame):
             self._set_badge(self._quote_shown.upper(), QUOTE_TONES.get(self._quote_shown, "secondary"))
         else:
             self._set_badge("", "secondary")
+
+
+class RecurringFormFrame(InvoiceFormFrame):
+    """The recurring invoice form: the invoice form -- the same customer, items, GST, discount and look -- for an invoice that
+    Vyaprix writes again and again (rent, a retainer, a subscription). Instead of a due date it asks how often the invoice is
+    made, on which day the first one is dated and when the repeating stops; there are no payments, no free-of-charge switch and
+    no status stamp (every invoice it makes starts unpaid, with a due date from the payment terms); and it saves into the
+    Recurring Invoices page's list (see RecurringFrame). Only what differs from the invoice form is here."""
+
+    NOUN = "recurring invoice"
+    NOUN_TITLE = "Recurring Invoice"
+    NUMBER_NAME = "Recurring"
+    SHOWN_DATES = 4                                  # how many of the coming dates are listed under the schedule
+    DEFAULT_COUNT = 12                               # "After a number of invoices" starts at a year of months
+
+    def __init__(self, parent, controller):
+        super().__init__(parent, controller)
+        self._rec_status: Optional[str] = None       # the stored status of the one being changed (None: a new one)
+        self._rec_made: int = 0                      # how many invoices it has made so far
+        self._stored: Optional[Dict[str, Any]] = None    # the stored recurring invoice being changed
+        self._copy_from: Optional[str] = None        # the invoice a new one starts as a copy of ("Repeat This Invoice")
+        self._end_date_chosen = False                # the last date was picked (or loaded), not just suggested
+        self._suggesting_end = False
+        self._make_it_a_recurring_form()
+
+    def _make_it_a_recurring_form(self) -> None:
+        """Gives the invoice form its recurring wording, takes away what a standing order does not have, and adds how often
+        it repeats and when it stops."""
+        back_tip = "Return to the recurring invoices (Esc). Unsaved changes will ask first."
+        for button in (self.top_back_btn, self.back_btn):
+            button.setText("←  Back to Recurring Invoices  (Esc)")
+            button.setToolTip(back_tip)
+        self.title_lbl.setText("New Recurring Invoice")
+        self.save_btn.setText("💾  Save Recurring Invoice  (Ctrl+S)")
+        self.save_btn.setToolTip("Save this recurring invoice (Ctrl+S)")
+        self._details_title.setText("Recurring Invoice Details")
+        self._number_row.label.setText("Recurring Number *")
+        self.invoice_number_entry.setPlaceholderText("REC-001")
+        self.invoice_number_entry.setToolTip("Your own name for this recurring invoice. The invoices it makes get ordinary "
+                                             "invoice numbers.")
+        self._date_row.label.setText("First Invoice On *")
+        self.invoice_date_edit.setToolTip("The date of the first invoice (when you change a recurring invoice: of the next "
+                                          "one). A date that has already passed makes the invoices of the dates since then, "
+                                          "as soon as you save.")
+        # every invoice it makes starts unpaid, with a due date from the payment terms: nothing of that is set here
+        for widget in (self._due_row, self._due_date_row, self._watermark_row, self.no_charge_toggle, self._payments_card):
+            widget.setVisible(False)
+        self.payment_terms_entry.setToolTip("Each invoice gets its due date from these terms: \"Net 15\" is 15 days after the "
+                                            "invoice date, \"Due on receipt\" is the invoice date itself.")
+        self.row_grand_total.set(label="Each Invoice Total:")
+
+        # how often, and when it stops -- in the place of the due date
+        card = self._due_row.parentWidget().layout()
+        at = card.indexOf(self._due_row)
+        self.repeat_combo = QComboBox()
+        for index, (text, _every, _unit) in enumerate(RECURRING_REPEAT_CHOICES):
+            self.repeat_combo.addItem(text, index)
+        self.repeat_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.repeat_combo.setMinimumContentsLength(10)
+        self.repeat_combo.setToolTip("How often an invoice is made: every week, month, quarter or year.")
+        guard_wheel(self.repeat_combo)
+        self.repeat_combo.currentIndexChanged.connect(self._schedule_changed)
+        self._repeat_row = self._labeled("Repeats", self.repeat_combo)
+
+        self.end_combo = QComboBox()
+        for key, text in RECURRING_END_CHOICES:
+            self.end_combo.addItem(text, key)
+        self.end_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.end_combo.setMinimumContentsLength(10)
+        self.end_combo.setToolTip("When the invoices stop: never (until you stop it), after a number of invoices, or after a "
+                                  "last date.")
+        guard_wheel(self.end_combo)
+        self.end_combo.currentIndexChanged.connect(self._on_end_changed)
+        self._end_row = self._labeled("Stops", self.end_combo)
+
+        self.end_count_spin = QSpinBox()
+        self.end_count_spin.setRange(1, RECURRING_COUNT_MAX)
+        self.end_count_spin.setValue(self.DEFAULT_COUNT)
+        self.end_count_spin.setMaximumWidth(130)
+        self.end_count_spin.setToolTip("How many invoices it makes in all. The ones it has already made count too.")
+        guard_wheel(self.end_count_spin)
+        advance_on_enter(self.end_count_spin)
+        self.end_count_spin.valueChanged.connect(self._schedule_changed)
+        self._end_count_row = self._labeled("Number of Invoices", self.end_count_spin)
+
+        self.end_date_edit = make_date_edit()
+        self.end_date_edit.setToolTip("No invoice is dated after this day.")
+        advance_on_enter(self.end_date_edit)
+        self.end_date_edit.dateChanged.connect(self._on_end_date_edited)
+        self._end_date_row = self._labeled("Last Date", self.end_date_edit)
+
+        self.schedule_lbl = make_label("", "muted", wrap=True)
+        for offset, widget in enumerate((self._repeat_row, self._end_row, self._end_count_row, self._end_date_row,
+                                         self.schedule_lbl)):
+            card.insertWidget(at + offset, widget)
+        self._end_count_row.setVisible(False)
+        self._end_date_row.setVisible(False)
+        self.invoice_date_edit.dateChanged.connect(self._on_first_date_changed)
+        self._restore_tab_order()
+
+    def _restore_tab_order(self):
+        super()._restore_tab_order()
+        if not hasattr(self, "end_date_edit"):
+            return                                       # (called while the invoice form is still being built)
+        chain = [self.invoice_date_edit, self.repeat_combo, self.end_combo, self.end_count_spin, self.end_date_edit]
+        for first, second in zip(chain, chain[1:]):
+            QWidget.setTabOrder(first, second)
+
+    # ---- where a recurring invoice comes from and goes to ------------------------------------------------------- #
+    def on_show(self, *args):
+        # (the recurring number to change or None, then perhaps the number of an invoice a new one starts as a copy of)
+        self._copy_from = args[1] if len(args) > 1 and args[1] else None
+        super().on_show(*args[:1])
+
+    def _next_number(self) -> str:
+        return self.db_manager.get_next_recurring_number()
+
+    def _reset(self):
+        super()._reset()
+        self._rec_status, self._rec_made, self._stored = None, 0, None
+        self._end_date_chosen = False
+        self._date_row.label.setText("First Invoice On *")
+        self.repeat_combo.setCurrentIndex(RECURRING_DEFAULT_REPEAT)
+        self.end_combo.setCurrentIndex(0)
+        self.end_count_spin.setValue(self.DEFAULT_COUNT)
+        set_date_edit_from_db(self.end_date_edit, None)
+        self._end_count_row.setVisible(False)
+        self._end_date_row.setVisible(False)
+
+    def _prepare_new(self):
+        super()._prepare_new()
+        if self._copy_from:
+            self._fill_from_invoice(self._copy_from)
+
+    def _fill_from_invoice(self, number: str) -> None:
+        """A new recurring invoice that starts as a copy of an invoice (right-click > Repeat This Invoice): the customer, the
+        items, the GST and the terms are the invoice's, and the first new invoice is dated one period after it."""
+        row = self.db_manager.get_invoice_by_id(number)
+        if row is None:
+            return
+        d = dict(row)
+        own_number = self.invoice_number_entry.text()
+        self._clear_rows()
+        self._fill_from(d)
+        self.invoice_number_entry.setText(own_number)
+        self.no_charge_toggle.setChecked(False)
+        if d.get("is_complimentary"):
+            self.payment_terms_entry.setText(str(CONFIG.get("payment_details", {}).get("payment_terms", "") or ""))
+        # the lines that say where an invoice came from belong to that invoice, not to the ones this will make
+        origin = ("Made from quotation", "Made automatically from recurring invoice")
+        kept = [line for line in str(d.get("notes") or "").splitlines() if not line.startswith(origin)]
+        self.notes_text.setPlainText("\n".join(kept).strip())
+        try:
+            first = recurring_date(datetime.datetime.strptime(str(d.get("invoice_date")), DB_DATE_FORMAT).date(), 1, "month", 1)
+        except (TypeError, ValueError):
+            first = datetime.date.today()
+        set_date_edit_from_db(self.invoice_date_edit, first.strftime(DB_DATE_FORMAT))
+
+    def _fetch_document(self, document_id: str) -> Optional[Dict[str, Any]]:
+        rec = self.db_manager.get_recurring(document_id)
+        if rec is None:
+            return None
+        self._stored = rec
+        self._rec_status, self._rec_made = rec.get("status"), int(rec.get("invoices_made") or 0)
+        d = recurring_as_invoice(rec)
+        d["invoice_date"] = rec.get("next_date") or rec.get("start_date")      # the form shows the date of the NEXT invoice
+        return d
+
+    def _fill_from(self, d: Dict[str, Any]):
+        super()._fill_from(d)
+        if "repeat_every" not in d:                      # an invoice that is being repeated: it has no schedule yet
+            return
+        every, unit = int(d.get("repeat_every") or 1), d.get("repeat_unit") or "month"
+        index = next((i for i, (_text, e, u) in enumerate(RECURRING_REPEAT_CHOICES) if (e, u) == (every, unit)),
+                     RECURRING_DEFAULT_REPEAT)
+        self.repeat_combo.setCurrentIndex(index)
+        self.end_combo.setCurrentIndex(max(0, self.end_combo.findData(d.get("end_mode") or RECURRING_END_NEVER)))
+        self.end_count_spin.setValue(max(1, int(d.get("end_count") or self.DEFAULT_COUNT)))
+        if d.get("end_date"):
+            set_date_edit_from_db(self.end_date_edit, d["end_date"])
+            self._end_date_chosen = True
+        self._date_row.label.setText("Next Invoice On *")
+        self._on_end_changed()
+
+    def _fill_payments(self, invoice_id: str):
+        """A standing order has no payments."""
+
+    def _number_in_use(self, number: str) -> bool:
+        return self.db_manager.get_recurring(number) is not None
+
+    def _store(self, data: Dict[str, Any], is_update: bool, payments: Optional[List[Dict]]) -> Tuple[bool, Optional[str]]:
+        sched = self._schedule()
+        data.update(repeat_every=sched["repeat_every"], repeat_unit=sched["repeat_unit"], end_mode=sched["end_mode"],
+                    end_count=sched["end_count"], end_date=sched["end_date"])
+        return self.db_manager.save_recurring(data, is_update, original_id=self.editing_id)
+
+    def _before_store(self, data: Dict[str, Any]) -> bool:
+        """The last checks of the schedule: the last date must not come before the first invoice, and a first date that has
+        passed makes invoices at once -- the person is asked before that happens."""
+        sched = self._schedule()
+        which = "next" if self.editing_id else "first"
+        if sched["end_mode"] == RECURRING_END_DATE and sched["end_date"] < sched["start_date"]:
+            self._error("Please Check", f"The last date cannot be earlier than the date of the {which} invoice.")
+            return False
+        if self._rec_status == RECURRING_PAUSED:
+            return True                                  # a paused one makes nothing now
+        today = datetime.date.today()
+        due = self._dates_up_to(today, self._running_schedule())
+        if due and due[0] < today:
+            many = len(due) > RECURRING_CATCH_UP_LIMIT
+            count = f"more than {RECURRING_CATCH_UP_LIMIT}" if many else str(len(due))
+            span = (due[0].strftime(DISPLAY_DATE_FORMAT) if len(due) == 1 else
+                    f"{due[0].strftime(DISPLAY_DATE_FORMAT)} to {due[-1].strftime(DISPLAY_DATE_FORMAT)}")
+            return Messagebox.yesno(
+                "Invoices From Past Dates",
+                f"The date of the {which} invoice has already passed. As soon as you save, Vyaprix makes {count} "
+                f"invoice{'' if count == '1' else 's'}, dated {span}.\n\nDo you want to go ahead?", parent=self.controller)
+        return True
+
+    def _after_saved(self, number: str, is_update: bool) -> None:
+        page = self.controller.frames[RecurringFrame]
+        page.show_all()                                  # a filter or a search must not hide what was just saved
+        self.controller.show_frame(RecurringFrame)
+        made = self.controller.make_recurring_invoices(announce=False)     # a date that has come is made at once
+        page.select_number(number)
+        mine = [m for m in made if m["recurring_number"] == number]
+        text = f"Recurring invoice {number} {'updated' if is_update else 'saved'}."
+        if len(mine) == 1:
+            text += f" Invoice {mine[0]['invoice_number']} made."
+        elif mine:
+            text += f" {len(mine)} invoices made."
+        others = [m for m in made if m["recurring_number"] != number]
+        if others:
+            text += " " + recurring_made_text(others)
+        notify(self.controller, text)
+
+    def _go_back(self):
+        self.controller.show_frame(RecurringFrame)
+
+    # ---- no due date: each invoice it makes takes one from the payment terms ------------------------------------- #
+    def _due_on(self) -> bool:
+        """There is no due date here -- so the hidden date field is never read, saved or compared with the invoice date."""
+        return False
+
+    def _set_due_active(self, active: bool):
+        """The "Due On" row stays hidden."""
+
+    def _show_stored_due(self, invoice_date: Optional[str], due: Optional[str]):
+        self._due_days = None
+
+    # ---- the schedule --------------------------------------------------------------------------------------------- #
+    def _repeat(self) -> Tuple[int, str]:
+        """(every, unit) of the chosen "Repeats" entry: (1, "month") for "Every month"."""
+        index = self.repeat_combo.currentData()
+        _text, every, unit = RECURRING_REPEAT_CHOICES[index if isinstance(index, int) else RECURRING_DEFAULT_REPEAT]
+        return every, unit
+
+    def _schedule(self) -> Dict[str, Any]:
+        """What the schedule fields say, in the shape the database keeps a schedule in. The date field is the date of the first
+        invoice -- when a recurring invoice is changed, of its next one."""
+        every, unit = self._repeat()
+        mode = self.end_combo.currentData() or RECURRING_END_NEVER
+        return {"start_date": date_edit_db(self.invoice_date_edit), "repeat_every": every, "repeat_unit": unit,
+                "end_mode": mode, "end_count": int(self.end_count_spin.value()),
+                "end_date": date_edit_db(self.end_date_edit) if mode == RECURRING_END_DATE else None,
+                "made_count": 0, "invoices_made": self._rec_made}
+
+    def _running_schedule(self) -> Dict[str, Any]:
+        """The schedule as the database will go on with it: a stored one whose next date and rhythm are left alone carries on
+        exactly as it was (so a start on the 31st keeps landing on the last day of a short month), anything else starts again
+        from the date shown."""
+        sched, old = self._schedule(), self._stored
+        if old and sched["start_date"] == old.get("next_date") and (sched["repeat_every"], sched["repeat_unit"]) == (
+                old.get("repeat_every"), old.get("repeat_unit")):
+            sched.update(start_date=old["start_date"], made_count=int(old.get("made_count") or 0))
+        return sched
+
+    @staticmethod
+    def _dates_up_to(today: datetime.date, sched: Mapping[str, Any]) -> List[datetime.date]:
+        """The dates of the schedule that are not after `today` (at most one more than a catch-up makes)."""
+        out: List[datetime.date] = []
+        for day in recurring_upcoming(sched, RECURRING_CATCH_UP_LIMIT + 1):
+            if day > today:
+                break
+            out.append(day)
+        return out
+
+    def _schedule_changed(self, *_):
+        if not self._loading:
+            self._refresh_schedule()
+
+    def _on_end_changed(self, *_):
+        mode = self.end_combo.currentData()
+        self._end_count_row.setVisible(mode == RECURRING_END_COUNT)
+        self._end_date_row.setVisible(mode == RECURRING_END_DATE)
+        if mode == RECURRING_END_DATE and not self._end_date_chosen and not self._loading:
+            self._suggest_end_date()
+        self._schedule_changed()
+
+    def _on_first_date_changed(self, *_):
+        if self._loading:
+            return
+        if self.end_combo.currentData() == RECURRING_END_DATE and not self._end_date_chosen:
+            self._suggest_end_date()
+        self._refresh_schedule()
+
+    def _on_end_date_edited(self, *_):
+        if not self._suggesting_end:
+            self._end_date_chosen = True
+        self._schedule_changed()
+
+    def _suggest_end_date(self) -> None:
+        """"After a last date" starts at a year of invoices: the day before the first date comes round again next year."""
+        first = date_edit_value(self.invoice_date_edit)
+        last = add_months(first, 12) - datetime.timedelta(days=1)
+        self._suggesting_end = True
+        try:
+            self.end_date_edit.setDate(QDate(last.year, last.month, last.day))
+        finally:
+            self._suggesting_end = False
+
+    def _refresh_schedule(self) -> None:
+        """Says in words which dates the schedule gives, so that what "Repeats" and "Stops" mean is never a guess."""
+        sched = self._running_schedule()
+        coming = recurring_upcoming(sched, self.SHOWN_DATES + 1)
+        editing = bool(self.editing_id)
+        if not coming:
+            text = "No invoice will be made: the schedule ends before its next date."
+        else:
+            shown = [day.strftime(DISPLAY_DATE_FORMAT) for day in coming[:self.SHOWN_DATES]]
+            listed = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
+            more = len(coming) > self.SHOWN_DATES
+            if len(shown) == 1 and not more:
+                text = f"{'One more invoice' if editing else 'One invoice'} will be made, dated {listed}. Then it stops."
+            else:
+                text = (("The next invoices will be dated " if editing else "Invoices will be dated ") + listed +
+                        (" and so on." if more else ". Then it stops."))
+            if self._rec_status != RECURRING_PAUSED:
+                due = self._dates_up_to(datetime.date.today(), sched)
+                if len(due) == 1:
+                    text += f" The {'next' if editing else 'first'} one is made as soon as you save."
+                elif due:
+                    many = len(due) if len(due) <= RECURRING_CATCH_UP_LIMIT else "Many"
+                    text += f" {many} invoices, dated up to today, are made as soon as you save."
+        if editing and self._rec_made:
+            text += f" It has made {self._rec_made} invoice{'' if self._rec_made == 1 else 's'} so far."
+        self.schedule_lbl.setText(text)
+
+    def _snapshot_extras(self) -> Dict[str, Any]:
+        if not hasattr(self, "end_date_edit"):
+            return {}
+        mode = self.end_combo.currentData()
+        return {"repeat": self.repeat_combo.currentData(), "end_mode": mode, "end_count": self.end_count_spin.value(),
+                "end_date": date_edit_db(self.end_date_edit) if mode == RECURRING_END_DATE else None}
+
+    # ---- the totals: no payments, no balance --------------------------------------------------------------------- #
+    def _recalc_totals(self, *_):
+        super()._recalc_totals()
+        if self._loading:
+            return
+        self.row_paid.setVisible(False)
+        self.row_balance.setVisible(False)
+        status = self._rec_status or ""
+        self._set_badge(status.upper(), RECURRING_TONES.get(status, "secondary"))
+        self._refresh_schedule()
 
 
 # =============================================================================
@@ -14700,7 +15717,8 @@ class ShortcutManager:
     #: What each page is called on the shortcut list (the list is for people, not programmers).
     _PAGE_NAMES = {"DashboardFrame": "Invoices page", "ClientsFrame": "Clients page", "CatalogFrame": "Items page",
                    "InvoiceFormFrame": "Invoice form", "QuotationsFrame": "Quotations page",
-                   "QuotationFormFrame": "Quotation form", "SettingsFrame": "Settings"}
+                   "QuotationFormFrame": "Quotation form", "RecurringFrame": "Recurring Invoices page",
+                   "RecurringFormFrame": "Recurring invoice form", "SettingsFrame": "Settings"}
 
     def register_contextual(self, sequences, frame_class: Type, handler: Callable[[], None],
                             description: str, group: str, display: Optional[str] = None,
@@ -14806,6 +15824,9 @@ class InvoiceApp(QMainWindow):
         self._build_shell(cfg, progress=self._startup_step)
         self._setup_keyboard_shortcuts()
         self._startup_step(0.92)
+        # Recurring invoices whose dates came while Vyaprix was closed are made now, so the Invoices list already has them
+        # when it first appears (the person is told about them once the window is up: _tell_recurring_news).
+        self._recurring_news: Tuple[List[Dict[str, Any]], List[str]] = self._run_recurring()
         self.show_frame(DashboardFrame)
 
         # Worker threads hand results back through task_queue; this timer picks them up on the GUI thread. It is
@@ -14814,6 +15835,11 @@ class InvoiceApp(QMainWindow):
         self._poll_timer.setSingleShot(True)
         self._poll_timer.timeout.connect(self._poll_queue)
         self._poll_timer.start(self.POLL_INTERVAL_MS)
+        # ... and every half hour a recurring invoice whose date comes while Vyaprix stays open is made (re-armed after each look)
+        self._recurring_timer = QTimer(self)
+        self._recurring_timer.setSingleShot(True)
+        self._recurring_timer.timeout.connect(self._recurring_tick)
+        self._recurring_timer.start(RECURRING_CHECK_MINUTES * 60 * 1000)
 
         # 2. HAND OVER from the opening screen to the main window the moment the opening animation has played out (it
         #    always plays for a short while, however fast start-up was). The timer is only a safety net.
@@ -14968,6 +15994,7 @@ class InvoiceApp(QMainWindow):
             self.frames[DashboardFrame].play_intro()
         except Exception:                       # the figures running up is a nicety; the program is open either way
             logger.debug("Could not play the opening movement", exc_info=True)
+        QTimer.singleShot(0, self._tell_recurring_news)
         self._warn_if_fallback_font()
 
     def _close_splash(self, fade: bool = False) -> None:
@@ -15036,8 +16063,9 @@ class InvoiceApp(QMainWindow):
         column.addWidget(self.progress_panel)
 
         self.frames: Dict[Type, QWidget] = {}
-        for FrameClass, done in ((DashboardFrame, 0.45), (ClientsFrame, 0.55), (CatalogFrame, 0.63), (QuotationsFrame, 0.70),
-                                 (InvoiceFormFrame, 0.80), (QuotationFormFrame, 0.88)):
+        for FrameClass, done in ((DashboardFrame, 0.45), (ClientsFrame, 0.52), (CatalogFrame, 0.58), (QuotationsFrame, 0.64),
+                                 (RecurringFrame, 0.69), (InvoiceFormFrame, 0.76), (QuotationFormFrame, 0.82),
+                                 (RecurringFormFrame, 0.88)):
             frame = FrameClass(self.container, self)
             self.frames[FrameClass] = frame
             self.container.addWidget(frame)
@@ -15073,6 +16101,9 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+N", CatalogFrame,     self._sc_new_catalog_item, "New Item",    around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", QuotationsFrame,  self._sc_new_quotation,    "New Quotation", around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", QuotationFormFrame, self._sc_new_quotation,  "New Quotation", around, show_in_reference=False)
+        sc.register_contextual("Ctrl+N", RecurringFrame, self._sc_new_recurring, "New Recurring Invoice", around, display="Ctrl+N")
+        sc.register_contextual("Ctrl+N", RecurringFormFrame, self._sc_new_recurring, "New Recurring Invoice", around,
+                               show_in_reference=False)
         # Also meaningful while already on the invoice form (start another blank one); kept out of the reference card
         # to avoid a confusing near-duplicate line right under "New Invoice (Invoices page)".
         sc.register_contextual("Ctrl+N", InvoiceFormFrame, self._sc_new_invoice,      "New Invoice", around, show_in_reference=False)
@@ -15090,10 +16121,15 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+R", DashboardFrame, self._sc_refresh_dashboard,   "Show the Latest Invoices",    around, display="Ctrl+R")
         sc.register_contextual("Ctrl+A", DashboardFrame, self._sc_select_all_invoices, "Select All Invoices",         around, display="Ctrl+A")
 
+        sc.register_contextual("Ctrl+Shift+R", DashboardFrame, self._sc_open_recurring, "Open the Recurring Invoices Page", around,
+                               display="Ctrl+Shift+R")
+
         # ---- Contextual: Clients / Items search boxes -----------------------
         sc.register_contextual("Ctrl+F", ClientsFrame, lambda: self.frames[ClientsFrame].focus_search(), "Search", around, display="Ctrl+F")
         sc.register_contextual("Ctrl+F", CatalogFrame, lambda: self.frames[CatalogFrame].focus_search(), "Search", around, display="Ctrl+F")
         sc.register_contextual("Ctrl+F", QuotationsFrame, lambda: self.frames[QuotationsFrame].focus_search(), "Search", around,
+                               display="Ctrl+F")
+        sc.register_contextual("Ctrl+F", RecurringFrame, lambda: self.frames[RecurringFrame].focus_search(), "Search", around,
                                display="Ctrl+F")
 
         # ---- Contextual: Invoice Form -------------------------------------
@@ -15120,6 +16156,19 @@ class InvoiceApp(QMainWindow):
                                auto_repeat=True)
         sc.register_contextual("F2", quote, self._sc_edit_quote_item, "Edit the Selected Item", writing, show_in_reference=False)
         sc.register_contextual("Esc", quote, self._sc_back_to_quotations, "Back to the Quotations Page", writing,
+                               show_in_reference=False)
+        # ... and so is the recurring invoice form
+        rec = RecurringFormFrame
+        sc.register_contextual("Ctrl+S", rec, self._sc_save_recurring, "Save the Recurring Invoice", writing, show_in_reference=False)
+        sc.register_contextual("Ctrl+Shift+A", rec, self._sc_add_recurring_item, "Add an Item", writing, show_in_reference=False)
+        sc.register_contextual(("Ctrl+=", "Ctrl++"), rec, self._sc_add_recurring_item, "Add Another Item", writing,
+                               show_in_reference=False, auto_repeat=True)
+        sc.register_contextual("Ctrl+Shift+Del", rec, self._sc_remove_recurring_item, "Remove the Selected Item", writing,
+                               show_in_reference=False, auto_repeat=True)
+        sc.register_contextual("Ctrl+-", rec, self._sc_remove_recurring_item, "Remove an Item", writing, show_in_reference=False,
+                               auto_repeat=True)
+        sc.register_contextual("F2", rec, self._sc_edit_recurring_item, "Edit the Selected Item", writing, show_in_reference=False)
+        sc.register_contextual("Esc", rec, self._sc_back_to_recurring, "Back to the Recurring Invoices Page", writing,
                                show_in_reference=False)
         # Native Qt field traversal / per-widget Enter handling, not a central registration -- documented here anyway
         # so the reference card stays the one complete list of shortcuts.
@@ -15174,6 +16223,29 @@ class InvoiceApp(QMainWindow):
 
     def _sc_back_to_quotations(self):
         self.show_frame(QuotationsFrame)
+
+    def _sc_new_recurring(self):
+        """Ctrl+N on the Recurring Invoices page, or on its form: start a fresh recurring invoice (show_frame() asks first
+        when the form has unsaved changes)."""
+        self.show_frame(RecurringFormFrame)
+
+    def _sc_open_recurring(self):
+        self.show_frame(RecurringFrame)
+
+    def _sc_save_recurring(self):
+        self.frames[RecurringFormFrame].save()
+
+    def _sc_add_recurring_item(self):
+        self.frames[RecurringFormFrame].add_item()
+
+    def _sc_remove_recurring_item(self):
+        self.frames[RecurringFormFrame].remove_selected_item()
+
+    def _sc_edit_recurring_item(self):
+        self.frames[RecurringFormFrame].edit_selected_item()
+
+    def _sc_back_to_recurring(self):
+        self.show_frame(RecurringFrame)
 
     def _sc_new_catalog_item(self):
         self.frames[CatalogFrame].new_catalog_item()
@@ -15253,7 +16325,7 @@ class InvoiceApp(QMainWindow):
         page_changed = frame_class is not previous
         self.container.setCurrentWidget(frame)
         # The invoice form belongs to the Invoices page in the menu (that button stays highlighted while it is open), the
-        # quotation form to the Quotations page.
+        # quotation form to the Quotations page; the Recurring Invoices page and its form belong to Invoices again.
         active = (frame_class.__name__ if frame_class in (DashboardFrame, ClientsFrame, CatalogFrame, QuotationsFrame) else
                   "QuotationsFrame" if frame_class is QuotationFormFrame else "DashboardFrame")
         self.sidebar.set_active(active)
@@ -15271,6 +16343,8 @@ class InvoiceApp(QMainWindow):
             "InvoiceFormFrame": InvoiceFormFrame,
             "QuotationsFrame": QuotationsFrame,
             "QuotationFormFrame": QuotationFormFrame,
+            "RecurringFrame": RecurringFrame,
+            "RecurringFormFrame": RecurringFormFrame,
         }
         self.show_frame(mapping[name])
 
@@ -15381,6 +16455,48 @@ class InvoiceApp(QMainWindow):
         notify(self, f"Invoice {result} made from quotation {number}.")
         self.show_frame(InvoiceFormFrame, result)
 
+    # ---- recurring invoices: the invoices that have come due ------------------------------------------------------ #
+    def _run_recurring(self) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Makes the invoices that have come due (DatabaseManager.make_due_recurring). Returns (the invoices made, a sentence
+        for each recurring invoice that could not be done). It never raises: this runs while Vyaprix is opening."""
+        try:
+            return self.db_manager.make_due_recurring()
+        except Exception as exc:
+            logger.error("Could not make the recurring invoices: %s", exc, exc_info=True)
+            return [], []
+
+    def _announce_recurring(self, made: List[Dict[str, Any]], problems: List[str], announce: bool, refresh: bool) -> None:
+        """Tells the person what the recurring invoices have just done: a pop-up message for the invoices made (when
+        `announce`), a box for each problem, and the page on screen shows them (when `refresh`) if it is a list of them."""
+        if made:
+            current = self._current_frame_class
+            if refresh and current in (DashboardFrame, RecurringFrame):
+                self.frames[current].on_show()
+            if announce:
+                notify(self, recurring_made_text(made))
+        for text in problems:
+            Messagebox.show_error("Recurring Invoice", text, parent=self)
+
+    def make_recurring_invoices(self, announce: bool = True) -> List[Dict[str, Any]]:
+        """Makes the invoices that have come due now and shows them (the Invoices page or the Recurring Invoices page, if
+        one is on screen). Done when a recurring invoice is saved or resumed, and every half hour. Returns the invoices made."""
+        made, problems = self._run_recurring()
+        self._announce_recurring(made, problems, announce, True)
+        return made
+
+    def _tell_recurring_news(self) -> None:
+        """Once the window is up: what the recurring invoices made while Vyaprix was opening."""
+        made, problems = self._recurring_news
+        self._recurring_news = ([], [])
+        self._announce_recurring(made, problems, True, False)
+
+    def _recurring_tick(self) -> None:
+        try:
+            self.make_recurring_invoices()
+        finally:
+            if not self._closing_for_good:
+                self._recurring_timer.start(RECURRING_CHECK_MINUTES * 60 * 1000)
+
     def _on_settings_saved(self, new_theme: Optional[str] = None) -> None:
         # 1. LIVE THEME SWITCHING: one application-wide stylesheet + palette swap re-colours every widget that exists,
         #    including the multi-line boxes the Tk build had to walk and re-theme by hand (_retheme_text_widgets). (Colours
@@ -15457,6 +16573,7 @@ class InvoiceApp(QMainWindow):
             return
         self._handed_over = True            # a hand-over from the opening card that is still on its way must not bring a closed window back
         self._poll_timer.stop()
+        self._recurring_timer.stop()
         self._splash_timer.stop()
         self.memory.stop()
         self._close_splash()
