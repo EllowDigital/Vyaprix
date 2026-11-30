@@ -5,15 +5,16 @@
 -   Performance and UI/UX improvements.
 
 #  Planned / Pending:
--   Monthly Sales & GST Reports.
 -   Add custom units for invoice items and introduce a **Multi Manager** option in the sidebar, allowing users to create, edit, 
     and manage units. Also include other essential invoice-related customisation options to provide users with a more flexible
     and personalised invoicing experience.
 
-#   In Progress / Working:**
--   Recurring Invoices.
+#   In Progress / Working:
+-   Fixing Calendar UI and Amount in Words bugs.
 
 #   Released / Completed:
--   Overdue Payment Reminders via : v2.4 to v2.5
--   Quotation-to-Invoice Conversion. : v2.4 to v2.5
--   Customer Statements.: v2.4 to v2.5
+-   Payment reminders	2.5.83–87
+-   Customer statements	2.5.88–93
+-   Quotations that turn into invoices	2.5.94–100
+-   Recurring invoices	2.5.101–107
+-   Monthly sales and GST report	2.5.108–112

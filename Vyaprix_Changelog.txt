@@ -4,14 +4,14 @@ The record of every version and build of Vyaprix, newest first.
 ====================================================================================================
 
   Latest version : v2.5
-  Latest build   : 2.5.107
-  Released on    : 29 November 2026
+  Latest build   : 2.5.112
+  Released on    : 30 November 2026
 
 
 HOW TO READ THIS FILE
 ----------------------------------------------------------------------------------------------------
   - Versions are listed newest first. Changes that carry a build number are listed newest first too.
-  - A build number looks like 2.5.107. The first part is the version (here v2.5). The last part
+  - A build number looks like 2.5.112. The first part is the version (here v2.5). The last part
     counts every change made to Vyaprix since version v1.5 (build 1.5.2), so every change adds one
     to it and it never goes back.
   - A version carries the date its newest build was handed over.
@@ -20,8 +20,8 @@ HOW TO READ THIS FILE
 
 VERSIONS AT A GLANCE
 ----------------------------------------------------------------------------------------------------
-  v2.5  -  newest build 2.5.107  -  29 November 2026  -  25 changes
-        Payment reminders, customer statements, quotations and recurring invoices
+  v2.5  -  newest build 2.5.112  -  30 November 2026  -  30 changes
+        Payment reminders, customer statements, quotations, recurring invoices and a sales and GST report
   v2.4  -  newest build 2.4.82  -  23 November 2026  -  46 changes
         A friendlier Vyaprix: correct amounts, easier payments and plain wording
   v2.3  -  newest build 2.3.36  -  12 November 2026  -  12 changes
@@ -37,7 +37,8 @@ VERSIONS AT A GLANCE
 
 BUILDS HANDED OVER
 ----------------------------------------------------------------------------------------------------
-  Build 2.5.107   29 November 2026   (latest)
+  Build 2.5.112   30 November 2026   (latest)
+  Build 2.5.107   29 November 2026
   Build 2.5.100   27 November 2026
   Build 2.5.93   26 November 2026
   Build 2.5.87   25 November 2026
@@ -56,9 +57,54 @@ BUILDS HANDED OVER
 
 
 ====================================================================================================
-v2.5 - Payment reminders, customer statements, quotations and recurring invoices
-Released 29 November 2026  |  newest build 2.5.107  |  25 changes
+v2.5 - Payment reminders, customer statements, quotations, recurring invoices and a sales and GST report
+Released 30 November 2026  |  newest build 2.5.112  |  30 changes
 ====================================================================================================
+
+BUILDS 2.5.108 TO 2.5.112 - 30 November 2026
+
+  2.5.112  The menu has one more entry, Reports. To keep every entry in view in a window that is not
+           very tall, the menu buttons are a little slimmer there and the menu switches to its slim
+           header slightly earlier. The four boxes on the Reports page use a smaller type when an
+           amount would not fit, so even an amount in the crores is never cut off. Help has a new
+           topic, "See your sales and GST for a month", with a button that opens the Reports page,
+           and the shortcut list shows the new keys: Ctrl+P (View or Print the Report) and Ctrl+E
+           (Save the Report as a Spreadsheet).
+
+  2.5.111  "Save as Spreadsheet" (or Ctrl+E) saves the month as a file that opens in Excel, to give
+           to your accountant: a few lines about the report, the summary, the GST by rate, the HSN /
+           SAC summary and every invoice with its customer's GSTIN. Amounts are plain numbers with
+           two places, so a spreadsheet can add them up, dates are written year-month-day, and every
+           name and symbol, including the rupee sign, shows correctly. The file name already says
+           the month, and the save window opens in the folder you used last.
+
+  2.5.110  "View / Print" (or Ctrl+P) makes the month's report as a PDF on a landscape A4 page, in
+           your own letterhead, logo and invoice look. It shows the month, the four headline
+           figures, the GST by rate, the HSN / SAC summary and every invoice with its CGST, SGST and
+           IGST; a long list carries on over more pages with its headings repeated and "Page x of y"
+           at the bottom. It opens in the same window as an invoice, so you can print it, save a
+           copy or share it by WhatsApp or email in report wording ("Please find attached the sales
+           and GST report ... for January 2026"). Reports are kept in their own "reports" folder
+           next to your invoices.
+
+  2.5.109  The Reports page always agrees with your invoices to the paisa. Every figure comes from
+           the same sums that print on each invoice, so an invoice counts for exactly its own
+           taxable value, CGST, SGST, IGST, round off and total, and the three lists add up to the
+           same totals. An invoice belongs to the month of its invoice date. Invoices with a
+           different GST rate on each item, an overall discount, IGST, no GST at all or a rounded
+           total are all handled. In the HSN / SAC list an invoice's overall discount and GST are
+           shared out over its lines in proportion to what each line is worth, and every HSN / SAC
+           code is shown with its unit, its GST rate and the quantity sold.
+
+  2.5.108  A new "Reports" entry in the menu opens the Reports page, which shows your sales and GST
+           for one month. Pick the month with the two arrows or the Month and Year lists, or press
+           This Month or Last Month; the arrows stop at the first month that has an invoice and at
+           the newest month. Four boxes at the top show how many invoices you made, your sales (what
+           you billed before GST, after discounts), the GST you charged and the total you billed.
+           Below them the same month is shown three ways: By GST Rate, By HSN / SAC and Invoices,
+           each with a bold Total line. Free invoices are not counted, and a line under the lists
+           says how many there were. A month with no invoices says so in words instead of showing a
+           page of zeros. Double-click an invoice in the Invoices list to open it.
 
 BUILDS 2.5.101 TO 2.5.107 - 29 November 2026
 
@@ -463,7 +509,7 @@ Not needed by users. Remove this part before publishing the file online, if you 
 Recording the next build
   1. Add a line for every change at the top of the newest version's section above, newest first,
      each with its build number. The number counts every change made since v1.5, so after build
-     2.5.107 comes 2.5.108.
+     2.5.112 comes 2.5.113.
   2. In section 1 of Vyaprix.py set APP_BUILD_VERSION to the same number and APP_RELEASE_DATE to the
      day the build is handed over (and APP_VERSION when a new version starts). These values are what
      the About window, the opening screen, the menu and the PDF invoices show.
@@ -471,7 +517,7 @@ Recording the next build
      "Builds handed over" lists, and the heading of the version (its date, newest build and number
      of changes).
   4. A new version starts a new section above v2.5 with its own heading, date and title. Its build
-     numbers continue the same count: v2.6 would begin with build 2.6.108.
+     numbers continue the same count: v2.6 would begin with build 2.6.113.
 
 Where the version information lives in the program
   APP_NAME, APP_VERSION, APP_BUILD_VERSION, APP_RELEASE_DATE and APP_TAGLINE, in section 1 of

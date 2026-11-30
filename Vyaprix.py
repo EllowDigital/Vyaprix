@@ -72,7 +72,7 @@ from PySide6.QtWidgets import (
 lazy from reportlab.lib import colors
 lazy from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 lazy from reportlab.lib.fonts import addMapping
-lazy from reportlab.lib.pagesizes import A4
+lazy from reportlab.lib.pagesizes import A4, landscape
 lazy from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 lazy from reportlab.lib.units import cm
 lazy from reportlab.lib.utils import simpleSplit
@@ -125,8 +125,8 @@ else:
 # build to that file.
 APP_NAME: str          = "Vyaprix"
 APP_VERSION: str       = "v2.5"
-APP_BUILD_VERSION: str = "2.5.107"
-APP_RELEASE_DATE: str  = "29 November 2026"
+APP_BUILD_VERSION: str = "2.5.112"
+APP_RELEASE_DATE: str  = "30 November 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -175,6 +175,7 @@ INVOICES_DIR: Path     = DATA_DIR / "invoices"
 BATCH_DIR: Path        = INVOICES_DIR / "_batches"
 STATEMENTS_DIR: Path   = DATA_DIR / "statements"
 QUOTATIONS_DIR: Path   = DATA_DIR / "quotations"
+REPORTS_DIR: Path      = DATA_DIR / "reports"
 PRINT_BATCH_SIZE: int  = 100  # bulk print merges PDFs in groups of this size -- see DashboardFrame._bulk_print_work
 LOGS_DIR: Path         = DATA_DIR / "logs"
 
@@ -214,7 +215,7 @@ def _initialize_environment() -> None:
     """Create mutable directories and copy default assets/fonts on first launch."""
     directories_to_create = (
         DATA_DIR, ASSETS_DIR, DATA_FONTS_DIR,
-        INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, LOGS_DIR
+        INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, REPORTS_DIR, LOGS_DIR
     )
     for directory in directories_to_create:
         directory.mkdir(parents=True, exist_ok=True)
@@ -1886,6 +1887,23 @@ class DatabaseManager:
             profile["gstin"] = profile["gstin"] or str(inv.get("client_gstin") or "")
         return profile
 
+    def get_sales_report(self, year: int, month: int) -> Dict[str, Any]:
+        """The sales and GST report of one calendar month: every invoice dated in it (see build_sales_report)."""
+        first, last = report_month_days(year, month)
+        with closing(self._conn()) as c:
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM invoices WHERE invoice_date >= ? AND invoice_date <= ?",
+                (first.strftime(DB_DATE_FORMAT), last.strftime(DB_DATE_FORMAT))).fetchall()]
+        return build_sales_report(year, month, rows)
+
+    def get_invoice_dates(self) -> Tuple[Optional[datetime.date], Optional[datetime.date]]:
+        """(the date of the oldest invoice, the date of the newest) -- (None, None) while there is no invoice with a date."""
+        with closing(self._conn()) as c:
+            row = c.execute("SELECT MIN(invoice_date) AS first, MAX(invoice_date) AS last FROM invoices "
+                            "WHERE invoice_date IS NOT NULL AND invoice_date != ''").fetchone()
+        first, last = _db_date(row["first"]), _db_date(row["last"])
+        return (first, last) if first and last else (None, None)
+
     def get_all_invoices(self, search_query: str = "", status_filter: str = "All") -> List[sqlite3.Row]:
         clauses, params = [], []
         if search_query:
@@ -2540,7 +2558,7 @@ class DatabaseManager:
 # Every copy of the database goes through SQLite's own online-backup API instead of a raw file copy. A raw copy of a
 # WAL-mode database can silently miss recent changes that still sit in the -wal file; the backup API always produces
 # a complete, consistent file, and it works while the application has the database open.
-_FILE_DIALOG_STATE: Dict[str, Optional[str]] = {"backup_dir": None, "import_dir": None, "asset_dir": None}
+_FILE_DIALOG_STATE: Dict[str, Optional[str]] = {"backup_dir": None, "import_dir": None, "asset_dir": None, "report_dir": None}
 
 
 def _start_dir(key: str) -> Path:
@@ -2924,11 +2942,15 @@ class PDFGenerator:
         self.is_gst   = bool(data.get("is_gst_invoice", 1))
         self.tax_mode = (data.get("tax_mode") or TAX_MODE_OVERALL) if self.is_gst else TAX_MODE_OVERALL
         self.styles   = self._setup_styles()
-        self.page_height = A4[1] - (self.MARGIN_TOP + self.MARGIN_BOTTOM) * cm      # what a page can hold, in points
+        self.page_height = self._page_size()[1] - (self.MARGIN_TOP + self.MARGIN_BOTTOM) * cm      # what a page can hold, in points
         self.tight      = False                  # laying out with tighter gaps (the auto-fit pass)
         self.tightened  = False                  # the tight layout is the one that was printed
         self.page_count = 0                      # pages of the last layout
         self._room_left = 0.0                    # room left under the last flowable of the last layout, in points
+
+    def _page_size(self) -> Tuple[float, float]:
+        """The size of a page in points: A4 upright (the sales report prints on a landscape one)."""
+        return A4
 
     def _g(self, points: float) -> float:
         """A gap or padding: as designed, or scaled down in the auto-fit pass."""
@@ -3635,7 +3657,8 @@ class PDFGenerator:
             return
         canvas.saveState()
         canvas.setFillColor(colors.HexColor(self.tpl.bar))
-        canvas.rect(0, A4[1] - 0.6*cm, A4[0], 0.6*cm, stroke=0, fill=1)
+        page_width, page_height = self._page_size()
+        canvas.rect(0, page_height - 0.6*cm, page_width, 0.6*cm, stroke=0, fill=1)
         canvas.restoreState()
 
     def _fit_text(self, canvas, text: str, max_width: float, size: float, font: Optional[str] = None) -> str:
@@ -3657,7 +3680,7 @@ class PDFGenerator:
 
     def _draw_running_header(self, canvas):
         """Pages after the first: whose invoice this is, so a loose sheet can be identified and filed."""
-        width, height = A4
+        width, height = self._page_size()
         left, right = self.MARGIN_X * cm, width - self.MARGIN_X * cm
         canvas.saveState()
         canvas.setFont(self.bold, 9)
@@ -3698,7 +3721,7 @@ class PDFGenerator:
         if entry is None:
             return
         words, colour, biggest = entry
-        page_width, page_height = A4
+        page_width, page_height = self._page_size()
         size = min(biggest, page_width * self.STAMP_WIDTH / self.STAMP_COS / max(canvas.stringWidth(words, self.bold, 1), 0.01))
         canvas.saveState()
         canvas.setFont(self.bold, size)
@@ -3711,7 +3734,7 @@ class PDFGenerator:
 
     def _draw_footer(self, canvas, page: int, total: int):
         """A hairline, the invoice number, the footer note from Settings (up to two lines) and "Page x of y"."""
-        width, _height = A4
+        width, _height = self._page_size()
         left, right = self.MARGIN_X * cm, width - self.MARGIN_X * cm
         first = 1.45 * cm                                   # baseline of the first line of text
         canvas.saveState()
@@ -3784,7 +3807,7 @@ class PDFGenerator:
         """Lays the whole invoice out on A4 pages and writes the PDF to `target` (a path or a file-like object). Leaves
         the number of pages in self.page_count and the room left on the last page in self._room_left."""
         title, subject = self._document_info()
-        doc = BaseDocTemplate(target, pagesize=A4,
+        doc = BaseDocTemplate(target, pagesize=self._page_size(),
                               rightMargin=self.MARGIN_X*cm, leftMargin=self.MARGIN_X*cm,
                               topMargin=self.MARGIN_TOP*cm, bottomMargin=self.MARGIN_BOTTOM*cm,
                               title=title, author=compose_your_name(self.config), subject=subject,
@@ -3792,7 +3815,7 @@ class PDFGenerator:
         # A frame without padding: every table is exactly as wide as the printable area, so the page edges line up.
         frame = Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height, id="page",
                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
-        doc.addPageTemplates([PageTemplate(id="invoice", frames=[frame], onPage=self._on_page, pagesize=A4)])
+        doc.addPageTemplates([PageTemplate(id="invoice", frames=[frame], onPage=self._on_page, pagesize=self._page_size())])
         story = self._build_story(doc.width)
         story.append(self._tail_marker())
         doc.build(story, canvasmaker=self._numbered_canvas())
@@ -4297,6 +4320,438 @@ def make_statement(db: "DatabaseManager", client_name: str, start: datetime.date
                   "statement_period": statement_period_text(start, end), "amount_due": statement["closing"]}
 
 
+# =============================================================================
+#  SALES AND GST REPORT
+# =============================================================================
+MONTH_NAMES: Tuple[str, ...] = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+                                "October", "November", "December")
+_REPORT_FIGURES: Tuple[str, ...] = ("taxable", "cgst", "sgst", "igst")       # what every line of the report adds up
+
+
+def report_month_text(year: int, month: int) -> str:
+    """"November 2026"."""
+    return f"{MONTH_NAMES[month - 1]} {year}"
+
+
+def report_month_days(year: int, month: int) -> Tuple[datetime.date, datetime.date]:
+    """The first and the last day of a calendar month."""
+    first = datetime.date(year, month, 1)
+    return first, add_months(first, 1) - datetime.timedelta(days=1)
+
+
+def gst_rate_text(rate: Optional[float]) -> str:
+    """"18%" or "0.25%" -- and "No GST" for an invoice that charges no GST at all."""
+    return "No GST" if rate is None else f"{float(rate):g}%"
+
+
+def _number_key(number: Any) -> Tuple:
+    """Puts invoice numbers (and HSN codes) in the order people count them: INV-2 comes before INV-10."""
+    return tuple((0, int(part), "") if part.isdecimal() else (1, 0, part.casefold())
+                 for part in re.split(r"(\d+)", str(number or "")) if part)
+
+
+def _spread(total: Decimal, weights: List[Decimal]) -> List[Decimal]:
+    """`total` shared out over lines in proportion to `weights` (see _allocate_2dp), so that the shares always add up to
+    exactly `total`: when every weight is nothing, the first line takes it all."""
+    shares = _allocate_2dp(total, weights)
+    missing = total - sum(shares, Decimal("0"))
+    if shares and missing != 0:
+        shares[0] += missing
+    return shares
+
+
+def _report_item_rate(item: Dict[str, Any], default: Decimal) -> Decimal:
+    """The GST rate of one line of an invoice that has a rate for every item, worked out exactly as the invoice's own totals
+    work it out: a line without a rate takes the invoice's rate."""
+    raw = item.get("tax_rate")
+    try:
+        rate = default if raw is None or raw == "" else Decimal(str(raw or 0))
+    except ArithmeticError:
+        rate = default
+    return max(Decimal("0"), min(rate, Decimal("100")))
+
+
+def _blank_figures(**fields: Any) -> Dict[str, Any]:
+    """A line of the report with nothing added up in it yet."""
+    line = dict(fields)
+    line.update({name: Decimal("0.00") for name in _REPORT_FIGURES})
+    return line
+
+
+def _add_figures(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+    for name in _REPORT_FIGURES:
+        target[name] += source[name]
+
+
+def _report_invoice(row: Dict[str, Any]) -> Dict[str, Any]:
+    """One invoice as the report sees it: its figures, what it charged at each GST rate ("groups") and its lines for the
+    HSN / SAC summary ("lines"). Every figure comes from DatabaseManager.totals_for -- the very sum the invoice's own PDF
+    prints -- so the report cannot disagree with an invoice. The HSN / SAC lines share each rate's figures out in
+    proportion to what the lines are worth, so they add up to exactly the invoice's figures (to the paisa)."""
+    try:
+        items = json.loads(row.get("items") or "[]")
+    except (TypeError, ValueError):
+        items = []
+    items = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    totals = DatabaseManager.totals_for(row, items)
+    is_gst = bool(row.get("is_gst_invoice", 1))
+    igst_invoice = is_gst and (row.get("gst_type") or "CGST/SGST") == "IGST"
+    per_item = is_gst and (row.get("tax_mode") or TAX_MODE_OVERALL) == TAX_MODE_PER_ITEM
+    default_rate = Decimal(str(safe_float(row.get("tax_rate")) or 0)) if is_gst else Decimal("0")
+    taxable = _round2(totals["taxable"])
+
+    groups: List[Dict[str, Any]] = []                      # what was charged at each rate (None: no GST on the invoice)
+    if is_gst and totals["tax_groups"]:
+        for g in totals["tax_groups"]:
+            groups.append(_blank_figures(rate=float(g["rate"])) | {
+                "taxable": _round2(g["taxable"]),
+                "cgst": Decimal("0.00") if igst_invoice else _round2(g["cgst"]),
+                "sgst": Decimal("0.00") if igst_invoice else _round2(g["sgst"]),
+                "igst": _round2(g["tax"]) if igst_invoice else Decimal("0.00")})
+    else:                                                  # nothing charged: a GST invoice at 0%, or an invoice without GST
+        groups.append(_blank_figures(rate=float(default_rate) if is_gst else None) | {"taxable": taxable})
+
+    nets = [_round2(item_net_amount(i)) for i in items]
+    if per_item:                                           # the overall discount comes off the lines in proportion
+        shares = _allocate_2dp(_round2(totals["global_discount"]), nets)
+        weights = [n - s for n, s in zip(nets, shares)]
+        rates: List[Optional[float]] = [float(_report_item_rate(i, default_rate)) for i in items]
+    else:
+        weights = nets
+        rates = [groups[0]["rate"]] * len(items)
+    lines: List[Dict[str, Any]] = []
+    for g in groups:
+        own = [n for n, rate in enumerate(rates) if rate == g["rate"]]
+        parts = _spread(g["taxable"], [weights[n] for n in own])
+        split = {name: _spread(g[name], parts) for name in ("cgst", "sgst", "igst")}
+        for k, n in enumerate(own):
+            line = {"taxable": parts[k], "cgst": split["cgst"][k], "sgst": split["sgst"][k], "igst": split["igst"][k]}
+            if not any(line.values()):                     # a line worth nothing has nothing to report
+                continue
+            item = items[n]
+            lines.append(line | {"hsn": " ".join(str(item.get("hsn") or "").split()), "unit": str(item.get("unit") or "").strip(),
+                                 "rate": g["rate"], "qty": Decimal(str(round(item_qty(item), 3)))})
+
+    cgst, sgst, igst = (sum((g[name] for g in groups), Decimal("0.00")) for name in ("cgst", "sgst", "igst"))
+    return {"number": str(row.get("invoice_number") or ""), "date": str(row.get("invoice_date") or ""),
+            "client": " ".join(str(row.get("bill_to") or "").split()), "gstin": str(row.get("client_gstin") or "").strip(),
+            "is_gst": is_gst, "igst_invoice": igst_invoice, "taxable": taxable, "cgst": cgst, "sgst": sgst, "igst": igst,
+            "tax": cgst + sgst + igst, "round_off": _round2(totals["round_off"]), "total": _round2(totals["grand_total"]),
+            "groups": groups, "lines": lines}
+
+
+def build_sales_report(year: int, month: int, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The monthly sales and GST report of the invoices in `rows` (database rows, as dicts; free invoices are counted but left
+    out of every figure). Returns:
+      invoices -- one line for each invoice, oldest first: number, date, client, gstin, taxable, cgst, sgst, igst, tax,
+                  round_off, total
+      rates    -- what was charged at each GST rate, lowest first ("No GST" last): rate, label, taxable, cgst, sgst, igst, tax
+      hsn      -- the same by HSN / SAC code, unit and rate: hsn, unit, rate, label, qty, taxable, cgst, sgst, igst, tax
+      totals   -- count, taxable, cgst, sgst, igst, tax, round_off, total
+      free     -- how many free invoices were left out
+    Every amount is an exact Decimal with two places, and the three tables add up to the same totals."""
+    start, end = report_month_days(year, month)
+    invoices: List[Dict[str, Any]] = []
+    free = 0
+    by_rate: Dict[Optional[float], Dict[str, Any]] = {}
+    by_code: Dict[Tuple[str, str, Optional[float]], Dict[str, Any]] = {}
+    spelling = {unit.casefold(): unit for unit in UNIT_PRESETS}              # a unit is shown one way all through the report
+    ordered = sorted(rows, key=lambda r: (str(r.get("invoice_date") or ""), _number_key(r.get("invoice_number"))))
+    for row in ordered:
+        if row.get("is_complimentary"):
+            free += 1
+            continue
+        invoice = _report_invoice(row)
+        for g in invoice.pop("groups"):
+            line = by_rate.setdefault(g["rate"], _blank_figures(rate=g["rate"], label=gst_rate_text(g["rate"])))
+            _add_figures(line, g)
+        for g in invoice.pop("lines"):
+            key = (g["hsn"], g["unit"].casefold(), g["rate"])
+            line = by_code.setdefault(key, _blank_figures(hsn=g["hsn"], unit=spelling.setdefault(g["unit"].casefold(), g["unit"]), rate=g["rate"],
+                                                          label=gst_rate_text(g["rate"]), qty=Decimal("0")))
+            line["qty"] += g["qty"]
+            _add_figures(line, g)
+        invoices.append(invoice)
+    rates = sorted(by_rate.values(), key=lambda e: (e["rate"] is None, e["rate"] or 0.0))
+    codes = sorted(by_code.values(), key=lambda e: (e["hsn"] == "", _number_key(e["hsn"]), e["unit"].casefold(),
+                                                    e["rate"] is None, e["rate"] or 0.0))
+    for line in (*rates, *codes):
+        line["tax"] = line["cgst"] + line["sgst"] + line["igst"]
+    totals = _blank_figures(count=len(invoices))
+    for invoice in invoices:
+        _add_figures(totals, invoice)
+    totals["tax"] = totals["cgst"] + totals["sgst"] + totals["igst"]
+    totals["round_off"] = sum((i["round_off"] for i in invoices), Decimal("0.00"))
+    totals["total"] = sum((i["total"] for i in invoices), Decimal("0.00"))
+    report = {"year": year, "month": month, "title": report_month_text(year, month), "start": start, "end": end,
+              "invoices": invoices, "rates": rates, "hsn": codes, "totals": totals, "free": free}
+    if problems := check_sales_report(report):
+        logger.warning("The sales report for %s does not add up: %s", report["title"], "; ".join(problems))
+    return report
+
+
+def check_sales_report(report: Dict[str, Any]) -> List[str]:
+    """What does not add up in a report. Nothing, always: the invoices, the GST by rate and the HSN / SAC summary must all add
+    up to the same totals, and each invoice's figures to its total."""
+    problems: List[str] = []
+    totals = report["totals"]
+    for table, name in (("rates", "GST by rate"), ("hsn", "HSN / SAC summary")):
+        for field in (*_REPORT_FIGURES, "tax"):
+            if sum((line[field] for line in report[table]), Decimal("0.00")) != totals[field]:
+                problems.append(f"{name}: {field}")
+    for invoice in report["invoices"]:
+        if invoice["taxable"] + invoice["tax"] + invoice["round_off"] != invoice["total"]:
+            problems.append(f"invoice {invoice['number']}")
+    return problems
+
+
+def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, Any],
+                           today: Optional[datetime.date] = None) -> None:
+    """Saves a report as a spreadsheet file (CSV, which Excel opens): a few lines about the report, then the summary, the GST
+    by rate, the HSN / SAC summary and every invoice. Amounts are plain numbers with two places, so a spreadsheet can add
+    them up; dates are written year-month-day."""
+    day = (today or datetime.date.today()).strftime(DB_DATE_FORMAT)
+    money = lambda value: f"{value:.2f}"
+    rate_cell = lambda rate: "No GST" if rate is None else f"{float(rate):g}"
+    t = report["totals"]
+    gstin = _real_value(config.get("company_details", {}).get("gstin"), _SAMPLE_GSTIN)
+    out: List[List[Any]] = [["Sales and GST report", report["title"]], ["Business", compose_your_name(config)]]
+    if gstin:
+        out.append(["GSTIN", gstin])
+    out += [["From", report["start"].strftime(DB_DATE_FORMAT)], ["To", report["end"].strftime(DB_DATE_FORMAT)],
+            ["Prepared on", day], [],
+            ["SUMMARY"], ["Invoices", t["count"]], ["Sales (taxable value)", money(t["taxable"])], ["CGST", money(t["cgst"])],
+            ["SGST", money(t["sgst"])], ["IGST", money(t["igst"])], ["Total GST", money(t["tax"])],
+            ["Round off", money(t["round_off"])], ["Total billed", money(t["total"])]]
+    if report["free"]:
+        out.append(["Free invoices (not counted)", report["free"]])
+    out += [[], ["GST BY RATE"], ["GST rate (%)", "Taxable value", "CGST", "SGST", "IGST", "Total GST"]]
+    out += [[rate_cell(r["rate"]), *(money(r[f]) for f in (*_REPORT_FIGURES, "tax"))] for r in report["rates"]]
+    out += [["Total", *(money(t[f]) for f in (*_REPORT_FIGURES, "tax"))], [],
+            ["HSN / SAC SUMMARY"], ["HSN / SAC", "Unit", "GST rate (%)", "Quantity", "Taxable value", "CGST", "SGST", "IGST", "Total GST"]]
+    out += [[r["hsn"] or "Not given", r["unit"], rate_cell(r["rate"]), fmt_qty(r["qty"]), *(money(r[f]) for f in (*_REPORT_FIGURES, "tax"))]
+            for r in report["hsn"]]
+    out += [["Total", "", "", "", *(money(t[f]) for f in (*_REPORT_FIGURES, "tax"))], [],
+            ["INVOICES"], ["Invoice #", "Date", "Customer", "Customer GSTIN", "Taxable value", "CGST", "SGST", "IGST", "Round off", "Total"]]
+    out += [[i["number"], i["date"], i["client"], i["gstin"], money(i["taxable"]), money(i["cgst"]), money(i["sgst"]),
+             money(i["igst"]), money(i["round_off"]), money(i["total"])] for i in report["invoices"]]
+    out.append(["Total", "", "", "", money(t["taxable"]), money(t["cgst"]), money(t["sgst"]), money(t["igst"]),
+                money(t["round_off"]), money(t["total"])])
+    # "utf-8-sig" puts a small marker at the start of the file so that Excel shows every name and symbol correctly.
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+        csv.writer(fh).writerows(out)
+
+
+class SalesReportGenerator(PDFGenerator):
+    """Draws the monthly sales and GST report as a landscape A4 PDF: the letterhead, the month, four headline figures, the GST
+    by rate, the HSN / SAC summary and every invoice of the month with its CGST, SGST and IGST.
+
+    It is drawn with the template, brand colour, fonts, letterhead and "Page x of y" of an invoice (this class changes only
+    what is on the page); a long list flows over to more pages with its heading repeated."""
+
+    FILE_PREFIX = "Sales and GST Report"
+    _GREY = "#6B7280"
+
+    def __init__(self, report: Dict[str, Any], config: Dict[str, Any], out_dir: Optional[Path] = None):
+        self.report = report
+        data = {"invoice_number": f"{report['year']}-{report['month']:02d}", "bill_to": "",
+                "your_name": compose_your_name(config), "your_contact": compose_your_contact(config),
+                "is_gst_invoice": 1, "is_complimentary": 0, "show_qr_code": 0, "items": "[]"}
+        super().__init__(data, config, payments=[], out_dir=out_dir or REPORTS_DIR)
+
+    def _page_size(self) -> Tuple[float, float]:
+        return landscape(A4)
+
+    # ---- what differs from an invoice: the words, and no stamp ---------------------------------------------------
+    def _document_title(self) -> str:
+        return "SALES &amp; GST REPORT"
+
+    def _barcode_text(self) -> Optional[str]:
+        return None
+
+    def _continued_text(self) -> str:
+        return "Sales and GST report  ·  continued"
+
+    def _reference_text(self) -> str:
+        return "Sales and GST report"
+
+    def _document_info(self) -> Tuple[str, str]:
+        return f"Sales and GST report {self.report['title']}", f"Sales and GST report for {self.report['title']}"
+
+    def _apply_watermark(self, canvas, doc=None):
+        """A report carries no PAID / BALANCE DUE stamp."""
+
+    def _draw_footer(self, canvas, page: int, total: int):
+        """A hairline, the name of the report and "Page x of y" (the invoice footer's thank-you note is for customers)."""
+        width = self._page_size()[0]
+        left, right = self.MARGIN_X * cm, width - self.MARGIN_X * cm
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#E5E7EB"))
+        canvas.setLineWidth(0.6)
+        canvas.line(left, 1.95*cm, right, 1.95*cm)
+        canvas.setFont(self.font, 8)
+        canvas.setFillColor(colors.HexColor(self._GREY))
+        canvas.drawString(left, 1.45*cm, self._fit_text(canvas, f"{self._reference_text()}  ·  {self.report['title']}", 12.0*cm, 8))
+        canvas.drawRightString(right, 1.45*cm, f"Page {page} of {total}")
+        canvas.restoreState()
+
+    def _meta_cells(self) -> List[Tuple[str, str]]:
+        r = self.report
+        cells = [("Report Month", safe_markup(r["title"])), ("Period", statement_period_text(r["start"], r["end"]))]
+        if gstin := _real_value(self.config.get("company_details", {}).get("gstin"), _SAMPLE_GSTIN):
+            cells.append(("Your GSTIN", safe_markup(gstin)))
+        cells.append(("Prepared On", datetime.date.today().strftime(DISPLAY_DATE_FORMAT)))
+        return cells
+
+    # ---- the parts of the page -----------------------------------------------------------------------------------
+    @staticmethod
+    def _amount(value: Decimal, dash: bool = False) -> str:
+        """1234.5 -> "1,234.50"; nothing at all as "-" when `dash` (so a column of zeros stays quiet)."""
+        return "-" if dash and not value else f"{value:,.2f}"
+
+    def _fit_column(self, texts: List[str], heading: str, minimum: float, size: float = 8.5, bold: bool = False) -> float:
+        """A column as wide as its widest text (and its heading) needs, never narrower than `minimum`."""
+        widest = max([self._text_width(text, size, bold) for text in texts] + [self._text_width(heading, 7.5, True)])
+        return max(minimum, widest + 16)
+
+    def _build_summary_strip(self, width: float) -> Table:
+        """Four headline figures side by side: the invoices, the sales, the GST charged and the total billed (on a bar of
+        its own)."""
+        r, t = self.report, self.tpl
+        totals = r["totals"]
+        label_style = ParagraphStyle("SumLabel", parent=self.styles["NC"], fontSize=7, leading=9, textColor=colors.HexColor(t.label_color))
+        value_style = ParagraphStyle("SumValue", parent=self.styles["NC"], fontName=self.bold, fontSize=11.5, leading=15)
+        end_color = t.total_fg if t.total_bg else "#059669"
+        end_bg = t.total_bg or "#ECFDF5"
+        end_label = ParagraphStyle("SumLabelEnd", parent=label_style, textColor=colors.HexColor(end_color))
+        end_value = ParagraphStyle("SumValueEnd", parent=value_style, textColor=colors.HexColor(end_color))
+        figures = [("Invoices", f"{totals['count']:,}"), ("Sales (before GST)", fmt_money(totals["taxable"])),
+                   ("GST Charged", fmt_money(totals["tax"])), ("Total Billed", fmt_money(totals["total"]))]
+        cells = [[Paragraph(label, end_label if n == 3 else label_style), Paragraph(value, end_value if n == 3 else value_style)]
+                 for n, (label, value) in enumerate(figures)]
+        line = colors.HexColor(t.meta_border or "#E5E7EB")
+        style: List[Tuple] = [("VALIGN",(0,0),(-1,-1),"TOP"), ("TOPPADDING",(0,0),(-1,-1),self._g(7)),
+                              ("BOTTOMPADDING",(0,0),(-1,-1),self._g(7)), ("LEFTPADDING",(0,0),(-1,-1),9),
+                              ("RIGHTPADDING",(0,0),(-1,-1),6), ("LINEAFTER",(0,0),(2,0),0.6,line)]
+        if t.meta_border:
+            style.append(("BOX",(0,0),(-1,-1),1,line))
+        if t.meta_bg:
+            style.append(("BACKGROUND",(0,0),(-1,-1),colors.HexColor(t.meta_bg)))
+        if t.meta_lines:
+            style += [("LINEABOVE",(0,0),(-1,0),0.6,colors.HexColor(t.meta_lines)),
+                      ("LINEBELOW",(0,-1),(-1,-1),0.6,colors.HexColor(t.meta_lines))]
+        style.append(("BACKGROUND",(3,0),(3,0),colors.HexColor(end_bg)))
+        return Table([cells], colWidths=[width / 4.0] * 4, style=TableStyle(style))
+
+    def _column_widths(self, width: float, fits: List[float], floors: List[float], grow: List[float]) -> List[float]:
+        """The width of every column of a table. `fits` is the room each needs: when the table is wider than that, the
+        spare room is shared out by `grow`; when it is narrower, the columns that can (down to their `floors` -- the text
+        columns) give room first and only then is everything squeezed in proportion."""
+        total = sum(fits)
+        if total <= width:
+            extra = width - total
+            return [fit + extra * g / sum(grow) for fit, g in zip(fits, grow)]
+        short = total - width
+        give = [fit - floor for fit, floor in zip(fits, floors)]
+        if sum(give) >= short:
+            return [fit - g * short / sum(give) for fit, g in zip(fits, give)]
+        return [fit * width / total for fit in fits]
+
+    def _register(self, width: float, heads: List[str], left_cols: int, body: List[List[str]], total: List[str],
+                  minimums: List[float], grow: List[float], flexible: Tuple[int, ...] = ()) -> Table:
+        """A table of the report. `heads` are the column headings; the first `left_cols` columns are text, the rest are
+        figures. Every column is as wide as its text needs (never less than `minimums`, and a text column never more than
+        5 cm) except the `flexible` ones -- a customer's name, which can wrap -- which are `minimums` wide and take what
+        is left; `body` and `total` are the rows as text."""
+        hs, hsr, _hsc = self._head_styles(7.5)
+        cell = ParagraphStyle("RegCell", parent=self.styles["NC"], fontSize=8.5, leading=10.5)
+        cell_right = ParagraphStyle("RegCellR", parent=cell, alignment=TA_RIGHT)
+        total_cell = ParagraphStyle("RegTotal", parent=cell, fontName=self.bold)
+        total_right = ParagraphStyle("RegTotalR", parent=total_cell, alignment=TA_RIGHT)
+        fits = []
+        for col in range(len(heads)):
+            if col in flexible:
+                fits.append(minimums[col])
+                continue
+            fit = self._fit_column([row[col] for row in body] + [total[col]], heads[col], minimums[col], bold=col >= left_cols)
+            fits.append(fit if col >= left_cols else min(fit, 5.0 * cm))
+        floors = [minimums[col] * 0.6 if col in flexible else fits[col] for col in range(len(heads))]
+        widths = self._column_widths(width, fits, floors, grow)
+        rows: List[List[Any]] = [[Paragraph(f"<b>{h}</b>", hs if col < left_cols else hsr) for col, h in enumerate(heads)]]
+        for line in body:
+            rows.append([Paragraph(text, cell if col < left_cols else cell_right) for col, text in enumerate(line)])
+        rows.append([Paragraph(text, total_cell if col < left_cols else total_right) for col, text in enumerate(total)])
+        last = len(rows) - 1
+        style = [*self._items_style(last), ("ALIGN",(left_cols,0),(-1,-1),"RIGHT"),
+                 ("LINEABOVE",(0,last),(-1,last),1,colors.HexColor(self.tpl.head_bg or self.tpl.end_line)),
+                 ("BACKGROUND",(0,last),(-1,last),colors.HexColor(self.tpl.meta_bg or "#F9FAFB"))]
+        return self._items_table(rows, widths, style)
+
+    def _rate_table(self, width: float) -> Table:
+        r, totals, amount = self.report, self.report["totals"], self._amount
+        body = [[safe_markup(line["label"]), amount(line["taxable"]), *(amount(line[f], True) for f in ("cgst", "sgst", "igst")),
+                 amount(line["tax"], True)] for line in r["rates"]]
+        total = ["Total", amount(totals["taxable"]), *(amount(totals[f], True) for f in ("cgst", "sgst", "igst")), amount(totals["tax"], True)]
+        return self._register(width, ["GST RATE", "TAXABLE VALUE", "CGST", "SGST", "IGST", "TOTAL GST"], 1, body, total,
+                              [3.0 * cm, 3.0 * cm, 2.2 * cm, 2.2 * cm, 2.2 * cm, 2.6 * cm], [1, 1, 1, 1, 1, 1])
+
+    def _hsn_table(self, width: float) -> Table:
+        r, totals, amount = self.report, self.report["totals"], self._amount
+        body = [[safe_markup(line["hsn"] or "Not given"), safe_markup(line["unit"] or "-"), safe_markup(line["label"]), fmt_qty(line["qty"]),
+                 amount(line["taxable"]), *(amount(line[f], True) for f in ("cgst", "sgst", "igst")), amount(line["tax"], True)]
+                for line in r["hsn"]]
+        total = ["Total", "", "", "", amount(totals["taxable"]), *(amount(totals[f], True) for f in ("cgst", "sgst", "igst")),
+                 amount(totals["tax"], True)]
+        return self._register(width, ["HSN / SAC", "UNIT", "GST RATE", "QUANTITY", "TAXABLE VALUE", "CGST", "SGST", "IGST", "TOTAL GST"],
+                              3, body, total, [2.6 * cm, 1.8 * cm, 2.0 * cm, 2.0 * cm, 3.0 * cm, 2.0 * cm, 2.0 * cm, 2.0 * cm, 2.6 * cm],
+                              [1, 1, 1, 1, 1, 1, 1, 1, 1])
+
+    def _invoice_table(self, width: float) -> Table:
+        r, totals, amount = self.report, self.report["totals"], self._amount
+        day = lambda text: parse_date(text, DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)
+        body = [[safe_markup(i["number"]), day(i["date"]), safe_markup(i["client"]), safe_markup(i["gstin"] or "-"), amount(i["taxable"]),
+                 *(amount(i[f], True) for f in ("cgst", "sgst", "igst", "round_off")), amount(i["total"])] for i in r["invoices"]]
+        total = ["Total", "", "", "", amount(totals["taxable"]),
+                 *(amount(totals[f], True) for f in ("cgst", "sgst", "igst", "round_off")), amount(totals["total"])]
+        return self._register(width, ["INVOICE", "DATE", "CUSTOMER", "CUSTOMER GSTIN", "TAXABLE VALUE", "CGST", "SGST", "IGST",
+                                      "ROUND OFF", "TOTAL"], 4, body, total,
+                              [2.0 * cm, 2.0 * cm, 3.5 * cm, 2.6 * cm, 2.4 * cm, 2.0 * cm, 2.0 * cm, 2.0 * cm, 1.5 * cm, 2.6 * cm],
+                              [0.4, 0.2, 3.0, 0.4, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2], flexible=(2,))
+
+    def _build_story(self, width: float) -> List[Any]:
+        gap, caption, note = self._g, self.styles["Caption"], self.styles["NoteText"]
+        r = self.report
+        about = ["Sales is what was billed before GST, after discounts. An invoice with items at different GST rates is "
+                 "counted in each rate's row above and once in the list of invoices."]
+        if r["free"]:
+            about.append(f"{r['free']} free (complimentary) invoice{'s' if r['free'] != 1 else ''} not counted.")
+        return [
+            self._build_header(width),     Spacer(1, gap(0.45 * cm)),
+            self._build_meta(width),       Spacer(1, gap(0.3 * cm)),
+            self._build_summary_strip(width), Spacer(1, gap(0.45 * cm)),
+            Paragraph("GST by Rate", caption), Spacer(1, gap(0.12 * cm)), self._rate_table(width), Spacer(1, gap(0.45 * cm)),
+            CondPageBreak(4.0 * cm), Paragraph("HSN / SAC Summary", caption), Spacer(1, gap(0.12 * cm)), self._hsn_table(width),
+            Spacer(1, gap(0.45 * cm)),
+            CondPageBreak(4.0 * cm), Paragraph("Invoices", caption), Spacer(1, gap(0.12 * cm)), self._invoice_table(width),
+            Spacer(1, gap(0.3 * cm)), Paragraph(" ".join(about), note),
+        ]
+
+
+def make_sales_report_pdf(db: "DatabaseManager", year: int, month: int, config: Optional[Dict[str, Any]] = None,
+                          out_dir: Optional[Path] = None) -> Tuple[Path, Dict[str, Any]]:
+    """Makes the PDF of the sales and GST report of one month. Returns (the PDF's path, what the preview window's Share button
+    needs to know about it)."""
+    report = db.get_sales_report(year, month)
+    if not report["invoices"]:
+        raise ValueError(f"There are no invoices in {report['title']}, so there is nothing to put in the report.")
+    config = config or load_config()
+    folder = out_dir or REPORTS_DIR
+    folder.mkdir(parents=True, exist_ok=True)               # (the folder may have been deleted since Vyaprix started)
+    path = SalesReportGenerator(report, config, folder).generate()
+    return path, {"is_report": True, "invoice_number": f"Sales and GST report {report['title']}", "bill_to": "",
+                  "client_contact": "", "your_name": compose_your_name(config), "report_period": report["title"]}
+
+
 class QuotationGenerator(PDFGenerator):
     """Draws a quotation as an A4 PDF. It is the invoice page -- the letterhead, the customer, the items, the GST and the
     totals, in the template and brand colour chosen for it -- with its own title, the day the offer is valid until, a
@@ -4711,6 +5166,7 @@ QLabel[role="stat-solid-title"] { font-size: 12px; }
 QLabel[role="stat-solid-note"] { font-size: 11px; }
 QLabel[role="stat-solid-value"] { font-size: 24px; font-weight: 700; }
 QLabel[role="stat-solid-value"][compact="true"] { font-size: 18px; }
+QLabel[role="stat-solid-value"][tiny="true"] { font-size: 14px; }
 QLabel[role="hero-title"] { color: @hero_fg@; font-size: 20px; font-weight: 700; }
 QLabel[role="hero-sub"]   { color: @hero_sub@; font-size: 11px; }
 QLabel[role="key"]     { font-weight: 700; font-size: 12px; background: @alt@; border: 1px solid @border_strong@; border-radius: 4px; padding: 4px 8px; }
@@ -5196,10 +5652,16 @@ def _ic_book(p: QPainter, color: QColor) -> None:
     p.drawLine(QPointF(12, 6.5), QPointF(12, 19.5))
 
 
+def _ic_reports(p: QPainter, color: QColor) -> None:
+    """Three bars rising: the sales of a month."""
+    for x, top in ((5.0, 12.5), (10.4, 8.0), (15.8, 4.5)):
+        p.drawRoundedRect(QRectF(x, top, 3.4, 19.5 - top), 1.2, 1.2)
+
+
 _ICON_SHAPES: Dict[str, Callable[[QPainter, QColor], None]] = {
     "plus": _ic_plus, "invoices": _ic_invoices, "quotes": _ic_quotes, "clients": _ic_clients, "items": _ic_items, "settings": _ic_settings,
     "help": _ic_help, "info": _ic_info, "chevrons-left": _ic_chevrons_left, "chevrons-right": _ic_chevrons_right,
-    "check": _ic_check, "alert": _ic_alert, "cross": _ic_cross, "book": _ic_book,
+    "check": _ic_check, "alert": _ic_alert, "cross": _ic_cross, "book": _ic_book, "reports": _ic_reports,
 }
 
 
@@ -6561,10 +7023,11 @@ class PDFViewer(QDialog):
 
     @property
     def _noun(self) -> str:
-        """What the file is called in this window's messages: "invoice", "statement" for a customer statement or
-        "quotation"."""
+        """What the file is called in this window's messages: "invoice", "statement" for a customer statement,
+        "quotation" or "report" (the sales and GST report)."""
         info = self.invoice_data or {}
-        return "statement" if info.get("is_statement") else "quotation" if info.get("is_quotation") else "invoice"
+        return ("statement" if info.get("is_statement") else "quotation" if info.get("is_quotation") else
+                "report" if info.get("is_report") else "invoice")
 
     # ------------------------------------------------------------------ #
     #  Opening the document
@@ -6964,7 +7427,8 @@ class ShareDialog(QDialog):
         self.pdf_path = pdf_path
         self.invoice_data = dict(invoice_data) if invoice_data else {}
         self.kind = ("statement" if self.invoice_data.get("is_statement") else
-                     "quotation" if self.invoice_data.get("is_quotation") else "invoice")     # what is being sent
+                     "quotation" if self.invoice_data.get("is_quotation") else
+                     "report" if self.invoice_data.get("is_report") else "invoice")           # what is being sent
 
         self.setWindowTitle(f"Share {self.kind.capitalize()}")
         self.setModal(True)
@@ -6990,7 +7454,7 @@ class ShareDialog(QDialog):
         lay.addWidget(self.phone_entry)
         lay.addSpacing(10)
 
-        lay.addWidget(make_label("Client's email address:", "caption"))
+        lay.addWidget(make_label("Email address:" if self.kind == "report" else "Client's email address:", "caption"))
         lay.addSpacing(2)
         self.email_entry = QLineEdit()
         self.email_entry.setPlaceholderText("e.g. accounts@client.com")
@@ -7045,6 +7509,9 @@ class ShareDialog(QDialog):
                    f"for {self.invoice_data.get('statement_period', '')}.{self._amount_due_sentence()} Thank you.")
         elif self.kind == "quotation":
             msg = f"Hello! Please find attached our quotation {inv_num}.{self._valid_until_sentence()} Thank you."
+        elif self.kind == "report":
+            msg = (f"Hello! Please find attached the sales and GST report of {self.invoice_data.get('your_name') or 'us'} "
+                   f"for {self.invoice_data.get('report_period', '')}. Thank you.")
         safe_msg = urllib.parse.quote(msg)
         self._open_link(f"https://wa.me/{clean_phone}?text={safe_msg}")
 
@@ -7067,6 +7534,10 @@ class ShareDialog(QDialog):
             subject = urllib.parse.quote(f"Quotation {inv_num} from {self.invoice_data.get('your_name') or 'us'}")
             body = urllib.parse.quote(f"Hello,\n\nPlease find attached our quotation {inv_num}.{self._valid_until_sentence()}"
                                       f"\n\nThank you!")
+        elif self.kind == "report":
+            period = self.invoice_data.get("report_period", "")
+            subject = urllib.parse.quote(f"Sales and GST report for {period} from {self.invoice_data.get('your_name') or 'us'}")
+            body = urllib.parse.quote(f"Hello,\n\nPlease find attached the sales and GST report for {period}.\n\nThank you!")
         self._open_link(f"mailto:{email}?subject={subject}&body={body}")
 
     def _amount_due_sentence(self) -> str:
@@ -8406,6 +8877,13 @@ class HelpDialog(QDialog):
          "recurring invoice, or skip one date. The invoices it makes are ordinary invoices: open, change, print and send "
          "them as usual.",
          "Set up a recurring invoice", "recurring"),
+        ("See your sales and GST for a month",
+         "Open Reports in the menu and pick the month with the arrows or the two lists. You see how many invoices you made, "
+         "your sales (what you billed before GST), the GST you charged and the total you billed. Below that the same month is "
+         "shown three ways: by GST rate, by HSN / SAC code, and invoice by invoice. Press View / Print to get a PDF you can "
+         "print or send, or Save as Spreadsheet to give your accountant a file that opens in Excel. Free invoices are not "
+         "counted. Double-click an invoice in the list to open it.",
+         "Open Reports", "reports"),
         ("Print, save or send an invoice",
          "Select an invoice in the list and press View Invoice. From there you can print it, save a copy, or send it by "
          "WhatsApp or email. In the invoice form you can also choose whether the terms, the notes, both or neither are "
@@ -8495,6 +8973,7 @@ class HelpDialog(QDialog):
             "statement": app.open_statement,
             "quotation": lambda: app.show_frame_by_name("QuotationFormFrame"),
             "recurring": lambda: app.show_frame_by_name("RecurringFormFrame"),
+            "reports": lambda: app.show_frame_by_name("ReportsFrame"),
         }
         handler = actions.get(action)
         if handler is not None:
@@ -10966,6 +11445,380 @@ class RecurringFrame(_ManagerFrame):
 # -----------------------------------------------------------------------------
 #  Dashboard (invoice list)
 # -----------------------------------------------------------------------------
+class ReportsFrame(QWidget):
+    """The Reports page: the sales and GST report of one month. Four figures on top (the invoices, the sales, the GST charged
+    and the total billed), then the same month three ways -- by GST rate, by HSN / SAC code and invoice by invoice -- with
+    View / Print (a PDF) and Save as Spreadsheet for the accountant. The month is picked with the arrows or the two lists,
+    and the page keeps it while Vyaprix is open. Everything comes from DatabaseManager.get_sales_report."""
+    _L, _C, _R = Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignRight
+    #: (key, button text, what the button shows when the mouse rests on it)
+    TABS = (("rates", "By GST Rate", "What was charged at each GST rate"),
+            ("hsn", "By HSN / SAC", "The same figures for every HSN / SAC code, with the quantity sold"),
+            ("invoices", "Invoices", "Every invoice of the month, one by one. Double-click an invoice to open it."))
+    #: the columns of each list: (heading, alignment)
+    COLUMNS = {
+        "rates": [("GST Rate", _L), ("Taxable Value", _R), ("CGST", _R), ("SGST", _R), ("IGST", _R), ("Total GST", _R)],
+        "hsn": [("HSN / SAC", _L), ("Unit", _C), ("GST Rate", _C), ("Quantity", _R), ("Taxable Value", _R), ("CGST", _R), ("SGST", _R),
+                ("IGST", _R), ("Total GST", _R)],
+        "invoices": [("Invoice #", _C), ("Date", _C), ("Customer", _L), ("Taxable Value", _R), ("CGST", _R), ("SGST", _R), ("IGST", _R),
+                     ("Total", _R)],
+    }
+    STRETCH = {"rates": 0, "hsn": 0, "invoices": 2}          # the column that takes the room the others leave (and gives it up first)
+    #: the size of the four big figures, largest first: (pixel size, "compact" style, "tiny" style)
+    FIGURE_TIERS = ((24, False, False), (18, True, False), (14, True, True))
+
+    def __init__(self, parent, controller):
+        super().__init__(parent)
+        self.controller = controller
+        self.db_manager = controller.db_manager
+        today = datetime.date.today()
+        self._year, self._month = today.year, today.month     # the month on show (kept while Vyaprix is open)
+        self._tab = "rates"
+        self._report: Dict[str, Any] = {}
+        self._rebuilding = False                             # the page is filling in its own lists: what they report means nothing
+        self._tables: Dict[str, KeyTable] = {}
+        self._tab_btns: Dict[str, QPushButton] = {}
+        self._empty: Dict[str, EmptyState] = {}
+        self._build()
+
+    # ------------------------------------------------------------------ #
+    #  Layout
+    # ------------------------------------------------------------------ #
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 16, 24, 14)
+        outer.setSpacing(0)
+        self._header(outer)
+        self._month_bar(outer)
+        self._tiles(outer)
+        self._tab_bar(outer)
+        self._lists(outer)
+        self._footnote(outer)
+
+    def _header(self, outer: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        left.addWidget(make_label("Reports", "h1"))
+        left.addWidget(make_elided_label("Sales and GST for any month, ready for your accountant.", "muted"))
+        row.addLayout(left, 1)
+        self.csv_btn = make_button("📊  Save as Spreadsheet", "info-outline", self.save_spreadsheet,
+                                   tooltip="Save this month's report as a spreadsheet file that opens in Excel (Ctrl+E)", min_height=38)
+        self.pdf_btn = make_button("📄  View / Print", "primary", self.view_pdf,
+                                   tooltip="See this month's report as a PDF page that you can print, save or send (Ctrl+P)",
+                                   min_height=38)
+        row.addWidget(self.csv_btn)
+        row.addSpacing(8)
+        row.addWidget(self.pdf_btn)
+        outer.addLayout(row)
+        outer.addSpacing(18)
+
+    def _month_bar(self, outer: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(0)
+        row.addWidget(make_label("Month:", "small"))
+        row.addSpacing(8)
+        self.prev_btn = make_button("◀", "secondary-outline", lambda: self._step(-1), tooltip="Show the month before")
+        self.next_btn = make_button("▶", "secondary-outline", lambda: self._step(1), tooltip="Show the month after")
+        for button in (self.prev_btn, self.next_btn):
+            button.setFixedWidth(40)
+            set_flag(button, "glyph", True)
+        self.month_combo = QComboBox()
+        self.month_combo.addItems(list(MONTH_NAMES))
+        self.year_combo = QComboBox()
+        for combo, width, tip in ((self.month_combo, 130, "Pick the month"), (self.year_combo, 86, "Pick the year")):
+            guard_wheel(combo)
+            combo.setMinimumWidth(width)
+            combo.setToolTip(tip)
+        for widget in (self.prev_btn, self.month_combo, self.year_combo, self.next_btn):
+            row.addWidget(widget)
+            row.addSpacing(6)
+        row.addStretch(1)
+        self.last_btn = make_button("Last Month", "secondary-outline", self.go_last_month, tooltip="Show last month's report")
+        self.this_btn = make_button("This Month", "secondary-outline", self.go_this_month, tooltip="Show this month's report")
+        row.addWidget(self.last_btn)
+        row.addSpacing(6)
+        row.addWidget(self.this_btn)
+        self.month_combo.currentIndexChanged.connect(lambda _i: self._on_pick())
+        self.year_combo.currentIndexChanged.connect(lambda _i: self._on_pick())
+        outer.addLayout(row)
+        outer.addSpacing(14)
+
+    def _tiles(self, outer: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        card = DashboardFrame._card
+        self.s_count = card(row, "📄  Invoices", "0", "secondary", "None this month",
+                            "How many invoices you made in this month (free invoices are not counted)")
+        self.s_sales = card(row, "💰  Sales", fmt_money(0), "primary", "Before GST",
+                            "What you billed in this month before GST, after discounts")
+        self.s_gst = card(row, "🧾  GST Charged", fmt_money(0), "info", "No GST charged", "The GST on this month's invoices")
+        self.s_total = card(row, "✅  Total Billed", fmt_money(0), "success", "GST included",
+                            "What your customers were billed in this month, with the GST and the round off")
+        outer.addLayout(row)
+        outer.addSpacing(16)
+
+    def _tab_bar(self, outer: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        row.addWidget(make_label("Show:", "small"))
+        row.addSpacing(6)
+        for key, text, tip in self.TABS:
+            button = make_button(text, "primary" if key == self._tab else "secondary-outline",
+                                 lambda _=False, k=key: self.set_tab(k), tooltip=tip)
+            self._tab_btns[key] = button
+            row.addWidget(button)
+            row.addSpacing(2)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addSpacing(8)
+
+    def _lists(self, outer: QVBoxLayout) -> None:
+        self.stack = QStackedWidget()
+        for key, _text, _tip in self.TABS:
+            table = self._make_table(key)
+            self._tables[key] = table
+            self.stack.addWidget(table)
+            self._empty[key] = EmptyState(table)                 # a friendly message laid over the list while it has no rows
+        self._tables["invoices"].itemDoubleClicked.connect(lambda item: self._open_invoice(item.row()))
+        outer.addWidget(self.stack, 1)
+
+    def _make_table(self, key: str) -> KeyTable:
+        columns = self.COLUMNS[key]
+        t = KeyTable(0, len(columns))
+        t.setHorizontalHeaderLabels([c[0] for c in columns])
+        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        t.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setAlternatingRowColors(True)
+        t.setShowGrid(False)
+        t.setWordWrap(False)
+        t.verticalHeader().setVisible(False)
+        t.verticalHeader().setDefaultSectionSize(34)
+        header = t.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setMinimumSectionSize(40)
+        for i, (_text, align) in enumerate(columns):
+            header.setSectionResizeMode(i, QHeaderView.ResizeMode.Stretch if i == self.STRETCH[key]
+                                        else QHeaderView.ResizeMode.ResizeToContents)     # an amount is never cut short
+            t.horizontalHeaderItem(i).setTextAlignment(align | Qt.AlignmentFlag.AlignVCenter)
+        return t
+
+    def _footnote(self, outer: QVBoxLayout) -> None:
+        outer.addSpacing(8)
+        self.note_lbl = make_label("", "small", wrap=True)
+        outer.addWidget(self.note_lbl)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit_figures()
+
+    def _fit_figures(self) -> None:
+        """Each of the four big figures in the largest type that fits its box: full size, then smaller (as on the Invoices page
+        when the window is narrow), then smaller still for an amount in the crores -- so no amount is ever cut short."""
+        per_card = (self.width() - 48 - 3 * 12) / 4
+        inner = per_card - 2 * 18 - 4                            # what a box leaves for the figure (its margins and a little air)
+        first = 0 if per_card >= 236 else 1
+        for label in (self.s_count, self.s_sales, self.s_gst, self.s_total):
+            tier = len(self.FIGURE_TIERS) - 1
+            for n in range(first, len(self.FIGURE_TIERS)):
+                font = QFont(label.font())
+                font.setPixelSize(self.FIGURE_TIERS[n][0])
+                font.setBold(True)
+                if QFontMetrics(font).horizontalAdvance(label.text()) <= inner:
+                    tier = n
+                    break
+            _size, compact, tiny = self.FIGURE_TIERS[tier]
+            set_flag(label, "compact", compact)
+            set_flag(label, "tiny", tiny)
+
+    # ------------------------------------------------------------------ #
+    #  Choosing the month
+    # ------------------------------------------------------------------ #
+    @property
+    def month(self) -> Tuple[int, int]:
+        """(year, month) of the report on show."""
+        return self._year, self._month
+
+    def set_month(self, year: int, month: int) -> None:
+        self._year, self._month = int(year), int(month)
+        self._refresh()
+
+    def _step(self, delta: int) -> None:
+        index = self._year * 12 + self._month - 1 + delta
+        self.set_month(index // 12, index % 12 + 1)
+
+    def go_this_month(self) -> None:
+        today = datetime.date.today()
+        self.set_month(today.year, today.month)
+
+    def go_last_month(self) -> None:
+        last = add_months(datetime.date.today().replace(day=1), -1)
+        self.set_month(last.year, last.month)
+
+    def _on_pick(self) -> None:
+        if self._rebuilding:
+            return
+        try:
+            year = int(self.year_combo.currentText())
+        except ValueError:
+            return
+        self.set_month(year, self.month_combo.currentIndex() + 1)
+
+    def set_tab(self, key: str) -> None:
+        """Shows one of the three lists (By GST Rate, By HSN / SAC, Invoices)."""
+        if key not in self._tables:
+            return
+        self._tab = key
+        for name, button in self._tab_btns.items():
+            set_role(button, "primary" if name == key else "secondary-outline")
+        self.stack.setCurrentWidget(self._tables[key])
+
+    # ------------------------------------------------------------------ #
+    #  Showing the report
+    # ------------------------------------------------------------------ #
+    def on_show(self, *_args) -> None:
+        self._refresh()
+
+    def _refresh(self) -> None:
+        """Works the month out again and shows it: the four figures, the three lists, the arrows and the two month lists."""
+        failed = False
+        try:
+            report = self.db_manager.get_sales_report(self._year, self._month)
+            first, last = self.db_manager.get_invoice_dates()
+        except Exception as exc:
+            logger.error("Could not make the sales report for %s-%s: %s", self._year, self._month, exc, exc_info=True)
+            report, first, last, failed = build_sales_report(self._year, self._month, []), None, None, True
+        key = lambda day: day.year * 12 + day.month - 1
+        here, today = self._year * 12 + self._month - 1, key(datetime.date.today())
+        low = min(key(first) if first else here, today, here)         # the arrows stop at the first month with an invoice
+        high = max(key(last) if last else here, today, here)          # and at the last one (or this month)
+        self._rebuilding = True
+        try:
+            years = [str(y) for y in range(low // 12, high // 12 + 1)]
+            if [self.year_combo.itemText(i) for i in range(self.year_combo.count())] != years:
+                self.year_combo.clear()
+                self.year_combo.addItems(years)
+            self.year_combo.setCurrentText(str(self._year))
+            self.month_combo.setCurrentIndex(self._month - 1)
+        finally:
+            self._rebuilding = False
+        self.prev_btn.setEnabled(here > low)
+        self.next_btn.setEnabled(here < high)
+        self._show_report(report, failed)
+
+    @staticmethod
+    def _money(value: Decimal, dash: bool = False) -> str:
+        return "-" if dash and not value else fmt_money(value)
+
+    def _show_report(self, report: Dict[str, Any], failed: bool = False) -> None:
+        self._report = report
+        t, title, money = report["totals"], report["title"], self._money
+        self.s_count.setText(f"{t['count']:,}")
+        self.s_count.note_label.setText(f"in {title}" if t["count"] else f"None in {title}")
+        self.s_sales.setText(fmt_money(t["taxable"]))
+        self.s_gst.setText(fmt_money(t["tax"]))
+        kinds = [name for name, field in (("CGST", "cgst"), ("SGST", "sgst"), ("IGST", "igst")) if t[field]]
+        self.s_gst.note_label.setText(" + ".join(kinds) if kinds else "No GST charged")
+        self.s_gst.parentWidget().setToolTip("The GST on this month's invoices" + "".join(
+            f"\n{name}: {fmt_money(t[field])}" for name, field in (("CGST", "cgst"), ("SGST", "sgst"), ("IGST", "igst")) if t[field]))
+        self.s_total.setText(fmt_money(t["total"]))
+        self._fit_figures()
+
+        rates = [[r["label"], money(r["taxable"]), money(r["cgst"], True), money(r["sgst"], True), money(r["igst"], True),
+                  money(r["tax"], True)] for r in report["rates"]]
+        self._fill("rates", rates, ["Total", money(t["taxable"]), money(t["cgst"], True), money(t["sgst"], True), money(t["igst"], True),
+                                    money(t["tax"], True)])
+        codes = [[r["hsn"] or "Not given", r["unit"] or "-", r["label"], fmt_qty(r["qty"]), money(r["taxable"]), money(r["cgst"], True),
+                  money(r["sgst"], True), money(r["igst"], True), money(r["tax"], True)] for r in report["hsn"]]
+        self._fill("hsn", codes, ["Total", "", "", "", money(t["taxable"]), money(t["cgst"], True), money(t["sgst"], True),
+                                  money(t["igst"], True), money(t["tax"], True)])
+        invoices = [[i["number"], parse_date(i["date"], DB_DATE_FORMAT, DISPLAY_DATE_FORMAT), i["client"] or "-", money(i["taxable"]),
+                     money(i["cgst"], True), money(i["sgst"], True), money(i["igst"], True), money(i["total"])]
+                    for i in report["invoices"]]
+        self._fill("invoices", invoices, ["Total", "", "", money(t["taxable"]), money(t["cgst"], True), money(t["sgst"], True),
+                                          money(t["igst"], True), money(t["total"])])
+        table = self._tables["invoices"]
+        for row, invoice in enumerate(report["invoices"]):                 # what a row opens, and who the customer is
+            table.item(row, 0).setData(Qt.ItemDataRole.UserRole, invoice["number"])
+            if invoice["gstin"]:
+                table.item(row, 2).setToolTip(f"{invoice['client']}\nGSTIN: {invoice['gstin']}")
+
+        if failed:
+            message = "The report could not be made. Please try again."
+        elif report["invoices"]:
+            message = ""
+        elif report["free"]:
+            message = f"The only invoices dated in {title} are free ones, and free invoices are not counted in the report."
+        else:
+            message = f"There are no invoices dated in {title}.\nUse the arrows to look at another month."
+        for empty in self._empty.values():
+            empty.show_message(message)
+        note = "Sales is what you billed before GST, after discounts. Free invoices are not counted"
+        self.note_lbl.setText(note + (f" ({report['free']} in {title})." if report["free"] else "."))
+
+    def _fill(self, key: str, rows: List[List[str]], total: List[str]) -> None:
+        """Puts the rows in one list, with a bold Total line at the bottom (the list stays empty when there is nothing)."""
+        t, columns = self._tables[key], self.COLUMNS[key]
+        bold = QFont(t.font())
+        bold.setBold(True)
+        shade = QBrush(QColor(theme_color("alt")))
+        t.setUpdatesEnabled(False)
+        t.clearSelection()
+        t.setRowCount(len(rows) + 1 if rows else 0)
+        for r, texts in enumerate(rows + [total] if rows else []):
+            for c, text in enumerate(texts):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(columns[c][1] | Qt.AlignmentFlag.AlignVCenter)
+                if r == len(rows):
+                    item.setFont(bold)
+                    item.setBackground(shade)
+                t.setItem(r, c, item)
+        t.setUpdatesEnabled(True)
+
+    def _open_invoice(self, row: int) -> None:
+        item = self._tables["invoices"].item(row, 0)
+        number = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if number:
+            self.controller.show_frame(InvoiceFormFrame, number)
+
+    # ------------------------------------------------------------------ #
+    #  The two ways out: a PDF to print, a spreadsheet to give away
+    # ------------------------------------------------------------------ #
+    def _nothing_to_report(self) -> bool:
+        """True (after saying so) when the month on show has no invoice that counts."""
+        if self._report.get("invoices"):
+            return False
+        Messagebox.show_info("Nothing to Report", f"There are no invoices dated in {report_month_text(self._year, self._month)}, "
+                             "so there is nothing to put in a report.", parent=self.controller)
+        return True
+
+    def view_pdf(self) -> None:
+        """View / Print: makes the PDF of the month on show and opens it in the preview window."""
+        if not self._nothing_to_report():
+            self.controller.open_sales_report_pdf(self._year, self._month)
+
+    def save_spreadsheet(self) -> None:
+        """Save as Spreadsheet: asks where, then writes the month on show as a spreadsheet file (opens in Excel)."""
+        if self._nothing_to_report():
+            return
+        name = f"Sales and GST Report {self._year}-{self._month:02d}.csv"
+        path, _filter = QFileDialog.getSaveFileName(self.controller, "Save the Sales and GST Report as a Spreadsheet",
+                                                    str(_start_dir("report_dir") / name), "Spreadsheet files (*.csv)")
+        if not path:
+            return
+        if not Path(path).suffix:
+            path += ".csv"
+        _remember_dir("report_dir", path)
+        try:
+            report = self.db_manager.get_sales_report(self._year, self._month)
+            write_sales_report_csv(report, path, load_config())
+        except Exception as exc:
+            logger.error("Could not save the sales report (%s-%s): %s", self._year, self._month, exc, exc_info=True)
+            Messagebox.show_error("The spreadsheet could not be saved", str(exc), parent=self.controller)
+            return
+        Messagebox.show_info("Spreadsheet saved", f"The report for {report['title']} was saved to:\n{path}", parent=self.controller)
+
+
 class DashboardFrame(QWidget):
     STATUS_FILTERS = ["All", "Due", "Overdue", "Partial", "Paid", "Overpaid", "Complimentary"]
     #: what each filter button shows when the mouse rests on it
@@ -15074,6 +15927,7 @@ class NavButton(QPushButton):
     SIDE = 12                  # gap between the menu's edge and the button
     CELL = 48                  # the picture's square: also the button's width in the narrow menu
     HEIGHT = 44
+    HEIGHT_SHORT = 38          # in a window that is not tall every button is a little slimmer, so the whole menu still fits
     LABEL_FROM = 118           # the name starts to appear when the menu is wider than this ...
     LABEL_SPAN = 80            # ... and is fully there this much wider
 
@@ -15084,6 +15938,7 @@ class NavButton(QPushButton):
         self._menu_width = SIDEBAR_WIDTH
         self.setProperty("role", "nav")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._short = False
         self.setFixedHeight(self.HEIGHT)
         self.setAccessibleName(label)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -15150,11 +16005,19 @@ class NavButton(QPushButton):
     def label_alpha(self) -> float:
         return _clamp01((self._menu_width - self.LABEL_FROM) / float(self.LABEL_SPAN))
 
+    def set_short(self, short: bool) -> None:
+        """The slimmer button (a window that is not tall) or the usual one."""
+        short = bool(short)
+        if short != self._short:
+            self._short = short
+            self.setFixedHeight(self.HEIGHT_SHORT if short else self.HEIGHT)
+            self.updateGeometry()
+
     def sizeHint(self) -> QSize:
-        return QSize(SIDEBAR_WIDTH - 2 * self.SIDE, self.HEIGHT)
+        return QSize(SIDEBAR_WIDTH - 2 * self.SIDE, self.HEIGHT_SHORT if self._short else self.HEIGHT)
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(self.CELL, self.HEIGHT)
+        return QSize(self.CELL, self.HEIGHT_SHORT if self._short else self.HEIGHT)
 
     # ---- painting -------------------------------------------------------------------------------------------- #
     def paintEvent(self, _event):
@@ -15429,6 +16292,7 @@ class Sidebar(QFrame):
         ("quotes",   "Quotations", "QuotationsFrame", "Offers you send before an invoice, turned into invoices with one click"),
         ("clients",  "Clients",    "ClientsFrame",    "The people and businesses you bill"),
         ("items",    "Items",    "CatalogFrame",   "The things you sell, with their prices"),
+        ("reports",  "Reports",  "ReportsFrame",   "Your sales and GST for any month, ready for your accountant"),
     ]
     WIDTH = SIDEBAR_WIDTH
     COMPACT_WIDTH = SIDEBAR_RAIL_WIDTH
@@ -15624,6 +16488,8 @@ class Sidebar(QFrame):
         self._narrow, self._short = compact, short
         if short_changed:
             self.header.set_short(short)
+            for button in self._hints:
+                button.set_short(short)
             side = NavButton.SIDE
             for lay, full_v, short_v in self._margin_layouts:
                 top, bottom = short_v if short else full_v
@@ -15718,7 +16584,7 @@ class ShortcutManager:
     _PAGE_NAMES = {"DashboardFrame": "Invoices page", "ClientsFrame": "Clients page", "CatalogFrame": "Items page",
                    "InvoiceFormFrame": "Invoice form", "QuotationsFrame": "Quotations page",
                    "QuotationFormFrame": "Quotation form", "RecurringFrame": "Recurring Invoices page",
-                   "RecurringFormFrame": "Recurring invoice form", "SettingsFrame": "Settings"}
+                   "RecurringFormFrame": "Recurring invoice form", "ReportsFrame": "Reports page", "SettingsFrame": "Settings"}
 
     def register_contextual(self, sequences, frame_class: Type, handler: Callable[[], None],
                             description: str, group: str, display: Optional[str] = None,
@@ -15784,9 +16650,9 @@ class InvoiceApp(QMainWindow):
     MIN_SIZE = (1080, 680)          # the smallest window the layout was designed for
     FLOOR_SIZE = (880, 540)         # the smallest it shrinks to on a screen that has no room for MIN_SIZE
     COMPACT_BELOW = 1080            # a window narrower than this shows the narrow (pictures only) menu
-    SHORT_BELOW = 760               # a window lower than this gets the slim menu header
+    SHORT_BELOW = 770               # a window lower than this gets the slim menu header
     LOW_BELOW = 600                 # ... and one lower than this has no room for the names either (with the slim header
-                                    # the full menu needs 598 px; the narrow one needs only 538)
+                                    # and slim buttons the full menu needs 586 px; the narrow one needs only 532)
 
     def __init__(self):
         super().__init__()
@@ -16064,8 +16930,8 @@ class InvoiceApp(QMainWindow):
 
         self.frames: Dict[Type, QWidget] = {}
         for FrameClass, done in ((DashboardFrame, 0.45), (ClientsFrame, 0.52), (CatalogFrame, 0.58), (QuotationsFrame, 0.64),
-                                 (RecurringFrame, 0.69), (InvoiceFormFrame, 0.76), (QuotationFormFrame, 0.82),
-                                 (RecurringFormFrame, 0.88)):
+                                 (RecurringFrame, 0.69), (ReportsFrame, 0.72), (InvoiceFormFrame, 0.76),
+                                 (QuotationFormFrame, 0.82), (RecurringFormFrame, 0.88)):
             frame = FrameClass(self.container, self)
             self.frames[FrameClass] = frame
             self.container.addWidget(frame)
@@ -16123,6 +16989,12 @@ class InvoiceApp(QMainWindow):
 
         sc.register_contextual("Ctrl+Shift+R", DashboardFrame, self._sc_open_recurring, "Open the Recurring Invoices Page", around,
                                display="Ctrl+Shift+R")
+
+        # ---- Contextual: the Reports page -----------------------------------
+        sc.register_contextual("Ctrl+P", ReportsFrame, lambda: self.frames[ReportsFrame].view_pdf(), "View or Print the Report", around,
+                               display="Ctrl+P")
+        sc.register_contextual("Ctrl+E", ReportsFrame, lambda: self.frames[ReportsFrame].save_spreadsheet(),
+                               "Save the Report as a Spreadsheet", around, display="Ctrl+E")
 
         # ---- Contextual: Clients / Items search boxes -----------------------
         sc.register_contextual("Ctrl+F", ClientsFrame, lambda: self.frames[ClientsFrame].focus_search(), "Search", around, display="Ctrl+F")
@@ -16326,7 +17198,7 @@ class InvoiceApp(QMainWindow):
         self.container.setCurrentWidget(frame)
         # The invoice form belongs to the Invoices page in the menu (that button stays highlighted while it is open), the
         # quotation form to the Quotations page; the Recurring Invoices page and its form belong to Invoices again.
-        active = (frame_class.__name__ if frame_class in (DashboardFrame, ClientsFrame, CatalogFrame, QuotationsFrame) else
+        active = (frame_class.__name__ if frame_class in (DashboardFrame, ClientsFrame, CatalogFrame, QuotationsFrame, ReportsFrame) else
                   "QuotationsFrame" if frame_class is QuotationFormFrame else "DashboardFrame")
         self.sidebar.set_active(active)
         self._current_frame_class = frame_class
@@ -16345,6 +17217,7 @@ class InvoiceApp(QMainWindow):
             "QuotationFormFrame": QuotationFormFrame,
             "RecurringFrame": RecurringFrame,
             "RecurringFormFrame": RecurringFormFrame,
+            "ReportsFrame": ReportsFrame,
         }
         self.show_frame(mapping[name])
 
@@ -16445,6 +17318,20 @@ class InvoiceApp(QMainWindow):
             logger.error("Quotation PDF failed (%s): %s", number, exc, exc_info=True)
             q.put({"status": "error", "message": f"The quotation could not be made.\n\n{exc}"})
 
+    def open_sales_report_pdf(self, year: int, month: int) -> None:
+        """View / Print on the Reports page: makes the PDF of the sales and GST report in the background and shows it."""
+        self.show_progress(True, "Preparing the report…")
+        threading.Thread(target=self._sales_report_worker, args=(year, month, self.task_queue), daemon=True).start()
+
+    def _sales_report_worker(self, year: int, month: int, q: queue.Queue) -> None:
+        """Background thread: makes the report's PDF and hands it to the GUI through the queue."""
+        try:
+            path, info = make_sales_report_pdf(self.db_manager, year, month)
+            q.put({"status": "success", "kind": "report", "path": path, "invoice_data": info})
+        except Exception as exc:
+            logger.error("Sales report failed (%s-%s): %s", year, month, exc, exc_info=True)
+            q.put({"status": "error", "message": f"The report could not be made.\n\n{exc}"})
+
     def make_invoice_from_quotation(self, number: str) -> None:
         """Make Invoice on the Quotations page: turns the quotation into an invoice and opens that invoice, so it can be
         looked over (and changed) before it is sent."""
@@ -16470,7 +17357,7 @@ class InvoiceApp(QMainWindow):
         `announce`), a box for each problem, and the page on screen shows them (when `refresh`) if it is a list of them."""
         if made:
             current = self._current_frame_class
-            if refresh and current in (DashboardFrame, RecurringFrame):
+            if refresh and current in (DashboardFrame, RecurringFrame, ReportsFrame):
                 self.frames[current].on_show()
             if announce:
                 notify(self, recurring_made_text(made))
@@ -16545,7 +17432,7 @@ class InvoiceApp(QMainWindow):
                 self.show_progress(False)
                 if msg["status"] == "success":
                     PDFViewer(self, msg["path"], invoice_data=msg.get("invoice_data")).show()
-                    if msg.get("kind") not in ("statement", "quotation"):    # these change nothing on the Invoices page
+                    if msg.get("kind") not in ("statement", "quotation", "report"):    # these change nothing on the Invoices page
                         self.frames[DashboardFrame].on_show()
                 else:
                     Messagebox.show_error("Error", msg.get("message", "An unknown error occurred."), parent=self)
