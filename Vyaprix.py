@@ -21,9 +21,10 @@ import logging
 import re
 import sys
 
+from collections import namedtuple
 from contextlib import closing
 from dataclasses import dataclass, replace
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from enum import Enum
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -744,12 +745,17 @@ def amount_in_words(amount: Any, symbol: str = "₹") -> str:
     """"Rupees One Thousand Two Hundred Thirty-Four and Fifty Paise Only" -- rupee amounts only ("" for any other currency)."""
     if symbol != "₹":
         return ""
-    value  = _round2(abs(Decimal(str(amount or 0))))
+    try:
+        value = _round2(abs(Decimal(str(amount or 0))))
+    except (InvalidOperation, ValueError):
+        return ""                                    # not a number: nothing to say in words
+    if not value.is_finite():
+        return ""
     rupees = int(value)
     paise  = int((value - rupees) * 100)
     text   = f"Rupees {_words_indian(rupees)}"
     if paise:
-        text += f" and {_words_indian(paise)} Paise"
+        text += f" and {_words_indian(paise)} {'Paisa' if paise == 1 else 'Paise'}"
     return text + " Only"
 
 
@@ -1887,14 +1893,13 @@ class DatabaseManager:
             profile["gstin"] = profile["gstin"] or str(inv.get("client_gstin") or "")
         return profile
 
-    def get_sales_report(self, year: int, month: int) -> Dict[str, Any]:
-        """The sales and GST report of one calendar month: every invoice dated in it (see build_sales_report)."""
-        first, last = report_month_days(year, month)
+    def get_sales_report(self, period: "ReportPeriod") -> Dict[str, Any]:
+        """The sales and GST report of one week, month or year: every invoice dated in it (see build_sales_report)."""
         with closing(self._conn()) as c:
             rows = [dict(r) for r in c.execute(
                 "SELECT * FROM invoices WHERE invoice_date >= ? AND invoice_date <= ?",
-                (first.strftime(DB_DATE_FORMAT), last.strftime(DB_DATE_FORMAT))).fetchall()]
-        return build_sales_report(year, month, rows)
+                (period.start.strftime(DB_DATE_FORMAT), period.end.strftime(DB_DATE_FORMAT))).fetchall()]
+        return build_sales_report(period, rows)
 
     def get_invoice_dates(self) -> Tuple[Optional[datetime.date], Optional[datetime.date]]:
         """(the date of the oldest invoice, the date of the newest) -- (None, None) while there is no invoice with a date."""
@@ -4339,6 +4344,72 @@ def report_month_days(year: int, month: int) -> Tuple[datetime.date, datetime.da
     return first, add_months(first, 1) - datetime.timedelta(days=1)
 
 
+REPORT_KINDS: Tuple[str, ...] = ("week", "month", "year")
+REPORT_NOUNS: Dict[str, str] = {"week": "week", "month": "month", "year": "year"}
+#: The days a sales and GST report covers: a week (Monday to Sunday), a calendar month, or a year -- a financial year
+#: (1 April to 31 March, `financial` True) or a calendar year (1 January to 31 December).
+ReportPeriod = namedtuple("ReportPeriod", ["kind", "start", "end", "financial"], defaults=(False,))
+
+
+def report_period(kind: str, day: datetime.date, financial: bool = False) -> ReportPeriod:
+    """The week, the month or the year (a financial year when `financial` is true) that `day` falls in."""
+    if kind == "week":
+        start = day - datetime.timedelta(days=day.weekday())                 # the Monday
+        return ReportPeriod("week", start, start + datetime.timedelta(days=6))
+    if kind == "year":
+        if financial:
+            first_year = day.year if day.month >= 4 else day.year - 1
+            return ReportPeriod("year", datetime.date(first_year, 4, 1), datetime.date(first_year + 1, 3, 31), True)
+        return ReportPeriod("year", datetime.date(day.year, 1, 1), datetime.date(day.year, 12, 31), False)
+    start, end = report_month_days(day.year, day.month)
+    return ReportPeriod("month", start, end)
+
+
+def step_report_period(period: ReportPeriod, steps: int) -> ReportPeriod:
+    """The period `steps` weeks, months or years after this one (before it, with a negative number)."""
+    try:
+        if period.kind == "week":
+            return report_period("week", period.start + datetime.timedelta(days=7 * steps))
+        if period.kind == "year":
+            return report_period("year", period.start.replace(year=period.start.year + steps), period.financial)
+        return report_period("month", add_months(period.start, steps))
+    except (ValueError, OverflowError):
+        return period                                    # beyond the last day a calendar can show
+
+
+def report_period_title(period: ReportPeriod) -> str:
+    """"23 Nov 2026 to 29 Nov 2026", "November 2026", "Financial Year 2026-27" or "Calendar Year 2026"."""
+    if period.kind == "week":
+        return statement_period_text(period.start, period.end)
+    if period.kind == "year":
+        if period.financial:
+            return f"Financial Year {period.start.year}-{str(period.end.year)[-2:]}"
+        return f"Calendar Year {period.start.year}"
+    return report_month_text(period.start.year, period.start.month)
+
+
+def report_period_key(period: ReportPeriod) -> str:
+    """What names the report's files: "Week 2026-11-23", "2026-11", "FY 2026-27" or "Year 2026"."""
+    if period.kind == "week":
+        return f"Week {period.start.strftime(DB_DATE_FORMAT)}"
+    if period.kind == "year":
+        return f"FY {period.start.year}-{str(period.end.year)[-2:]}" if period.financial else f"Year {period.start.year}"
+    return f"{period.start.year}-{period.start.month:02d}"
+
+
+def report_period_phrase(period: ReportPeriod) -> str:
+    """The period as it follows "dated": "in November 2026", "from 23 Nov 2026 to 29 Nov 2026", "in Financial Year 2026-27"."""
+    title = report_period_title(period)
+    return f"from {title}" if period.kind == "week" else f"in {title}"
+
+
+def report_period_short(period: ReportPeriod) -> str:
+    """A short form of report_period_phrase, for a small box: "in the week of 23 Nov 2026"."""
+    if period.kind == "week":
+        return f"in the week of {period.start.strftime(DISPLAY_DATE_FORMAT)}"
+    return f"in {report_period_title(period)}"
+
+
 def gst_rate_text(rate: Optional[float]) -> str:
     """"18%" or "0.25%" -- and "No GST" for an invoice that charges no GST at all."""
     return "No GST" if rate is None else f"{float(rate):g}%"
@@ -4440,9 +4511,10 @@ def _report_invoice(row: Dict[str, Any]) -> Dict[str, Any]:
             "groups": groups, "lines": lines}
 
 
-def build_sales_report(year: int, month: int, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The monthly sales and GST report of the invoices in `rows` (database rows, as dicts; free invoices are counted but left
-    out of every figure). Returns:
+def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The sales and GST report of one week, month or year, made from the invoices in `rows` (database rows, as dicts, dated in
+    that period; free invoices are counted but left out of every figure). Returns:
+      period   -- the ReportPeriod, with its title ("November 2026") and key (what names the files: "2026-11")
       invoices -- one line for each invoice, oldest first: number, date, client, gstin, taxable, cgst, sgst, igst, tax,
                   round_off, total
       rates    -- what was charged at each GST rate, lowest first ("No GST" last): rate, label, taxable, cgst, sgst, igst, tax
@@ -4450,7 +4522,7 @@ def build_sales_report(year: int, month: int, rows: List[Dict[str, Any]]) -> Dic
       totals   -- count, taxable, cgst, sgst, igst, tax, round_off, total
       free     -- how many free invoices were left out
     Every amount is an exact Decimal with two places, and the three tables add up to the same totals."""
-    start, end = report_month_days(year, month)
+    start, end = period.start, period.end
     invoices: List[Dict[str, Any]] = []
     free = 0
     by_rate: Dict[Optional[float], Dict[str, Any]] = {}
@@ -4483,8 +4555,8 @@ def build_sales_report(year: int, month: int, rows: List[Dict[str, Any]]) -> Dic
     totals["tax"] = totals["cgst"] + totals["sgst"] + totals["igst"]
     totals["round_off"] = sum((i["round_off"] for i in invoices), Decimal("0.00"))
     totals["total"] = sum((i["total"] for i in invoices), Decimal("0.00"))
-    report = {"year": year, "month": month, "title": report_month_text(year, month), "start": start, "end": end,
-              "invoices": invoices, "rates": rates, "hsn": codes, "totals": totals, "free": free}
+    report = {"period": period, "kind": period.kind, "title": report_period_title(period), "key": report_period_key(period),
+              "start": start, "end": end, "invoices": invoices, "rates": rates, "hsn": codes, "totals": totals, "free": free}
     if problems := check_sales_report(report):
         logger.warning("The sales report for %s does not add up: %s", report["title"], "; ".join(problems))
     return report
@@ -4543,8 +4615,8 @@ def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, 
 
 
 class SalesReportGenerator(PDFGenerator):
-    """Draws the monthly sales and GST report as a landscape A4 PDF: the letterhead, the month, four headline figures, the GST
-    by rate, the HSN / SAC summary and every invoice of the month with its CGST, SGST and IGST.
+    """Draws the sales and GST report of a week, a month or a year as a landscape A4 PDF: the letterhead, the period, four
+    headline figures, the GST by rate, the HSN / SAC summary and every invoice of the period with its CGST, SGST and IGST.
 
     It is drawn with the template, brand colour, fonts, letterhead and "Page x of y" of an invoice (this class changes only
     what is on the page); a long list flows over to more pages with its heading repeated."""
@@ -4554,7 +4626,7 @@ class SalesReportGenerator(PDFGenerator):
 
     def __init__(self, report: Dict[str, Any], config: Dict[str, Any], out_dir: Optional[Path] = None):
         self.report = report
-        data = {"invoice_number": f"{report['year']}-{report['month']:02d}", "bill_to": "",
+        data = {"invoice_number": report["key"], "bill_to": "",
                 "your_name": compose_your_name(config), "your_contact": compose_your_contact(config),
                 "is_gst_invoice": 1, "is_complimentary": 0, "show_qr_code": 0, "items": "[]"}
         super().__init__(data, config, payments=[], out_dir=out_dir or REPORTS_DIR)
@@ -4597,7 +4669,9 @@ class SalesReportGenerator(PDFGenerator):
 
     def _meta_cells(self) -> List[Tuple[str, str]]:
         r = self.report
-        cells = [("Report Month", safe_markup(r["title"])), ("Period", statement_period_text(r["start"], r["end"]))]
+        first = {"week": ("Report", "Weekly (Monday to Sunday)"), "month": ("Report Month", safe_markup(r["title"])),
+                 "year": ("Report Year", safe_markup(r["title"]))}[r["kind"]]
+        cells = [first, ("Period", statement_period_text(r["start"], r["end"]))]
         if gstin := _real_value(self.config.get("company_details", {}).get("gstin"), _SAMPLE_GSTIN):
             cells.append(("Your GSTIN", safe_markup(gstin)))
         cells.append(("Prepared On", datetime.date.today().strftime(DISPLAY_DATE_FORMAT)))
@@ -4737,13 +4811,13 @@ class SalesReportGenerator(PDFGenerator):
         ]
 
 
-def make_sales_report_pdf(db: "DatabaseManager", year: int, month: int, config: Optional[Dict[str, Any]] = None,
+def make_sales_report_pdf(db: "DatabaseManager", period: ReportPeriod, config: Optional[Dict[str, Any]] = None,
                           out_dir: Optional[Path] = None) -> Tuple[Path, Dict[str, Any]]:
-    """Makes the PDF of the sales and GST report of one month. Returns (the PDF's path, what the preview window's Share button
-    needs to know about it)."""
-    report = db.get_sales_report(year, month)
+    """Makes the PDF of the sales and GST report of one week, month or year. Returns (the PDF's path, what the preview window's
+    Share button needs to know about it)."""
+    report = db.get_sales_report(period)
     if not report["invoices"]:
-        raise ValueError(f"There are no invoices in {report['title']}, so there is nothing to put in the report.")
+        raise ValueError(f"There are no invoices {report_period_phrase(period)}, so there is nothing to put in the report.")
     config = config or load_config()
     folder = out_dir or REPORTS_DIR
     folder.mkdir(parents=True, exist_ok=True)               # (the folder may have been deleted since Vyaprix started)
@@ -5296,6 +5370,12 @@ QCalendarWidget QAbstractItemView:enabled { background: @surface@; color: @fg@; 
     selection-background-color: @primary@; selection-color: @primary_on@; }
 QCalendarWidget QAbstractItemView:disabled { color: @disabled_fg@; }
 #qt_calendar_navigationbar { background: @alt@; border-bottom: 1px solid @border@; }
+/* The calendar's grid is a table view too, so the padding that gives the lists and tables their roomy rows (above) reached its
+   cells and squeezed every date and weekday name until Qt shortened it to "...". The calendar sizes its cells for the bare text,
+   so its cells get no padding, and the chosen day keeps the colour of the primary button. */
+QCalendarWidget QAbstractItemView::item { padding: 0px; border: none; }
+QCalendarWidget QAbstractItemView::item:selected, QCalendarWidget QAbstractItemView::item:selected:hover {
+    background: @primary@; color: @primary_on@; }
 """
 
 
@@ -5452,6 +5532,46 @@ def make_label(text: str = "", role: Optional[str] = None, tone: Optional[str] =
     if align is not None:
         lbl.setAlignment(align)
     return lbl
+
+
+class WrapLabel(QLabel):
+    """A label whose text wraps onto as many lines as it needs and is never cut off.
+
+    Qt's ordinary wrapped label asks for a narrow, tall shape. Put in a layout with an alignment it keeps that narrow width, but
+    the layout reserves the height of a wider shape, so only the first line or two of the text showed ("Rupees Twenty-" ...).
+    This one asks for the width of its whole text on one line (up to its maximum width), can shrink down to its longest word
+    when there is less room, and always reports the height its text needs at the width it is given."""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def _frame_width(self) -> int:
+        margins = self.contentsMargins()
+        return margins.left() + margins.right() + 2 * max(self.margin(), 0) + 2
+
+    def sizeHint(self) -> QSize:
+        self.ensurePolished()
+        metrics = self.fontMetrics()
+        width = max((metrics.horizontalAdvance(line) for line in self.text().split("\n")), default=0) + self._frame_width()
+        if self.maximumWidth() < 16777215:
+            width = min(width, self.maximumWidth())
+        return QSize(width, self.heightForWidth(width))
+
+    def minimumSizeHint(self) -> QSize:
+        self.ensurePolished()
+        metrics = self.fontMetrics()
+        width = max((metrics.horizontalAdvance(word) for word in self.text().split()), default=0) + self._frame_width()
+        return QSize(width, self.heightForWidth(width))
+
+
+def keep_hyphenated_words_whole(text: str, metrics: QFontMetrics) -> str:
+    """The text for a label that wraps: the hyphen inside a word ("Twenty-Two") becomes a non-breaking hyphen, so a line breaks
+    between words and never in the middle of one. The plain hyphen stays when the font has no such character."""
+    return text.replace("-", "\u2011") if metrics.inFontUcs4(0x2011) else text
 
 
 def make_button(text: str, role: Optional[str] = None, slot: Optional[Callable] = None,
@@ -8877,12 +8997,13 @@ class HelpDialog(QDialog):
          "recurring invoice, or skip one date. The invoices it makes are ordinary invoices: open, change, print and send "
          "them as usual.",
          "Set up a recurring invoice", "recurring"),
-        ("See your sales and GST for a month",
-         "Open Reports in the menu and pick the month with the arrows or the two lists. You see how many invoices you made, "
-         "your sales (what you billed before GST), the GST you charged and the total you billed. Below that the same month is "
-         "shown three ways: by GST rate, by HSN / SAC code, and invoice by invoice. Press View / Print to get a PDF you can "
-         "print or send, or Save as Spreadsheet to give your accountant a file that opens in Excel. Free invoices are not "
-         "counted. Double-click an invoice in the list to open it.",
+        ("See your sales and GST for a week, month or year",
+         "Open Reports in the menu and choose Week, Month or Year. Pick the one you want with the arrows or the lists (for a "
+         "week, pick any day in it; a year can be a financial year, April to March, or a calendar year). You see how many "
+         "invoices you made, your sales (what you billed before GST), the GST you charged and the total you billed. Below "
+         "that the same period is shown three ways: by GST rate, by HSN / SAC code, and invoice by invoice. Press View / Print "
+         "to get a PDF you can print or send, or Save as Spreadsheet to give your accountant a file that opens in Excel. Free "
+         "invoices are not counted. Double-click an invoice in the list to open it.",
          "Open Reports", "reports"),
         ("Print, save or send an invoice",
          "Select an invoice in the list and press View Invoice. From there you can print it, save a copy, or send it by "
@@ -11446,15 +11567,21 @@ class RecurringFrame(_ManagerFrame):
 #  Dashboard (invoice list)
 # -----------------------------------------------------------------------------
 class ReportsFrame(QWidget):
-    """The Reports page: the sales and GST report of one month. Four figures on top (the invoices, the sales, the GST charged
-    and the total billed), then the same month three ways -- by GST rate, by HSN / SAC code and invoice by invoice -- with
-    View / Print (a PDF) and Save as Spreadsheet for the accountant. The month is picked with the arrows or the two lists,
-    and the page keeps it while Vyaprix is open. Everything comes from DatabaseManager.get_sales_report."""
+    """The Reports page: the sales and GST report of one week, one month or one year. Four figures on top (the invoices, the
+    sales, the GST charged and the total billed), then the same period three ways -- by GST rate, by HSN / SAC code and invoice
+    by invoice -- with View / Print (a PDF) and Save as Spreadsheet for the accountant. The period is chosen with the Week /
+    Month / Year buttons, then with the arrows or the lists (a week by any day in it, a year as a financial year, April to
+    March, or a calendar year), and the page keeps it while Vyaprix is open. Everything comes from
+    DatabaseManager.get_sales_report."""
     _L, _C, _R = Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignRight
+    #: (key, button text, what the button shows when the mouse rests on it)
+    KINDS = (("week", "Week", "A report for one week, Monday to Sunday"),
+             ("month", "Month", "A report for one calendar month"),
+             ("year", "Year", "A report for one financial year (April to March) or one calendar year (January to December)"))
     #: (key, button text, what the button shows when the mouse rests on it)
     TABS = (("rates", "By GST Rate", "What was charged at each GST rate"),
             ("hsn", "By HSN / SAC", "The same figures for every HSN / SAC code, with the quantity sold"),
-            ("invoices", "Invoices", "Every invoice of the month, one by one. Double-click an invoice to open it."))
+            ("invoices", "Invoices", "Every invoice in this report, one by one. Double-click an invoice to open it."))
     #: the columns of each list: (heading, alignment)
     COLUMNS = {
         "rates": [("GST Rate", _L), ("Taxable Value", _R), ("CGST", _R), ("SGST", _R), ("IGST", _R), ("Total GST", _R)],
@@ -11471,13 +11598,15 @@ class ReportsFrame(QWidget):
         super().__init__(parent)
         self.controller = controller
         self.db_manager = controller.db_manager
-        today = datetime.date.today()
-        self._year, self._month = today.year, today.month     # the month on show (kept while Vyaprix is open)
+        self._kind = "month"                                 # "week", "month" or "year" (kept while Vyaprix is open)
+        self._financial = True                               # a year is a financial year (April to March) unless the other is picked
+        self._anchor = datetime.date.today()                 # a day inside the period on show
         self._tab = "rates"
         self._report: Dict[str, Any] = {}
         self._rebuilding = False                             # the page is filling in its own lists: what they report means nothing
         self._tables: Dict[str, KeyTable] = {}
         self._tab_btns: Dict[str, QPushButton] = {}
+        self._kind_btns: Dict[str, QPushButton] = {}
         self._empty: Dict[str, EmptyState] = {}
         self._build()
 
@@ -11489,7 +11618,7 @@ class ReportsFrame(QWidget):
         outer.setContentsMargins(24, 16, 24, 14)
         outer.setSpacing(0)
         self._header(outer)
-        self._month_bar(outer)
+        self._period_bar(outer)
         self._tiles(outer)
         self._tab_bar(outer)
         self._lists(outer)
@@ -11500,12 +11629,12 @@ class ReportsFrame(QWidget):
         left = QVBoxLayout()
         left.setSpacing(2)
         left.addWidget(make_label("Reports", "h1"))
-        left.addWidget(make_elided_label("Sales and GST for any month, ready for your accountant.", "muted"))
+        left.addWidget(make_elided_label("Sales and GST for any week, month or year, ready for your accountant.", "muted"))
         row.addLayout(left, 1)
         self.csv_btn = make_button("📊  Save as Spreadsheet", "info-outline", self.save_spreadsheet,
-                                   tooltip="Save this month's report as a spreadsheet file that opens in Excel (Ctrl+E)", min_height=38)
+                                   tooltip="Save this report as a spreadsheet file that opens in Excel (Ctrl+E)", min_height=38)
         self.pdf_btn = make_button("📄  View / Print", "primary", self.view_pdf,
-                                   tooltip="See this month's report as a PDF page that you can print, save or send (Ctrl+P)",
+                                   tooltip="See this report as a PDF page that you can print, save or send (Ctrl+P)",
                                    min_height=38)
         row.addWidget(self.csv_btn)
         row.addSpacing(8)
@@ -11513,34 +11642,72 @@ class ReportsFrame(QWidget):
         outer.addLayout(row)
         outer.addSpacing(18)
 
-    def _month_bar(self, outer: QVBoxLayout) -> None:
+    def _period_bar(self, outer: QVBoxLayout) -> None:
+        """Week / Month / Year, the arrows and the lists for the kind that is on show, and the two quick buttons."""
         row = QHBoxLayout()
         row.setSpacing(0)
-        row.addWidget(make_label("Month:", "small"))
-        row.addSpacing(8)
-        self.prev_btn = make_button("◀", "secondary-outline", lambda: self._step(-1), tooltip="Show the month before")
-        self.next_btn = make_button("▶", "secondary-outline", lambda: self._step(1), tooltip="Show the month after")
+        for key, text, tip in self.KINDS:
+            button = make_button(text, "primary" if key == self._kind else "secondary-outline",
+                                 lambda _=False, k=key: self.set_kind(k), tooltip=tip)
+            self._kind_btns[key] = button
+            row.addWidget(button)
+            row.addSpacing(2)
+        row.addSpacing(12)
+        self.prev_btn = make_button("◀", "secondary-outline", lambda: self._step(-1))
+        self.next_btn = make_button("▶", "secondary-outline", lambda: self._step(1))
         for button in (self.prev_btn, self.next_btn):
             button.setFixedWidth(40)
             set_flag(button, "glyph", True)
+
+        def group(*widgets: QWidget) -> QWidget:
+            box = QWidget()
+            lay = QHBoxLayout(box)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(6)
+            for widget in widgets:
+                lay.addWidget(widget)
+            return box
+
         self.month_combo = QComboBox()
         self.month_combo.addItems(list(MONTH_NAMES))
         self.year_combo = QComboBox()
-        for combo, width, tip in ((self.month_combo, 130, "Pick the month"), (self.year_combo, 86, "Pick the year")):
-            guard_wheel(combo)
-            combo.setMinimumWidth(width)
-            combo.setToolTip(tip)
-        for widget in (self.prev_btn, self.month_combo, self.year_combo, self.next_btn):
-            row.addWidget(widget)
-            row.addSpacing(6)
-        row.addStretch(1)
-        self.last_btn = make_button("Last Month", "secondary-outline", self.go_last_month, tooltip="Show last month's report")
-        self.this_btn = make_button("This Month", "secondary-outline", self.go_this_month, tooltip="Show this month's report")
+        self.week_edit = make_date_edit(self._anchor)
+        self.year_type_combo = QComboBox()
+        self.year_type_combo.addItem("Financial year", True)
+        self.year_type_combo.addItem("Calendar year", False)
+        self.fy_combo = QComboBox()
+        for widget, width, tip in ((self.month_combo, 130, "Pick the month"), (self.year_combo, 86, "Pick the year"),
+                                   (self.week_edit, 140, "Pick any day: the report is for the week (Monday to Sunday) that "
+                                                         "day is in"),
+                                   (self.year_type_combo, 132, "A financial year runs from 1 April to 31 March, a calendar "
+                                                               "year from 1 January to 31 December"),
+                                   (self.fy_combo, 96, "Pick the year")):
+            if isinstance(widget, QComboBox):
+                guard_wheel(widget)
+            widget.setMinimumWidth(width)
+            widget.setToolTip(tip)
+        self._month_group = group(self.month_combo, self.year_combo)
+        self._week_group = group(self.week_edit)
+        self._year_group = group(self.year_type_combo, self.fy_combo)
+        row.addWidget(self.prev_btn)
+        row.addSpacing(6)
+        for box in (self._month_group, self._week_group, self._year_group):
+            row.addWidget(box)
+        row.addSpacing(6)
+        row.addWidget(self.next_btn)
+        row.addSpacing(12)
+        self.range_lbl = make_elided_label("", "muted")                # the days the report covers, in words
+        row.addWidget(self.range_lbl, 1)
+        self.last_btn = make_button("Last Month", "secondary-outline", self.go_last)
+        self.this_btn = make_button("This Month", "secondary-outline", self.go_this)
         row.addWidget(self.last_btn)
         row.addSpacing(6)
         row.addWidget(self.this_btn)
-        self.month_combo.currentIndexChanged.connect(lambda _i: self._on_pick())
-        self.year_combo.currentIndexChanged.connect(lambda _i: self._on_pick())
+        for combo in (self.month_combo, self.year_combo):
+            combo.currentIndexChanged.connect(lambda _i: self._on_pick())
+        self.week_edit.dateChanged.connect(lambda _d: self._on_week_pick())
+        self.year_type_combo.currentIndexChanged.connect(lambda _i: self._on_year_type())
+        self.fy_combo.currentIndexChanged.connect(lambda _i: self._on_year_pick())
         outer.addLayout(row)
         outer.addSpacing(14)
 
@@ -11549,12 +11716,12 @@ class ReportsFrame(QWidget):
         row.setSpacing(12)
         card = DashboardFrame._card
         self.s_count = card(row, "📄  Invoices", "0", "secondary", "None this month",
-                            "How many invoices you made in this month (free invoices are not counted)")
+                            "How many invoices you made in this period (free invoices are not counted)")
         self.s_sales = card(row, "💰  Sales", fmt_money(0), "primary", "Before GST",
-                            "What you billed in this month before GST, after discounts")
-        self.s_gst = card(row, "🧾  GST Charged", fmt_money(0), "info", "No GST charged", "The GST on this month's invoices")
+                            "What you billed in this period before GST, after discounts")
+        self.s_gst = card(row, "🧾  GST Charged", fmt_money(0), "info", "No GST charged", "The GST on this period's invoices")
         self.s_total = card(row, "✅  Total Billed", fmt_money(0), "success", "GST included",
-                            "What your customers were billed in this month, with the GST and the round off")
+                            "What your customers were billed in this period, with the GST and the round off")
         outer.addLayout(row)
         outer.addSpacing(16)
 
@@ -11632,30 +11799,51 @@ class ReportsFrame(QWidget):
             set_flag(label, "tiny", tiny)
 
     # ------------------------------------------------------------------ #
-    #  Choosing the month
+    #  Choosing the period
     # ------------------------------------------------------------------ #
     @property
-    def month(self) -> Tuple[int, int]:
-        """(year, month) of the report on show."""
-        return self._year, self._month
+    def period(self) -> ReportPeriod:
+        """The week, month or year on show."""
+        return report_period(self._kind, self._anchor, self._financial)
 
-    def set_month(self, year: int, month: int) -> None:
-        self._year, self._month = int(year), int(month)
+    @property
+    def month(self) -> Tuple[int, int]:
+        """(year, month) of the month the page is on (the month that holds the day it is on)."""
+        return self._anchor.year, self._anchor.month
+
+    def set_period(self, period: ReportPeriod) -> None:
+        """Shows this week, month or year."""
+        self._kind, self._anchor = period.kind, period.start
+        self._financial = bool(period.financial) if period.kind == "year" else self._financial
         self._refresh()
 
+    def set_month(self, year: int, month: int) -> None:
+        self.set_period(report_period("month", datetime.date(int(year), int(month), 1)))
+
+    def set_kind(self, kind: str) -> None:
+        """Week, Month or Year: the same days, looked at in another size (the period that holds the day the page is on)."""
+        if kind in REPORT_KINDS and kind != self._kind:
+            self._kind = kind
+            self._refresh()
+
     def _step(self, delta: int) -> None:
-        index = self._year * 12 + self._month - 1 + delta
-        self.set_month(index // 12, index % 12 + 1)
+        self.set_period(step_report_period(self.period, delta))
+
+    def go_this(self) -> None:
+        self._anchor = datetime.date.today()
+        self._refresh()
+
+    def go_last(self) -> None:
+        self.set_period(step_report_period(report_period(self._kind, datetime.date.today(), self._financial), -1))
 
     def go_this_month(self) -> None:
-        today = datetime.date.today()
-        self.set_month(today.year, today.month)
+        self.set_period(report_period("month", datetime.date.today()))
 
     def go_last_month(self) -> None:
-        last = add_months(datetime.date.today().replace(day=1), -1)
-        self.set_month(last.year, last.month)
+        self.set_period(step_report_period(report_period("month", datetime.date.today()), -1))
 
     def _on_pick(self) -> None:
+        """A month or a year was picked in the two lists."""
         if self._rebuilding:
             return
         try:
@@ -11663,6 +11851,36 @@ class ReportsFrame(QWidget):
         except ValueError:
             return
         self.set_month(year, self.month_combo.currentIndex() + 1)
+
+    def _on_week_pick(self) -> None:
+        """A day was picked: the report is for its week."""
+        if self._rebuilding:
+            return
+        picked = self.week_edit.date()
+        self._kind, self._anchor = "week", datetime.date(picked.year(), picked.month(), picked.day())
+        self._refresh()
+
+    def _on_year_type(self) -> None:
+        """Financial year or calendar year: the one that begins in the same year ("Financial Year 2026-27" and "Calendar Year
+        2026" are swapped for each other, so the list of years keeps its place)."""
+        if self._rebuilding:
+            return
+        first_year = self.period.start.year
+        self._financial = bool(self.year_type_combo.currentData())
+        self._kind = "year"
+        self._anchor = datetime.date(first_year, 4 if self._financial else 1, 1)
+        self._refresh()
+
+    def _on_year_pick(self) -> None:
+        """A year was picked in the list."""
+        if self._rebuilding:
+            return
+        first_year = self.fy_combo.currentData()
+        if first_year is None:
+            return
+        self._kind = "year"
+        self._anchor = datetime.date(int(first_year), 4 if self._financial else 1, 1)
+        self._refresh()
 
     def set_tab(self, key: str) -> None:
         """Shows one of the three lists (By GST Rate, By HSN / SAC, Invoices)."""
@@ -11680,31 +11898,66 @@ class ReportsFrame(QWidget):
         self._refresh()
 
     def _refresh(self) -> None:
-        """Works the month out again and shows it: the four figures, the three lists, the arrows and the two month lists."""
+        """Works the period out again and shows it: the four figures, the three lists, the arrows and the lists to pick from."""
+        period = self.period
         failed = False
         try:
-            report = self.db_manager.get_sales_report(self._year, self._month)
+            report = self.db_manager.get_sales_report(period)
             first, last = self.db_manager.get_invoice_dates()
         except Exception as exc:
-            logger.error("Could not make the sales report for %s-%s: %s", self._year, self._month, exc, exc_info=True)
-            report, first, last, failed = build_sales_report(self._year, self._month, []), None, None, True
-        key = lambda day: day.year * 12 + day.month - 1
-        here, today = self._year * 12 + self._month - 1, key(datetime.date.today())
-        low = min(key(first) if first else here, today, here)         # the arrows stop at the first month with an invoice
-        high = max(key(last) if last else here, today, here)          # and at the last one (or this month)
+            logger.error("Could not make the sales report for %s: %s", report_period_key(period), exc, exc_info=True)
+            report, first, last, failed = build_sales_report(period, []), None, None, True
+        today = datetime.date.today()
+        low = report_period(period.kind, min(first or today, today, period.start), period.financial)    # the arrows stop at the
+        high = report_period(period.kind, max(last or today, today, period.start), period.financial)    # first and the last period
         self._rebuilding = True
         try:
-            years = [str(y) for y in range(low // 12, high // 12 + 1)]
+            self._sync_pickers(period, low, high)
+        finally:
+            self._rebuilding = False
+        self.prev_btn.setEnabled(period.start > low.start)
+        self.next_btn.setEnabled(period.start < high.start)
+        self._show_report(report, failed)
+
+    def _sync_pickers(self, period: ReportPeriod, low: ReportPeriod, high: ReportPeriod) -> None:
+        """Makes the buttons and the lists say what is on show: the kind, the lists that belong to it and the days it covers."""
+        kind, noun = period.kind, REPORT_NOUNS[period.kind]
+        for key, button in self._kind_btns.items():
+            set_role(button, "primary" if key == kind else "secondary-outline")
+        self._month_group.setVisible(kind == "month")
+        self._week_group.setVisible(kind == "week")
+        self._year_group.setVisible(kind == "year")
+        self.prev_btn.setToolTip(f"Show the {noun} before")
+        self.next_btn.setToolTip(f"Show the {noun} after")
+        self.last_btn.setText(f"Last {noun.title()}")
+        self.this_btn.setText(f"This {noun.title()}")
+        self.last_btn.setToolTip(f"Show last {noun}'s report")
+        self.this_btn.setToolTip(f"Show this {noun}'s report")
+        self.range_lbl.setText(statement_period_text(period.start, period.end))
+        if kind == "month":
+            years = [str(y) for y in range(low.start.year, high.start.year + 1)]
             if [self.year_combo.itemText(i) for i in range(self.year_combo.count())] != years:
                 self.year_combo.clear()
                 self.year_combo.addItems(years)
-            self.year_combo.setCurrentText(str(self._year))
-            self.month_combo.setCurrentIndex(self._month - 1)
-        finally:
-            self._rebuilding = False
-        self.prev_btn.setEnabled(here > low)
-        self.next_btn.setEnabled(here < high)
-        self._show_report(report, failed)
+            self.year_combo.setCurrentText(str(period.start.year))
+            self.month_combo.setCurrentIndex(period.start.month - 1)
+        elif kind == "week":
+            self.week_edit.setDateRange(QDate(low.start.year, low.start.month, low.start.day),
+                                        QDate(high.end.year, high.end.month, high.end.day))
+            shown = min(max(self._anchor, period.start), period.end)
+            self.week_edit.setDate(QDate(shown.year, shown.month, shown.day))
+        else:
+            self.year_type_combo.setCurrentIndex(0 if period.financial else 1)
+            years, p = [], low
+            while p.start <= high.start:
+                years.append(p)
+                p = step_report_period(p, 1)
+            wanted = [(report_period_title(p).split()[-1], p.start.year) for p in years]
+            if [(self.fy_combo.itemText(i), self.fy_combo.itemData(i)) for i in range(self.fy_combo.count())] != wanted:
+                self.fy_combo.clear()
+                for text, first_year in wanted:
+                    self.fy_combo.addItem(text, first_year)
+            self.fy_combo.setCurrentIndex(max(self.fy_combo.findData(period.start.year), 0))
 
     @staticmethod
     def _money(value: Decimal, dash: bool = False) -> str:
@@ -11712,16 +11965,22 @@ class ReportsFrame(QWidget):
 
     def _show_report(self, report: Dict[str, Any], failed: bool = False) -> None:
         self._report = report
-        t, title, money = report["totals"], report["title"], self._money
+        period = report["period"]
+        t, money = report["totals"], self._money
+        noun, phrase, short = REPORT_NOUNS[period.kind], report_period_phrase(period), report_period_short(period)
         self.s_count.setText(f"{t['count']:,}")
-        self.s_count.note_label.setText(f"in {title}" if t["count"] else f"None in {title}")
+        self.s_count.note_label.setText(short if t["count"] else f"None {short}")
         self.s_sales.setText(fmt_money(t["taxable"]))
         self.s_gst.setText(fmt_money(t["tax"]))
         kinds = [name for name, field in (("CGST", "cgst"), ("SGST", "sgst"), ("IGST", "igst")) if t[field]]
         self.s_gst.note_label.setText(" + ".join(kinds) if kinds else "No GST charged")
-        self.s_gst.parentWidget().setToolTip("The GST on this month's invoices" + "".join(
+        self.s_gst.parentWidget().setToolTip(f"The GST on this {noun}'s invoices" + "".join(
             f"\n{name}: {fmt_money(t[field])}" for name, field in (("CGST", "cgst"), ("SGST", "sgst"), ("IGST", "igst")) if t[field]))
         self.s_total.setText(fmt_money(t["total"]))
+        for card, text in ((self.s_count, f"How many invoices you made in this {noun} (free invoices are not counted)"),
+                           (self.s_sales, f"What you billed in this {noun} before GST, after discounts"),
+                           (self.s_total, f"What your customers were billed in this {noun}, with the GST and the round off")):
+            card.parentWidget().setToolTip(text)
         self._fit_figures()
 
         rates = [[r["label"], money(r["taxable"]), money(r["cgst"], True), money(r["sgst"], True), money(r["igst"], True),
@@ -11748,13 +12007,13 @@ class ReportsFrame(QWidget):
         elif report["invoices"]:
             message = ""
         elif report["free"]:
-            message = f"The only invoices dated in {title} are free ones, and free invoices are not counted in the report."
+            message = f"The only invoices dated {phrase} are free ones, and free invoices are not counted in the report."
         else:
-            message = f"There are no invoices dated in {title}.\nUse the arrows to look at another month."
+            message = f"There are no invoices dated {phrase}.\nUse the arrows to look at another {noun}."
         for empty in self._empty.values():
             empty.show_message(message)
         note = "Sales is what you billed before GST, after discounts. Free invoices are not counted"
-        self.note_lbl.setText(note + (f" ({report['free']} in {title})." if report["free"] else "."))
+        self.note_lbl.setText(note + (f" ({report['free']} {short})." if report["free"] else "."))
 
     def _fill(self, key: str, rows: List[List[str]], total: List[str]) -> None:
         """Puts the rows in one list, with a bold Total line at the bottom (the list stays empty when there is nothing)."""
@@ -11785,23 +12044,24 @@ class ReportsFrame(QWidget):
     #  The two ways out: a PDF to print, a spreadsheet to give away
     # ------------------------------------------------------------------ #
     def _nothing_to_report(self) -> bool:
-        """True (after saying so) when the month on show has no invoice that counts."""
+        """True (after saying so) when the period on show has no invoice that counts."""
         if self._report.get("invoices"):
             return False
-        Messagebox.show_info("Nothing to Report", f"There are no invoices dated in {report_month_text(self._year, self._month)}, "
+        Messagebox.show_info("Nothing to Report", f"There are no invoices dated {report_period_phrase(self.period)}, "
                              "so there is nothing to put in a report.", parent=self.controller)
         return True
 
     def view_pdf(self) -> None:
-        """View / Print: makes the PDF of the month on show and opens it in the preview window."""
+        """View / Print: makes the PDF of the period on show and opens it in the preview window."""
         if not self._nothing_to_report():
-            self.controller.open_sales_report_pdf(self._year, self._month)
+            self.controller.open_sales_report_pdf(self.period)
 
     def save_spreadsheet(self) -> None:
-        """Save as Spreadsheet: asks where, then writes the month on show as a spreadsheet file (opens in Excel)."""
+        """Save as Spreadsheet: asks where, then writes the period on show as a spreadsheet file (opens in Excel)."""
         if self._nothing_to_report():
             return
-        name = f"Sales and GST Report {self._year}-{self._month:02d}.csv"
+        period = self.period
+        name = f"Sales and GST Report {report_period_key(period)}.csv"
         path, _filter = QFileDialog.getSaveFileName(self.controller, "Save the Sales and GST Report as a Spreadsheet",
                                                     str(_start_dir("report_dir") / name), "Spreadsheet files (*.csv)")
         if not path:
@@ -11810,10 +12070,10 @@ class ReportsFrame(QWidget):
             path += ".csv"
         _remember_dir("report_dir", path)
         try:
-            report = self.db_manager.get_sales_report(self._year, self._month)
+            report = self.db_manager.get_sales_report(period)
             write_sales_report_csv(report, path, load_config())
         except Exception as exc:
-            logger.error("Could not save the sales report (%s-%s): %s", self._year, self._month, exc, exc_info=True)
+            logger.error("Could not save the sales report (%s): %s", report_period_key(period), exc, exc_info=True)
             Messagebox.show_error("The spreadsheet could not be saved", str(exc), parent=self.controller)
             return
         Messagebox.show_info("Spreadsheet saved", f"The report for {report['title']} was saved to:\n{path}", parent=self.controller)
@@ -14306,12 +14566,13 @@ class InvoiceFormFrame(QWidget):
                                                  self.row_grand_total, self.row_paid, self.row_balance]
         for r in self._summary_rows:
             self.summary_layout.addWidget(r)
-        self.words_lbl = make_label("", "muted", wrap=True,
-                                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        self.words_lbl = WrapLabel()
+        self.words_lbl.setProperty("role", "muted")
+        self.words_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         self.words_lbl.setMaximumWidth(440)
         self.words_lbl.setVisible(False)
         self.summary_layout.addSpacing(4)
-        self.summary_layout.addWidget(self.words_lbl, 0, Qt.AlignmentFlag.AlignRight)
+        self.summary_layout.addWidget(self.words_lbl)          # no alignment here: it gets the whole width of the box
         # The rows are shown / hidden by _recalc_totals(), always in this fixed order:
         # Subtotal, Discount, Taxable Amount, Tax, Round Off, Grand Total, Total Paid, Balance Due.
         wrap.addWidget(self.summary_box)
@@ -14579,7 +14840,7 @@ class InvoiceFormFrame(QWidget):
         # The total in words, when Settings asks for it (rupee invoices only).
         if CONFIG.get("pdf_settings", {}).get("amount_in_words", False):
             words = amount_in_words(totals["grand_total"], CURRENCY_SYMBOL)
-            self.words_lbl.setText(words)
+            self.words_lbl.setText(keep_hyphenated_words_whole(words, self.words_lbl.fontMetrics()))
             self.words_lbl.setVisible(bool(words))
 
         # Status badge -- UNPAID / PARTIALLY PAID / PAID / OVERPAID, from the exact same status
@@ -16292,7 +16553,7 @@ class Sidebar(QFrame):
         ("quotes",   "Quotations", "QuotationsFrame", "Offers you send before an invoice, turned into invoices with one click"),
         ("clients",  "Clients",    "ClientsFrame",    "The people and businesses you bill"),
         ("items",    "Items",    "CatalogFrame",   "The things you sell, with their prices"),
-        ("reports",  "Reports",  "ReportsFrame",   "Your sales and GST for any month, ready for your accountant"),
+        ("reports",  "Reports",  "ReportsFrame",   "Your sales and GST for any week, month or year, ready for your accountant"),
     ]
     WIDTH = SIDEBAR_WIDTH
     COMPACT_WIDTH = SIDEBAR_RAIL_WIDTH
@@ -17318,18 +17579,18 @@ class InvoiceApp(QMainWindow):
             logger.error("Quotation PDF failed (%s): %s", number, exc, exc_info=True)
             q.put({"status": "error", "message": f"The quotation could not be made.\n\n{exc}"})
 
-    def open_sales_report_pdf(self, year: int, month: int) -> None:
+    def open_sales_report_pdf(self, period: ReportPeriod) -> None:
         """View / Print on the Reports page: makes the PDF of the sales and GST report in the background and shows it."""
         self.show_progress(True, "Preparing the report…")
-        threading.Thread(target=self._sales_report_worker, args=(year, month, self.task_queue), daemon=True).start()
+        threading.Thread(target=self._sales_report_worker, args=(period, self.task_queue), daemon=True).start()
 
-    def _sales_report_worker(self, year: int, month: int, q: queue.Queue) -> None:
+    def _sales_report_worker(self, period: ReportPeriod, q: queue.Queue) -> None:
         """Background thread: makes the report's PDF and hands it to the GUI through the queue."""
         try:
-            path, info = make_sales_report_pdf(self.db_manager, year, month)
+            path, info = make_sales_report_pdf(self.db_manager, period)
             q.put({"status": "success", "kind": "report", "path": path, "invoice_data": info})
         except Exception as exc:
-            logger.error("Sales report failed (%s-%s): %s", year, month, exc, exc_info=True)
+            logger.error("Sales report failed (%s): %s", report_period_key(period), exc, exc_info=True)
             q.put({"status": "error", "message": f"The report could not be made.\n\n{exc}"})
 
     def make_invoice_from_quotation(self, number: str) -> None:
