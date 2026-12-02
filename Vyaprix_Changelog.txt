@@ -4,14 +4,14 @@ The record of every version and build of Vyaprix, newest first.
 ====================================================================================================
 
   Latest version : v2.5
-  Latest build   : 2.5.112
-  Released on    : 30 November 2026
+  Latest build   : 2.5.119
+  Released on    : 2 December 2026
 
 
 HOW TO READ THIS FILE
 ----------------------------------------------------------------------------------------------------
   - Versions are listed newest first. Changes that carry a build number are listed newest first too.
-  - A build number looks like 2.5.112. The first part is the version (here v2.5). The last part
+  - A build number looks like 2.5.119. The first part is the version (here v2.5). The last part
     counts every change made to Vyaprix since version v1.5 (build 1.5.2), so every change adds one
     to it and it never goes back.
   - A version carries the date its newest build was handed over.
@@ -20,7 +20,7 @@ HOW TO READ THIS FILE
 
 VERSIONS AT A GLANCE
 ----------------------------------------------------------------------------------------------------
-  v2.5  -  newest build 2.5.112  -  30 November 2026  -  30 changes
+  v2.5  -  newest build 2.5.119  -  2 December 2026  -  37 changes
         Payment reminders, customer statements, quotations, recurring invoices and a sales and GST report
   v2.4  -  newest build 2.4.82  -  23 November 2026  -  46 changes
         A friendlier Vyaprix: correct amounts, easier payments and plain wording
@@ -37,7 +37,8 @@ VERSIONS AT A GLANCE
 
 BUILDS HANDED OVER
 ----------------------------------------------------------------------------------------------------
-  Build 2.5.112   30 November 2026   (latest)
+  Build 2.5.119   2 December 2026    (latest)
+  Build 2.5.112   30 November 2026
   Build 2.5.107   29 November 2026
   Build 2.5.100   27 November 2026
   Build 2.5.93   26 November 2026
@@ -58,8 +59,69 @@ BUILDS HANDED OVER
 
 ====================================================================================================
 v2.5 - Payment reminders, customer statements, quotations, recurring invoices and a sales and GST report
-Released 30 November 2026  |  newest build 2.5.112  |  30 changes
+Released 2 December 2026  |  newest build 2.5.119  |  37 changes
 ====================================================================================================
+
+BUILDS 2.5.113 TO 2.5.119 - 2 December 2026
+
+  2.5.119  Everything on the Reports page follows the period you choose: the four boxes, the three
+           lists, View / Print and Save as Spreadsheet. The PDF and the spreadsheet name the week,
+           month or year ("23 Nov 2026 to 29 Nov 2026", "November 2026", "Financial Year 2026-27" or
+           "Calendar Year 2026"), the files are named after it (for example "Sales and GST Report-FY
+           2026-27.pdf"), and the Share message names it in the same way. A long list carries on
+           over more pages, as before. The page still fits the smallest window Vyaprix can be
+           resized to: the note under the number of invoices uses fewer words in a narrow box ("in
+           FY 2026-27" for "in Financial Year 2026-27") and nothing moves when you switch between
+           Week, Month and Year. The Help topic is now "See your sales and GST for a week, month or
+           year", and the line under the page title and the hint in the menu say "any week, month or
+           year".
+
+  2.5.118  Year: choose "Financial year" (1 April to 31 March, shown as Financial Year 2026-27) or
+           "Calendar year" (1 January to 31 December, shown as Calendar Year 2026) and then pick the
+           year from the list, which runs from the year of your oldest invoice up to this year (or
+           the year of your newest invoice, if that is later). Changing from one kind to the other
+           keeps the year that begins at the same time, so Financial Year 2026-27 becomes Calendar
+           Year 2026 and the other way round. An invoice belongs to the year of its invoice date,
+           and a year with no invoices, or only free ones, says so in words.
+
+  2.5.117  Week: pick any day in the date box and the report is for the whole week that day is in,
+           Monday to Sunday. A line above the lists says which days it covers, for example "Period:
+           23 Nov 2026 to 29 Nov 2026", and the note under the number of invoices says "in the week
+           of 23 Nov 2026". An invoice belongs to the week of its invoice date. A week without
+           invoices says so in words instead of showing a page of zeros.
+
+  2.5.116  The Reports page can now show a week or a year as well as a month. Three buttons, Week,
+           Month and Year, sit above the four boxes (the page still opens on Month). Pressing
+           another button shows the week, month or year that holds the day you were looking at. The
+           two arrows move one week, one month or one year at a time and stop at the oldest one that
+           has an invoice and at the newest (or the current one, if that is later). The two buttons
+           on the right change with the choice: Last Week and This Week, Last Month and This Month,
+           or Last Year and This Year. The page remembers what you chose while Vyaprix stays open.
+
+  2.5.115  The little calendar that opens from a date field (for example the invoice date, the due
+           date, the payment date and the dates on the Reports page) showed "..." instead of some
+           weekday names and dates, so days looked missing or out of line. The look of Vyaprix puts
+           a little space around the text of every list, and that space was also being added inside
+           the calendar, whose cells are only just wide enough for their text, so the text no longer
+           fitted and was shortened. The calendar now keeps its own spacing: all seven weekday names
+           and every date show whole, in every month (the days of the month before and after
+           included), in all eight looks of Vyaprix and in every date field of the program, and the
+           day you pick stays clearly marked.
+
+  2.5.114  A number written with a hyphen, such as Twenty-Two or Forty-Four, is no longer split
+           between two rows of the words line: it moves to the next row whole. One paisa now reads
+           "One Paisa" instead of "One Paise" (amounts such as "Fifty Paise" and "Two Paise" were
+           already right). The wording is the same on the screen, on printed invoices and on
+           quotations.
+
+  2.5.113  The line under the totals that spells the amount out in words was cut short for some
+           amounts on the invoice, quotation and recurring invoice forms: 22 rupees showed as
+           "Rupees Twenty-" and 244 rupees as "Rupees Two". The words were right, but the line was
+           given room for only one or two rows of text while the sentence needed more, so the rest
+           was hidden. The line now always has as much room as its words need, so "Rupees Twenty-Two
+           Only", "Rupees Two Hundred Forty-Four Only" and "Rupees One Thousand Two Hundred Fifty
+           Only" show whole at every window size, with or without GST, from one rupee to amounts in
+           the crores. Printed invoices and quotations always had the full words.
 
 BUILDS 2.5.108 TO 2.5.112 - 30 November 2026
 
@@ -509,7 +571,7 @@ Not needed by users. Remove this part before publishing the file online, if you 
 Recording the next build
   1. Add a line for every change at the top of the newest version's section above, newest first,
      each with its build number. The number counts every change made since v1.5, so after build
-     2.5.112 comes 2.5.113.
+     2.5.119 comes 2.5.120.
   2. In section 1 of Vyaprix.py set APP_BUILD_VERSION to the same number and APP_RELEASE_DATE to the
      day the build is handed over (and APP_VERSION when a new version starts). These values are what
      the About window, the opening screen, the menu and the PDF invoices show.
@@ -517,7 +579,7 @@ Recording the next build
      "Builds handed over" lists, and the heading of the version (its date, newest build and number
      of changes).
   4. A new version starts a new section above v2.5 with its own heading, date and title. Its build
-     numbers continue the same count: v2.6 would begin with build 2.6.113.
+     numbers continue the same count: v2.6 would begin with build 2.6.120.
 
 Where the version information lives in the program
   APP_NAME, APP_VERSION, APP_BUILD_VERSION, APP_RELEASE_DATE and APP_TAGLINE, in section 1 of
