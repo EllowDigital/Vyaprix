@@ -126,8 +126,8 @@ else:
 # build to that file.
 APP_NAME: str          = "Vyaprix"
 APP_VERSION: str       = "v2.5"
-APP_BUILD_VERSION: str = "2.5.112"
-APP_RELEASE_DATE: str  = "30 November 2026"
+APP_BUILD_VERSION: str = "2.5.119"
+APP_RELEASE_DATE: str  = "2 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -4408,6 +4408,16 @@ def report_period_short(period: ReportPeriod) -> str:
     if period.kind == "week":
         return f"in the week of {period.start.strftime(DISPLAY_DATE_FORMAT)}"
     return f"in {report_period_title(period)}"
+
+
+def report_period_brief(period: ReportPeriod) -> str:
+    """An even shorter form of report_period_short, for a box too narrow for it: "in the week of 23 Nov", "in FY 2026-27",
+    "in 2026" (a month is short enough as it is)."""
+    if period.kind == "week":
+        return f"in the week of {period.start.strftime('%d %b')}"
+    if period.kind == "year":
+        return f"in FY {period.start.year}-{str(period.end.year)[-2:]}" if period.financial else f"in {period.start.year}"
+    return report_period_short(period)
 
 
 def gst_rate_text(rate: Optional[float]) -> str:
@@ -11603,6 +11613,7 @@ class ReportsFrame(QWidget):
         self._anchor = datetime.date.today()                 # a day inside the period on show
         self._tab = "rates"
         self._report: Dict[str, Any] = {}
+        self._count_notes: Tuple[str, ...] = ("",)           # what the note under the number of invoices says, fullest first
         self._rebuilding = False                             # the page is filling in its own lists: what they report means nothing
         self._tables: Dict[str, KeyTable] = {}
         self._tab_btns: Dict[str, QPushButton] = {}
@@ -11646,17 +11657,18 @@ class ReportsFrame(QWidget):
         """Week / Month / Year, the arrows and the lists for the kind that is on show, and the two quick buttons."""
         row = QHBoxLayout()
         row.setSpacing(0)
-        for key, text, tip in self.KINDS:
+        for n, (key, text, tip) in enumerate(self.KINDS):
             button = make_button(text, "primary" if key == self._kind else "secondary-outline",
                                  lambda _=False, k=key: self.set_kind(k), tooltip=tip)
             self._kind_btns[key] = button
+            if n:
+                row.addSpacing(2)
             row.addWidget(button)
-            row.addSpacing(2)
-        row.addSpacing(12)
+        row.addSpacing(10)
         self.prev_btn = make_button("◀", "secondary-outline", lambda: self._step(-1))
         self.next_btn = make_button("▶", "secondary-outline", lambda: self._step(1))
         for button in (self.prev_btn, self.next_btn):
-            button.setFixedWidth(40)
+            button.setFixedWidth(36)
             set_flag(button, "glyph", True)
 
         def group(*widgets: QWidget) -> QWidget:
@@ -11676,16 +11688,16 @@ class ReportsFrame(QWidget):
         self.year_type_combo.addItem("Financial year", True)
         self.year_type_combo.addItem("Calendar year", False)
         self.fy_combo = QComboBox()
-        for widget, width, tip in ((self.month_combo, 130, "Pick the month"), (self.year_combo, 86, "Pick the year"),
-                                   (self.week_edit, 140, "Pick any day: the report is for the week (Monday to Sunday) that "
-                                                         "day is in"),
-                                   (self.year_type_combo, 132, "A financial year runs from 1 April to 31 March, a calendar "
-                                                               "year from 1 January to 31 December"),
-                                   (self.fy_combo, 96, "Pick the year")):
+        for widget, tip in ((self.month_combo, "Pick the month"), (self.year_combo, "Pick the year"),
+                            (self.week_edit, "Pick any day: the report is for the week (Monday to Sunday) that day is in"),
+                            (self.year_type_combo, "A financial year runs from 1 April to 31 March, a calendar year from "
+                                                   "1 January to 31 December"),
+                            (self.fy_combo, "Pick the year")):
             if isinstance(widget, QComboBox):
                 guard_wheel(widget)
-            widget.setMinimumWidth(width)
+            widget.setFixedHeight(32)                    # as tall as the buttons, so the bar keeps its height whatever it shows
             widget.setToolTip(tip)
+        self.week_edit.setMinimumWidth(140)
         self._month_group = group(self.month_combo, self.year_combo)
         self._week_group = group(self.week_edit)
         self._year_group = group(self.year_type_combo, self.fy_combo)
@@ -11695,9 +11707,8 @@ class ReportsFrame(QWidget):
             row.addWidget(box)
         row.addSpacing(6)
         row.addWidget(self.next_btn)
-        row.addSpacing(12)
-        self.range_lbl = make_elided_label("", "muted")                # the days the report covers, in words
-        row.addWidget(self.range_lbl, 1)
+        row.addSpacing(10)
+        row.addStretch(1)
         self.last_btn = make_button("Last Month", "secondary-outline", self.go_last)
         self.this_btn = make_button("This Month", "secondary-outline", self.go_this)
         row.addWidget(self.last_btn)
@@ -11735,7 +11746,9 @@ class ReportsFrame(QWidget):
             self._tab_btns[key] = button
             row.addWidget(button)
             row.addSpacing(2)
-        row.addStretch(1)
+        self.range_lbl = make_elided_label("", "muted")                # the days the report covers, in words
+        self.range_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.range_lbl, 1)
         outer.addLayout(row)
         outer.addSpacing(8)
 
@@ -11778,11 +11791,30 @@ class ReportsFrame(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._fit_figures()
+        self._fit_note()
+
+    def _card_width(self) -> float:
+        """The width of one of the four boxes at the page's present width."""
+        return (self.width() - 48 - 3 * 12) / 4
+
+    def _fit_note(self) -> None:
+        """The note under the number of invoices names the period in full when the box is wide enough for it, and in fewer
+        words ("in FY 2026-27" for "in Financial Year 2026-27") when it is not, so it is never cut short."""
+        label = self.s_count.note_label
+        room = self._card_width() - 2 * 18 - 2
+        metrics = label.fontMetrics()
+        text = self._count_notes[-1]
+        for candidate in self._count_notes:
+            if metrics.horizontalAdvance(candidate) <= room:
+                text = candidate
+                break
+        if label.text() != text:
+            label.setText(text)
 
     def _fit_figures(self) -> None:
         """Each of the four big figures in the largest type that fits its box: full size, then smaller (as on the Invoices page
         when the window is narrow), then smaller still for an amount in the crores -- so no amount is ever cut short."""
-        per_card = (self.width() - 48 - 3 * 12) / 4
+        per_card = self._card_width()
         inner = per_card - 2 * 18 - 4                            # what a box leaves for the figure (its margins and a little air)
         first = 0 if per_card >= 236 else 1
         for label in (self.s_count, self.s_sales, self.s_gst, self.s_total):
@@ -11933,7 +11965,7 @@ class ReportsFrame(QWidget):
         self.this_btn.setText(f"This {noun.title()}")
         self.last_btn.setToolTip(f"Show last {noun}'s report")
         self.this_btn.setToolTip(f"Show this {noun}'s report")
-        self.range_lbl.setText(statement_period_text(period.start, period.end))
+        self.range_lbl.setText("Period: " + statement_period_text(period.start, period.end))
         if kind == "month":
             years = [str(y) for y in range(low.start.year, high.start.year + 1)]
             if [self.year_combo.itemText(i) for i in range(self.year_combo.count())] != years:
@@ -11969,7 +12001,9 @@ class ReportsFrame(QWidget):
         t, money = report["totals"], self._money
         noun, phrase, short = REPORT_NOUNS[period.kind], report_period_phrase(period), report_period_short(period)
         self.s_count.setText(f"{t['count']:,}")
-        self.s_count.note_label.setText(short if t["count"] else f"None {short}")
+        none = "" if t["count"] else "None "
+        self._count_notes = (none + short, none + report_period_brief(period))
+        self._fit_note()
         self.s_sales.setText(fmt_money(t["taxable"]))
         self.s_gst.setText(fmt_money(t["tax"]))
         kinds = [name for name, field in (("CGST", "cgst"), ("SGST", "sgst"), ("IGST", "igst")) if t[field]]
