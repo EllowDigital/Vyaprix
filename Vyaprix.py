@@ -165,9 +165,76 @@ def _program_data_root() -> Path:
     return Path.home() / ".local" / "share"
 
 
+def _private_data_root() -> Path:
+    """The signed-in user's own program-data folder, which no other Windows account can open. Only used as the last
+    resort described at `_choose_data_dir`."""
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        return Path(local) if local else Path.home() / "AppData" / "Local"
+    return Path.home() / ".local" / "share"
+
+
+def _path_exists(path: Path) -> bool:
+    """`Path.exists()` that answers False (instead of raising) when Windows will not even say, e.g. on "access denied"."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _folder_is_usable(folder: Path) -> bool:
+    """True when `folder` exists (or can be made) and a file can be written in it and removed again."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / f".write-test-{os.getpid()}"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+#: What went wrong while the data folder was being set up, as (kind, plain-words message) pairs: "fatal" stops Vyaprix
+#: with that message (see main()), "info" is told to the user once the window is open, "log" is only written to the log.
+#: Filled in before logging exists and written to the log as soon as it does.
+STARTUP_PROBLEMS: List[Tuple[str, str]] = []
+
+
+def _choose_data_dir(shared_root: Path, private_root: Path) -> Tuple[Path, Optional[Tuple[str, str]]]:
+    """(the folder Vyaprix keeps its data in, a problem to report or None).
+
+    It is the shared folder, exactly where earlier builds kept their data, whenever that folder can be written to. Only
+    when it cannot be set up at all, and holds no data of its own, does Vyaprix use the user's private folder instead, so
+    a locked-down computer can still run it. A shared folder that already holds data but cannot be written to is never
+    swapped for a second, empty one: Vyaprix stops and says what to fix, so nobody ends up with two diverging copies."""
+    shared = shared_root / "EllowDigital" / "Vyaprix"
+    if _folder_is_usable(shared):
+        return shared, None
+    if _path_exists(shared / "Vyaprix.db") or _path_exists(shared / "config.json"):
+        return shared, ("fatal",
+                        "Vyaprix could not open its data folder:\n"
+                        f"{shared}\n\n"
+                        "Windows does not let Vyaprix save files there. Please ask whoever looks after this computer to "
+                        "give your Windows account permission to change that folder, then open Vyaprix again.\n\n"
+                        "Your invoices and settings have not been changed.")
+    private = private_root / "EllowDigital" / "Vyaprix"
+    if _folder_is_usable(private):
+        return private, ("info",
+                         "Vyaprix could not use the shared data folder on this computer, so it is keeping your data "
+                         f"in your own folder instead:\n{private}\n\n"
+                         "Your business details and invoices will be saved there.")
+    return shared, ("fatal",
+                    "Vyaprix could not create a folder for its data.\n\n"
+                    "Please check that the disk is not full and that your Windows account may save files on this "
+                    "computer, then open Vyaprix again.")
+
+
 # Mutable application state mapped to Windows ProgramData
 PROGRAM_DATA_DIR: Path = _program_data_root()
-DATA_DIR: Path         = PROGRAM_DATA_DIR / "EllowDigital" / "Vyaprix"
+DATA_DIR: Path
+DATA_DIR, _data_dir_problem = _choose_data_dir(PROGRAM_DATA_DIR, _private_data_root())
+if _data_dir_problem is not None:
+    STARTUP_PROBLEMS.append(_data_dir_problem)
 
 # Writable subdirectories
 ASSETS_DIR: Path       = DATA_DIR / "assets"
