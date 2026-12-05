@@ -4,14 +4,14 @@ The record of every version and build of Vyaprix, newest first.
 ====================================================================================================
 
   Latest version : v2.5
-  Latest build   : 2.5.119
-  Released on    : 2 December 2026
+  Latest build   : 2.5.134
+  Released on    : 5 December 2026
 
 
 HOW TO READ THIS FILE
 ----------------------------------------------------------------------------------------------------
   - Versions are listed newest first. Changes that carry a build number are listed newest first too.
-  - A build number looks like 2.5.119. The first part is the version (here v2.5). The last part
+  - A build number looks like 2.5.134. The first part is the version (here v2.5). The last part
     counts every change made to Vyaprix since version v1.5 (build 1.5.2), so every change adds one
     to it and it never goes back.
   - A version carries the date its newest build was handed over.
@@ -20,7 +20,7 @@ HOW TO READ THIS FILE
 
 VERSIONS AT A GLANCE
 ----------------------------------------------------------------------------------------------------
-  v2.5  -  newest build 2.5.119  -  2 December 2026  -  37 changes
+  v2.5  -  newest build 2.5.134  -  5 December 2026  -  52 changes
         Payment reminders, customer statements, quotations, recurring invoices and a sales and GST report
   v2.4  -  newest build 2.4.82  -  23 November 2026  -  46 changes
         A friendlier Vyaprix: correct amounts, easier payments and plain wording
@@ -37,7 +37,8 @@ VERSIONS AT A GLANCE
 
 BUILDS HANDED OVER
 ----------------------------------------------------------------------------------------------------
-  Build 2.5.119   2 December 2026    (latest)
+  Build 2.5.134   5 December 2026    (latest)
+  Build 2.5.119   2 December 2026
   Build 2.5.112   30 November 2026
   Build 2.5.107   29 November 2026
   Build 2.5.100   27 November 2026
@@ -59,8 +60,130 @@ BUILDS HANDED OVER
 
 ====================================================================================================
 v2.5 - Payment reminders, customer statements, quotations, recurring invoices and a sales and GST report
-Released 2 December 2026  |  newest build 2.5.119  |  37 changes
+Released 5 December 2026  |  newest build 2.5.134  |  52 changes
 ====================================================================================================
+
+BUILDS 2.5.120 TO 2.5.134 - 5 December 2026
+
+  2.5.134  Every box, list, picker and button in Vyaprix now has a name that a screen reader such as
+           Narrator can read out, for example "Search items", "Quantity", "Show quotations by
+           status" and "Month", including the buttons that show only a symbol, and each caption is
+           tied to its box so the two are read together. Nothing looks different.
+
+  2.5.133  The window that shows the progress of printing, saving, exporting and deleting many
+           invoices at once has been redesigned to be compact and clear. One sentence says what
+           Vyaprix is doing, a progress bar shows the percentage, how many are done (for example 12
+           of 40) and about how much time is left, and when it ends one coloured sentence says how
+           it went. "Show details" appears only when something went wrong and opens the list of what
+           happened. "Cancel" stops after the invoice being worked on and says how many were done.
+           The window never freezes while it works, and it sizes itself to its text, so nothing is
+           cut off and no empty space is left at any window size.
+
+  2.5.132  Restoring a backup from Settings is checked before anything is touched. A file that is
+           not a Vyaprix backup, that is damaged, that holds extra program parts a Vyaprix backup
+           never has, or that was made by a newer Vyaprix is refused with a plain reason. Before the
+           restore, a safety copy of your current data is saved in the Vyaprix data folder (named
+           Vyaprix-pre-import-backup with the date and time, never over an earlier copy), and if the
+           restore fails half way the current data is put back.
+
+  2.5.131  Sharing and reminders by e-mail are safer. The Share window now checks the e-mail address
+           before it opens your e-mail program and asks you to correct one that is not valid. The
+           address, the subject and the message are handed to your e-mail program in a way that
+           stops a stray ? or & in a customer's name, address or note from adding a recipient or
+           cutting the message short, in the Share window and in the payment reminders.
+
+  2.5.130  Problems are now explained in plain words everywhere. A full disk, a file that is open in
+           another program, a folder that Windows does not allow, a data file that another program
+           is using, a write-protected disk, a name or number that is already used and a file name
+           that is too long each say what happened and what to do next, instead of technical text
+           such as "UNIQUE constraint failed". If something unexpected does go wrong, one box says
+           "Something went wrong" and names the log file to send us; it appears at most once a
+           minute, so a problem that repeats cannot fill the screen with boxes. The technical
+           details go only to the log file, and a failed customer statement no longer writes the
+           customer's name into it.
+
+  2.5.129  Spreadsheets saved from Vyaprix are safe to open in Excel. A name, address or note that
+           starts with =, +, - or @, which Excel could treat as a formula, is saved as plain text so
+           it can never run. Amounts, dates, phone numbers such as +91 98765 43210 and negative
+           amounts stay exactly as they were. This covers every spreadsheet Vyaprix saves: the ones
+           from the Invoices page and the ones from the Reports page.
+
+  2.5.128  Files are now saved safely. Invoices, quotations, statements and reports (PDF),
+           spreadsheets, backup copies, the logo and signature pictures and the settings are first
+           written under a temporary name and put in place only when they are complete, so a full
+           disk, a power cut or a file that is open in another program can no longer leave a
+           half-written file or destroy the older version. File names made from an invoice,
+           quotation or report number are cleaned so that Windows always accepts them: forbidden
+           characters, dots and spaces at the end and names such as CON or NUL are handled, and a
+           very long number is shortened.
+
+  2.5.127  Vyaprix starts more carefully. It keeps using the shared data folder it has always used.
+           If Windows does not let it use that folder and there is no data in it yet, it uses your
+           own folder instead and tells you so. If that folder already holds your data but Windows
+           does not let Vyaprix save there, Vyaprix stops with a message that says what to fix,
+           instead of quietly starting with a second, empty set of data. A folder or the log file
+           that cannot be made no longer stops Vyaprix from opening; it is noted in the log.
+
+  2.5.126  Your settings are protected in the same way. Vyaprix keeps a second copy of the settings
+           that were last saved correctly. If the settings file is ever damaged, Vyaprix keeps the
+           damaged file aside (the newest three are kept), puts the last good settings back, or
+           starts with the standard settings when there are none, and tells you in plain words what
+           happened and that your invoices are not affected. A single setting that holds the wrong
+           kind of value goes back to its standard value without touching the others, and settings
+           are saved so that a power cut cannot leave half a file.
+
+  2.5.125  If Vyaprix ends without closing properly (a power cut, a crash, or End Task in Task
+           Manager), the next start notes it in the log file and clears away half-written temporary
+           files that are more than an hour old. If Vyaprix ever stops in a way that it cannot
+           report itself, a small file called crash.log in the logs folder now records where it
+           happened. When you close Vyaprix normally it stops its timers, finishes writing
+           everything into the data file and closes every window in order, so the data folder is
+           left with one tidy data file.
+
+  2.5.124  Only one Vyaprix opens at a time on a Windows account. Opening it again, from the Start
+           menu, a shortcut or the taskbar, brings the window that is already open to the front,
+           restores it if it was minimised, and does not start a second copy that could save to the
+           same data at the same moment. If a question is waiting for your answer in the open copy,
+           that box comes forward instead. If the open copy is too busy to answer, a short message
+           says so.
+
+  2.5.123  Two mistakes that could change your figures are fixed. In one situation, when the last
+           payment in your data was deleted, the next start could bring back payments from the old
+           "amount paid" figures of invoices made by early builds; that now happens only once, when
+           old data is first opened by this build, so a payment you deleted stays deleted. And a
+           recurring invoice could be made twice when two copies of Vyaprix, for example on two
+           Windows accounts of the same computer, looked at it at the same moment. Vyaprix now
+           checks again inside the same save, so each date is made once, and all the invoices of one
+           recurring invoice are made together or not at all.
+
+  2.5.122  Saving is now all or nothing. An invoice, a payment, a client, an item, a quotation or a
+           recurring invoice is saved completely or not at all, so a power cut, a full disk or
+           another copy of Vyaprix saving at the same moment can no longer leave something half
+           saved. A save that has to wait for another copy waits up to ten seconds before it says
+           that the data is busy. When an invoice, quotation or recurring invoice number, a client
+           name or an item name is already taken, Vyaprix now says so in plain words, for example
+           "That invoice number is already used by another invoice. Please choose a different
+           number.", instead of showing technical text. The next invoice, quotation and recurring
+           invoice number is found without reading the whole list, which keeps a new invoice quick
+           to start even with very many invoices.
+
+  2.5.121  Vyaprix now makes a safety copy of your data by itself once a day, quietly in the
+           background a few seconds after it opens, and keeps the newest seven. Each copy is checked
+           as it is made. A day is skipped when the disk is nearly full, and if your data itself
+           fails the check you are told at once and asked to save a backup copy and open Vyaprix
+           again. A copy is also made before an older data file is brought up to date, which happens
+           once for the data you already have. These copies are in the "backups" folder inside the
+           Vyaprix data folder, and they are the ones offered when your data needs to be restored.
+
+  2.5.120  Vyaprix now checks its data file every time it opens, before it shows a single invoice.
+           When the file is fine, nothing changes. When it is damaged, Vyaprix does not open it and
+           does not change or delete anything: a message offers to put back the newest good backup
+           that Vyaprix made by itself (it says when that backup was saved and how many invoices it
+           holds) or a backup file that you choose, and the damaged file is kept in a "damaged"
+           folder inside the Vyaprix data folder instead of being thrown away. If the data was saved
+           by a newer Vyaprix, the message says so and asks you to install the latest version, and
+           if another program is holding the file open it says that; in both cases your data is left
+           exactly as it was.
 
 BUILDS 2.5.113 TO 2.5.119 - 2 December 2026
 
@@ -571,7 +694,7 @@ Not needed by users. Remove this part before publishing the file online, if you 
 Recording the next build
   1. Add a line for every change at the top of the newest version's section above, newest first,
      each with its build number. The number counts every change made since v1.5, so after build
-     2.5.119 comes 2.5.120.
+     2.5.134 comes 2.5.135.
   2. In section 1 of Vyaprix.py set APP_BUILD_VERSION to the same number and APP_RELEASE_DATE to the
      day the build is handed over (and APP_VERSION when a new version starts). These values are what
      the About window, the opening screen, the menu and the PDF invoices show.
@@ -579,7 +702,7 @@ Recording the next build
      "Builds handed over" lists, and the heading of the version (its date, newest build and number
      of changes).
   4. A new version starts a new section above v2.5 with its own heading, date and title. Its build
-     numbers continue the same count: v2.6 would begin with build 2.6.120.
+     numbers continue the same count: v2.6 would begin with build 2.6.135.
 
 Where the version information lives in the program
   APP_NAME, APP_VERSION, APP_BUILD_VERSION, APP_RELEASE_DATE and APP_TAGLINE, in section 1 of
@@ -593,5 +716,154 @@ Bringing the What's New button back once this file is published online
   Earlier history: v1.5 / build 1.5.2 was the Tkinter build of 22 October 2026. The notes of v2.0 to
   v2.4 above were copied unchanged from the program's own list of changes (76 changes up to build
   2.4.76).
+
+
+----------------------------------------------------------------------------------------------------
+Build 2.5.134: the full audit of 5 December 2026 - notes for the developer
+----------------------------------------------------------------------------------------------------
+
+  Builds 2.5.120 to 2.5.134 come from a full review of the program for reliability, data safety,
+  security, memory use, start-up and closing, accessibility and the printing progress window. What a
+  user can notice is described in the 15 entries above. Vyaprix is still one file, Vyaprix.py, and
+  needs no new package. Nothing was removed. The first time this build opens an existing data file
+  it stamps it with a data-format number (PRAGMA user_version = 1) after saving a copy of it in the
+  backups folder; no invoice, client, item or setting is changed by that.
+
+Packages the program was tested with
+  Python 3.15 (the program uses the lazy import statement of PEP 810, so older Python versions
+  cannot even read it), PySide6-Essentials 6.12.0, PySide6-Addons 6.12.0, shiboken6 6.12.0,
+  reportlab 5.1.0, pypdf 7.1.1, python-barcode 0.16.1, pillow 13.0.0 and charset-normalizer 3.5.2.
+  Keep exactly these versions pinned in the build that makes the program (a requirements file with
+  exact versions, ideally with hashes). pip-audit, which looks the exact versions up in the PyPI
+  vulnerability database, reported no known vulnerability for any of them on 5 December 2026. New
+  advisories appear all the time, so run it again before every release.
+
+Where the data is kept - a decision is needed before the Microsoft Store
+  Everything Vyaprix saves is in one folder, C:\Users\Public\EllowDigital\Vyaprix (the Public folder
+  is read from the PUBLIC environment variable): the data file Vyaprix.db, config.json with its .bak
+  copy, and the folders invoices, quotations, statements, reports, logs, backups, damaged, assets
+  and fonts. Earlier builds kept their data there, so this build keeps it there too and moves
+  nothing.
+  - Risk 1, privacy: the Public folder is meant to be shared by every account on the computer, so
+    the customer names, phone numbers, GST numbers, bank details and invoice amounts in it can be
+    read by every Windows account on that computer (check with icacls on a real machine). The folder
+    also stays when Vyaprix is uninstalled: Microsoft's page on how packaged apps behave says that
+    writes outside the package are allowed when the user has permission, and that an uninstall
+    removes the package files and the writes that were redirected into AppData; it does not mention
+    the Public folder, so test what an uninstall leaves behind.
+  - Risk 2, data at rest: the data file, the settings and the PDFs are not encrypted. Microsoft
+    Store policy 10.5.4 says that if a product collects, stores or transmits personal information it
+    must do so securely, by using modern cryptography methods, and customer names, phone numbers and
+    GST numbers are personal information. Windows account protection and BitLocker are the usual
+    answer for a file in a private folder; for the Public folder they do not separate one account
+    from another.
+  The choice is yours: keep the shared folder (several people on one computer share one set of
+  invoices, which some businesses want) or give each Windows account its own folder (private, and a
+  Store-style uninstall can remove it, but staff on one computer would no longer share data). A safe
+  way to move, if you choose to: COPY the folder to
+  C:\Users\<name>\AppData\Local\EllowDigital\Vyaprix, run the data check on the copy, switch the
+  program over, and leave the old folder untouched until the owner confirms that everything is
+  there. This build does not do it, because moving a business's records without being asked is a
+  risk of its own.
+
+Microsoft Store and MSIX notes
+  These points come from Microsoft's own pages, read on 5 December 2026 (package version numbering,
+  how packaged desktop apps behave, the Microsoft Store policies, and the Windows App Certification
+  Kit). Nothing below was run on Windows, and nothing here says that Vyaprix is, or will be,
+  certified or accepted by the Microsoft Store.
+  - Package version: four parts, Major.Minor.Build.Revision, and the Store reserves the last one,
+    which must be 0 when you build the package (the Store may change it). For this build use
+    2.5.134.0. Microsoft does not require a higher number with every submission and the Store
+    delivers the highest version that applies to a device, but keep the numbers rising anyway.
+  - Package identity: the Name and Publisher in the manifest must be the ones Partner Center shows
+    for the app name you reserve. A program written in Python has to be turned into a Windows
+    program (for example with PyInstaller or Nuitka) before it can be packaged, and the packaged
+    program must carry the assets and fonts folders that Vyaprix reads from beside itself. A
+    packaged desktop program normally declares the runFullTrust capability. These three points were
+    not checked against Microsoft's pages in this review: check them when the manifest is written.
+  - Install folder: Microsoft says the package is read-only. Vyaprix is built not to write there:
+    its data goes to the data folder above, and one small bookkeeping file (session.running) goes to
+    %LOCALAPPDATA%\EllowDigital\Vyaprix, which Microsoft says is redirected into a per-user,
+    per-package area and removed on uninstall (Windows 10 version 1903 and later).
+  - Only one copy: Vyaprix listens on a local pipe named EllowLabs.Vyaprix.<Windows user name> so
+    that a second launch brings the first window forward. Whether that pipe can be reached from
+    inside the package was not tested: start the installed package twice on Windows and check that
+    the second launch only brings the first forward.
+  - Privacy policy: policy 10.5.1 requires a privacy policy for products that handle personal
+    information and names Desktop Bridge and Win32 products as always needing one. Vyaprix itself
+    opens no network connection: it hands e-mail and WhatsApp links to the person's own programs and
+    prints through Windows. The policy should say what is kept on the computer, where, that it is
+    not sent to the publisher, and how to remove it. Policy 10.5.5 allows financial data only when
+    it relates to what the product does and the person has expressly agreed; the bank details that a
+    person types into Settings to have them printed on invoices fit that, but say so in the privacy
+    policy and check the wording of the policy again when you submit.
+  - Account type: policy 10.14 says a company account must be used for businesses and for products
+    that need financial information (policy 10.8.3 lists bank account and tax ID details) for their
+    main function, or whose publisher name reads as a business. Vyaprix is published by a business
+    and holds bank and GST details, so plan to publish from a company account and confirm in Partner
+    Center.
+  - Name and behaviour: policy 10.1 wants a unique product name without marketing or descriptive
+    text, and policy 10.4.2 wants the product to start up promptly and stay responsive. This build
+    shows its opening screen straight away, does long work in background threads and shows a
+    progress window for batches.
+  - Windows App Certification Kit: it runs on Windows 10 or 11 only, in a signed-in session, on the
+    packaged app (appcert.exe test with -appxpackagepath and -reportoutputpath). Microsoft
+    recommends running it before submission and says the Store may apply its own tests too, so a
+    clean local run is not a promise of acceptance. It was not run here.
+
+What was tested for build 2.5.134
+  All of it was run on the final file, on Linux, with Python 3.15, PySide6 6.12.0 and Qt's offscreen
+  display.
+  - The full test script of the program: 101 of 101 tests passed. It opens the real window and walks
+    through start-up, every page, the invoice, quotation, recurring, statement and report workflows,
+    printing and saving, the progress window, backup and restore, closing, and the accessibility
+    names of every control.
+  - Start-up scenarios, each run in its own process: 48 of 48 passed (a first start; damaged, empty,
+    wrong-kind and unreadable settings, with and without a spare copy; data folders that cannot be
+    used).
+  - One-copy-at-a-time scenarios, with real separate processes: 17 of 17 passed (a second launch
+    brings the first window forward and leaves by itself; a copy killed from outside is noticed at
+    the next start, which is not blocked; a second Windows account starts normally).
+  - Database scenarios: 47 of 47 passed (new, older, newer and damaged data files; upgrades and the
+    copy saved before one; daily backups; restores, including one that fails half way; checks of a
+    file chosen for restore; saving while the data is locked; four copies saving the same invoice
+    number or making the same recurring invoices at once; the next invoice number with 60,000
+    invoices).
+  - A long run: 150 rounds of opening every page and window. The counts of windows, timers,
+    background workers, open files and database connections stayed flat. The memory the process
+    holds grew by a small amount (about 5 MB over the 150 rounds, about 45 KB a round) that Python's
+    own objects do not explain; see the limits below.
+  - Invoice PDFs: 22 test invoices (every look, each in partly paid, paid, unpaid, overpaid and free
+    versions, plus a 70-line invoice and one with odd data) were made by this build and by build
+    2.5.119, with the same build number and date set in both, and compared byte for byte: all 22 are
+    identical. The time Vyaprix needs to open was measured on both and is the same (about 1.5
+    seconds until the Invoices page is ready, on the test machine).
+  - Code checks: the program reads without error; pyflakes reports only two unused imports
+    (QFormLayout and QTabWidget), which are harmless; pip-audit reported no known vulnerability for
+    the pinned packages.
+
+What could not be tested here
+  Everything that needs Windows itself: the real permissions of the Public folder, the pipe inside a
+  package, 125, 150 and 200 percent display scaling on a real screen, printing to a real printer,
+  Narrator, antivirus programs, a Windows restart during a save, and a real power cut (it was only
+  simulated by ending the process while saving). Also not done: building the Windows program, the
+  MSIX package, installing and uninstalling it, the Windows App Certification Kit, and a Store
+  submission. The longest continuous run lasted a few minutes; nothing was run for hours or days.
+
+Known limits and suggested next steps
+  1. Decide the data location and encryption questions above before a Store submission. They are the
+     biggest open risk, and they are decisions about how Vyaprix is meant to be used, not defects.
+  2. Build the package on Windows, install it, and run the Windows App Certification Kit and the
+     two-launch test there. Fix whatever it reports; do not assume it passes.
+  3. Run Vyaprix for several days on a real Windows computer and watch its memory in Task Manager.
+     On Linux the process's memory grew by 5 MB over the 150 rounds, about 45 KB a round in the long
+     run test while every Python count stayed flat; that points at Qt rather than at the program,
+     but only a long Windows run can settle it.
+  4. Two Windows accounts signed in at the same time each run their own Vyaprix on the same shared
+     data. The data file copes (each save is one all-or-nothing step and waits up to ten seconds for
+     the other, and the four-copies test above passed), but a page that is already open shows what
+     was read when it was opened.
+  5. Sign the program and the package with your own certificate for any copy you hand out outside
+     the Store.
 
 End of file.

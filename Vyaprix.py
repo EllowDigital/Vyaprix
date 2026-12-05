@@ -22,7 +22,7 @@ import re
 import sys
 
 from collections import namedtuple
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from enum import Enum
@@ -31,8 +31,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
 
 # --- Standard Library: Lazy Imports ---
+lazy import copy
 lazy import csv
 lazy import datetime
+lazy import errno
 lazy import gc
 lazy import io
 lazy import json
@@ -56,10 +58,11 @@ from PySide6.QtCore import (
     QTimer, QUrl, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QIcon,
+    QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon,
     QImage, QImageReader, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPixmapCache,
     QRadialGradient, QRegularExpressionValidator, QShortcut, QValidator,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractScrollArea, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox,
     QColorDialog, QComboBox, QCompleter, QDateEdit, QDialog, QFileDialog, QFormLayout, QFrame, QGraphicsOpacityEffect,
@@ -100,12 +103,14 @@ lazy from reportlab.platypus import (
 # A missing one switches off just its own feature.
 import importlib.util
 
+_IMPORT_WARNINGS: List[str] = []       # written to the log as soon as there is one (a windowed program has no console)
+
 PYPDF_AVAILABLE: bool = importlib.util.find_spec("pypdf") is not None
 if PYPDF_AVAILABLE:
     lazy from pypdf import PdfWriter
 else:
     PdfWriter = None
-    print("WARNING: pypdf not installed. Bulk-print PDF merging will be skipped (pip install pypdf).")
+    _IMPORT_WARNINGS.append("pypdf is not installed: bulk-print PDF merging is switched off (pip install pypdf).")
 
 BARCODE_AVAILABLE: bool = importlib.util.find_spec("barcode") is not None
 if BARCODE_AVAILABLE:
@@ -114,7 +119,7 @@ if BARCODE_AVAILABLE:
 else:
     barcode = None
     ImageWriter = None
-    print("WARNING: python-barcode not installed. Barcodes will be skipped.")
+    _IMPORT_WARNINGS.append("python-barcode is not installed: invoices are printed without a barcode.")
 
 
 # =============================================================================
@@ -126,8 +131,8 @@ else:
 # build to that file.
 APP_NAME: str          = "Vyaprix"
 APP_VERSION: str       = "v2.5"
-APP_BUILD_VERSION: str = "2.5.119"
-APP_RELEASE_DATE: str  = "2 December 2026"
+APP_BUILD_VERSION: str = "2.5.134"
+APP_RELEASE_DATE: str  = "5 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -165,9 +170,76 @@ def _program_data_root() -> Path:
     return Path.home() / ".local" / "share"
 
 
+def _private_data_root() -> Path:
+    """The signed-in user's own program-data folder, which no other Windows account can open. Only used as the last
+    resort described at `_choose_data_dir`."""
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        return Path(local) if local else Path.home() / "AppData" / "Local"
+    return Path.home() / ".local" / "share"
+
+
+def _path_exists(path: Path) -> bool:
+    """`Path.exists()` that answers False (instead of raising) when Windows will not even say, e.g. on "access denied"."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _folder_is_usable(folder: Path) -> bool:
+    """True when `folder` exists (or can be made) and a file can be written in it and removed again."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / f".write-test-{os.getpid()}"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+#: What went wrong while the data folder was being set up, as (kind, plain-words message) pairs: "fatal" stops Vyaprix
+#: with that message (see main()), "info" is told to the user once the window is open, "log" is only written to the log.
+#: Filled in before logging exists and written to the log as soon as it does.
+STARTUP_PROBLEMS: List[Tuple[str, str]] = []
+
+
+def _choose_data_dir(shared_root: Path, private_root: Path) -> Tuple[Path, Optional[Tuple[str, str]]]:
+    """(the folder Vyaprix keeps its data in, a problem to report or None).
+
+    It is the shared folder, exactly where earlier builds kept their data, whenever that folder can be written to. Only
+    when it cannot be set up at all, and holds no data of its own, does Vyaprix use the user's private folder instead, so
+    a locked-down computer can still run it. A shared folder that already holds data but cannot be written to is never
+    swapped for a second, empty one: Vyaprix stops and says what to fix, so nobody ends up with two diverging copies."""
+    shared = shared_root / "EllowDigital" / "Vyaprix"
+    if _folder_is_usable(shared):
+        return shared, None
+    if _path_exists(shared / "Vyaprix.db") or _path_exists(shared / "config.json"):
+        return shared, ("fatal",
+                        "Vyaprix could not open its data folder:\n"
+                        f"{shared}\n\n"
+                        "Windows does not let Vyaprix save files there. Please ask whoever looks after this computer to "
+                        "give your Windows account permission to change that folder, then open Vyaprix again.\n\n"
+                        "Your invoices and settings have not been changed.")
+    private = private_root / "EllowDigital" / "Vyaprix"
+    if _folder_is_usable(private):
+        return private, ("info",
+                         "Vyaprix could not use the shared data folder on this computer, so it is keeping your data "
+                         f"in your own folder instead:\n{private}\n\n"
+                         "Your business details and invoices will be saved there.")
+    return shared, ("fatal",
+                    "Vyaprix could not create a folder for its data.\n\n"
+                    "Please check that the disk is not full and that your Windows account may save files on this "
+                    "computer, then open Vyaprix again.")
+
+
 # Mutable application state mapped to Windows ProgramData
 PROGRAM_DATA_DIR: Path = _program_data_root()
-DATA_DIR: Path         = PROGRAM_DATA_DIR / "EllowDigital" / "Vyaprix"
+DATA_DIR: Path
+DATA_DIR, _data_dir_problem = _choose_data_dir(PROGRAM_DATA_DIR, _private_data_root())
+if _data_dir_problem is not None:
+    STARTUP_PROBLEMS.append(_data_dir_problem)
 
 # Writable subdirectories
 ASSETS_DIR: Path       = DATA_DIR / "assets"
@@ -179,10 +251,12 @@ QUOTATIONS_DIR: Path   = DATA_DIR / "quotations"
 REPORTS_DIR: Path      = DATA_DIR / "reports"
 PRINT_BATCH_SIZE: int  = 100  # bulk print merges PDFs in groups of this size -- see DashboardFrame._bulk_print_work
 LOGS_DIR: Path         = DATA_DIR / "logs"
+BACKUPS_DIR: Path      = DATA_DIR / "backups"      # the automatic daily safety copies of the database
 
 # Core Application Files
 DB_NAME: Path          = DATA_DIR / "Vyaprix.db"
 CONFIG_FILE: Path      = DATA_DIR / "config.json"
+CONFIG_BACKUP_FILE: Path = DATA_DIR / "config.json.bak"   # the settings as last saved: put back if config.json is damaged
 LOG_FILE: Path         = LOGS_DIR / "Vyaprix.log"
 
 # UI Specific Assets (Read directly from EXE for speed)
@@ -193,39 +267,43 @@ APP_LOGO_ICO: Path     = RESOURCE_ASSETS_DIR / "app_logo.ico"
 # =============================================================================
 #  3. ENVIRONMENT INITIALIZATION
 # =============================================================================
-def _copy_bundled_files(src_dir: Path, dest_dir: Path, allowed_files: Tuple[str, ...] = None) -> None:
+def _copy_bundled_files(src_dir: Path, dest_dir: Path, allowed_files: Optional[Tuple[str, ...]] = None) -> None:
     """Helper method to securely copy bundled files to the writable directory."""
     if not src_dir.exists():
         return
-        
+
     for item in src_dir.iterdir():
         if item.is_file():
             # Strict whitelist to prevent local dev clutter (DBs, JSONs) from extracting
             if allowed_files and item.name not in allowed_files:
                 continue
-                
+
             dest = dest_dir / item.name
             if not dest.exists():
                 try:
                     shutil.copy2(item, dest)
-                except Exception as e:
-                    print(f"Failed to copy {item.name}: {e}")
+                except Exception as exc:
+                    STARTUP_PROBLEMS.append(("log", f"Could not copy the bundled file {item.name}: {exc}"))
 
 
 def _initialize_environment() -> None:
-    """Create mutable directories and copy default assets/fonts on first launch."""
+    """Create mutable directories and copy default assets/fonts on first launch. Nothing in here may stop the program
+    from loading: a folder or file that cannot be made is recorded in STARTUP_PROBLEMS (and written to the log)."""
     directories_to_create = (
         DATA_DIR, ASSETS_DIR, DATA_FONTS_DIR,
-        INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, REPORTS_DIR, LOGS_DIR
+        INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, REPORTS_DIR, LOGS_DIR, BACKUPS_DIR
     )
     for directory in directories_to_create:
-        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            STARTUP_PROBLEMS.append(("log", f"Could not create the folder {directory}: {exc}"))
 
     # Extract defaults from EXE to Writable paths using strict whitelists
     # FIXED: Added "logo.png" so the default invoice logo extracts successfully
     expected_assets = ("app_logo.png", "app_logo.ico", "logo.png", "sign.png", "upi_qr.png")
     _copy_bundled_files(RESOURCE_ASSETS_DIR, ASSETS_DIR, allowed_files=expected_assets)
-    
+
     expected_fonts = ("NotoSans-Regular.ttf", "NotoSans-Bold.ttf")
     _copy_bundled_files(FONTS_DIR, DATA_FONTS_DIR, allowed_files=expected_fonts)
 
@@ -237,19 +315,37 @@ _initialize_environment()
 # =============================================================================
 #  4. LOGGING
 # =============================================================================
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        # forever on a machine that runs Vyaprix for years.
-        RotatingFileHandler(LOG_FILE, mode='a', maxBytes=5 * 1024 * 1024,
-                            backupCount=5, encoding='utf-8'),
-        logging.StreamHandler(),
-    ],
-)
+def _configure_logging() -> None:
+    """Logs go to a rotating file in the data folder (5 MB, 5 old files: the log can never fill the disk) and to the
+    console when there is one. A log file that cannot be opened is not a reason to stop: the program starts without it."""
+    handlers: List[logging.Handler] = []
+    try:
+        handlers.append(RotatingFileHandler(LOG_FILE, mode='a', maxBytes=5 * 1024 * 1024,
+                                            backupCount=5, encoding='utf-8'))
+    except OSError as exc:
+        STARTUP_PROBLEMS.append(("log", f"Could not open the log file {LOG_FILE}: {exc}"))
+    if sys.stderr is not None:                  # a windowed program has no console to write to
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=handlers or [logging.NullHandler()],
+    )
 
 
+_configure_logging()
 logger = logging.getLogger(__name__)
+
+
+def _log_startup_problems() -> None:
+    """Write whatever went wrong before there was a log to write it to."""
+    for _kind, message in STARTUP_PROBLEMS:
+        logger.warning("Start-up: %s", message.replace("\n", " "))
+    for message in _IMPORT_WARNINGS:
+        logger.warning("Optional package: %s", message)
+
+
+_log_startup_problems()
 
 
 # =============================================================================
@@ -512,61 +608,240 @@ def _migrate_legacy_business_identity(config: Dict[str, Any]) -> bool:
     return changed
 
 
-def load_config() -> Dict[str, Any]:
-    if not CONFIG_FILE.exists():
-        _cfg = get_default_config()
-        _save_config_raw(_cfg)
-        return _cfg
+_DAMAGED_CONFIGS_KEPT: int = 3          # how many damaged settings files are kept for later inspection
+_WRONG_KIND = object()                  # "this setting is not the kind of value it should be"
+
+
+def _read_config_file(path: Path) -> Dict[str, Any]:
+    """The settings stored in `path`. ValueError: the file is not a valid settings file (it is damaged). OSError: it
+    cannot be read at all."""
+    with open(path, "r", encoding="utf-8-sig") as fh:           # (utf-8-sig also accepts a file saved with a byte-order mark)
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("the file does not hold any settings")
+    return data
+
+
+def _read_config_file_patiently(path: Path) -> Dict[str, Any]:
+    """_read_config_file(), trying again a few times when the file is only locked for a moment (a virus scanner, a backup
+    program) before giving up with the PermissionError."""
+    for delay in (0.15, 0.3, 0.6, None):
+        try:
+            return _read_config_file(path)
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+    raise AssertionError("not reached")
+
+
+def _setting_of_kind(value: Any, default: Any) -> Any:
+    """`value` if it is the kind of setting `default` is (text, yes/no, a group of settings; a whole number is turned into
+    text where text belongs), otherwise _WRONG_KIND."""
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else _WRONG_KIND
+    if isinstance(default, str):
+        if isinstance(value, str):
+            return value
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return _WRONG_KIND
+    if isinstance(default, dict):
+        return value if isinstance(value, dict) else _WRONG_KIND
+    return value
+
+
+def _complete_config(data: Dict[str, Any]) -> List[str]:
+    """Makes `data` a complete, well-formed set of settings, in place: a setting that is missing gets its standard value,
+    and so does one of the wrong kind (text where a yes/no belongs, say) -- that one setting only, never all of them.
+    Settings this build does not know are left exactly as they are. Returns the names that were replaced for being the
+    wrong kind (for the log)."""
+    replaced: List[str] = []
+    for key, default in get_default_config().items():
+        if key not in data:
+            data[key] = default
+            continue
+        value = _setting_of_kind(data[key], default)
+        if value is _WRONG_KIND:
+            data[key] = default
+            replaced.append(key)
+            continue
+        data[key] = value
+        if isinstance(default, dict):
+            for sub_key, sub_default in default.items():
+                if sub_key not in value:
+                    value[sub_key] = sub_default
+                    continue
+                sub_value = _setting_of_kind(value[sub_key], sub_default)
+                if sub_value is _WRONG_KIND:
+                    value[sub_key] = sub_default
+                    replaced.append(f"{key}.{sub_key}")
+                else:
+                    value[sub_key] = sub_value
+    return replaced
+
+
+def _set_damaged_config_aside() -> Optional[Path]:
+    """Keeps a copy of the damaged settings file beside it (config.damaged-<date>-<time>.json) so that nothing is lost and
+    it can be looked at later; the newest few are kept. Returns the copy, or None if it could not be made."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    kept = CONFIG_FILE.with_name(f"config.damaged-{stamp}.json")
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-            defaults = get_default_config()
-            for k, v in defaults.items():
-                if k not in data:
-                    data[k] = v
-                elif isinstance(v, dict):
-                    for sk, sv in v.items():
-                        data[k].setdefault(sk, sv)
-            if _migrate_legacy_business_identity(data):
-                try:
-                    _save_config_raw(data)
-                except OSError as exc:      # the upgrade is re-applied on the next start; never discard the loaded settings
-                    logger.warning("Could not save the upgraded settings: %s", exc)
-            return data
-    except Exception:
-        return get_default_config()
+        shutil.copy2(CONFIG_FILE, kept)
+    except OSError as exc:
+        logger.warning("Could not keep a copy of the damaged settings file: %s", exc)
+        return None
+    for old in sorted(CONFIG_FILE.parent.glob("config.damaged-*.json"))[:-_DAMAGED_CONFIGS_KEPT]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return kept
 
 
-def _save_config_raw(data: Dict[str, Any]):
-    """Writes config.json through a temporary file and os.replace(), so a crash or power cut part-way
-    through a save can never leave a truncated (unreadable) settings file behind."""
+def _recover_damaged_config(reason: Exception) -> Dict[str, Any]:
+    """The settings file cannot be understood. A copy of it is kept, the settings Vyaprix last saved correctly are put back
+    (or the standard settings, when there are none) and the person is told once the window is open. The damaged file
+    stays where it is until the good settings have been saved over it, so a failure half-way loses nothing."""
+    logger.error("The settings file is damaged (%s)", reason)
+    kept = _set_damaged_config_aside()
+    where = f"\n\nThe damaged file was kept as:\n{kept}" if kept else ""
+    try:
+        data: Optional[Dict[str, Any]] = _read_config_file(CONFIG_BACKUP_FILE)
+    except (OSError, ValueError) as exc:
+        logger.warning("There is no usable earlier copy of the settings (%s)", exc)
+        data = None
+    if data is not None:
+        STARTUP_PROBLEMS.append((
+            "info",
+            "Your settings file was damaged, so Vyaprix went back to the settings it last saved correctly. "
+            "Please look through Settings to check that they are right." + where +
+            "\n\nYour invoices are not affected."))
+    else:
+        data = get_default_config()
+        STARTUP_PROBLEMS.append((
+            "info",
+            "Your settings file was damaged and could not be read, so Vyaprix has started with its standard settings. "
+            "Please enter your business details again in Settings." + where +
+            "\n\nYour invoices are not affected."))
+    _save_config_raw(data)
+    return data
+
+
+def _load_config_from_disk() -> Dict[str, Any]:
+    """The settings, read from config.json: always a complete, well-formed dict.
+
+    * No file yet (the very first start): the standard settings, which are saved.
+    * A damaged file (not valid JSON, cut short ...): see _recover_damaged_config. It is never simply overwritten.
+    * A setting of the wrong kind: that setting alone goes back to its standard value.
+    * A file that exists but cannot be read (no permission, locked): OSError. Nothing is changed, so nothing can be lost."""
+    try:
+        CONFIG_FILE.stat()
+    except FileNotFoundError:
+        config = get_default_config()
+        _save_config_raw(config)
+        _refresh_config_backup()
+        return config
+
+    try:
+        data = _read_config_file_patiently(CONFIG_FILE)
+    except ValueError as exc:
+        data = _recover_damaged_config(exc)
+        _refresh_config_backup()
+    replaced = _complete_config(data)
+    if replaced:
+        logger.warning("These settings were not the kind of value they should be and went back to standard: %s",
+                       ", ".join(replaced))
+    if _migrate_legacy_business_identity(data):
+        try:
+            _save_config_raw(data)
+        except OSError as exc:              # the upgrade is re-applied on the next start; never discard the loaded settings
+            logger.warning("Could not save the upgraded settings: %s", exc)
+    if not _path_exists(CONFIG_BACKUP_FILE):
+        _refresh_config_backup()            # (the first start after Vyaprix learned to keep a spare copy)
+    return data
+
+
+def load_config() -> Dict[str, Any]:
+    """The current settings, read from disk. If the file cannot be read right now (locked for a moment), the settings
+    Vyaprix is already using are returned instead, so a screen never fails to open because of it."""
+    try:
+        return _load_config_from_disk()
+    except OSError as exc:
+        logger.warning("Could not read the settings file (%s); the settings already in use are kept", exc)
+        current = globals().get("CONFIG")
+        return copy.deepcopy(current) if current else get_default_config()
+
+
+def _save_config_raw(data: Dict[str, Any]) -> None:
+    """Writes config.json through a temporary file and os.replace(), so a crash, a power cut or a full disk part-way
+    through a save can never leave a truncated (unreadable) settings file behind: the old file is still whole until the new
+    one has been written completely. A replace that fails because something (a virus scanner) has the file open for a
+    moment is tried again a few times. OSError when it still cannot be done."""
     tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=4)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, CONFIG_FILE)
-        return
-    except OSError:
-        pass                                # e.g. the file is briefly locked by a virus scan: plain write below
+        for delay in (0.05, 0.1, 0.2, 0.4, None):
+            try:
+                os.replace(tmp, CONFIG_FILE)
+                return
+            except PermissionError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
     finally:
         try:
             tmp.unlink(missing_ok=True)     # nothing left to remove after a successful replace
         except OSError:
             pass
-    with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=4)
 
 
-def save_config(data: Dict[str, Any]):
+def _refresh_config_backup() -> None:
+    """Keeps a second copy of the settings that were just saved (config.json.bak): what Vyaprix goes back to if the
+    settings file is ever damaged. Not being able to is only logged."""
+    tmp = CONFIG_BACKUP_FILE.with_name(CONFIG_BACKUP_FILE.name + ".tmp")
+    try:
+        shutil.copyfile(CONFIG_FILE, tmp)
+        os.replace(tmp, CONFIG_BACKUP_FILE)
+    except OSError as exc:
+        logger.warning("Could not update the spare copy of the settings: %s", exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def save_config(data: Dict[str, Any]) -> None:
     _save_config_raw(data)
+    _refresh_config_backup()
     global CONFIG, CURRENCY_SYMBOL
     CONFIG          = data
     CURRENCY_SYMBOL = data.get("currency_symbol", "₹")
 
 
-CONFIG          = load_config()
+def take_notices() -> List[str]:
+    """The plain-words notices collected since the last call (a damaged settings file that was put right, a data folder that
+    had to be replaced ...), each handed over once. Shown by the main window."""
+    notices = [text for kind, text in STARTUP_PROBLEMS if kind == "info"]
+    STARTUP_PROBLEMS[:] = [(kind, text) for kind, text in STARTUP_PROBLEMS if kind != "info"]
+    return notices
+
+
+try:
+    CONFIG: Dict[str, Any] = _load_config_from_disk()
+except OSError as _exc:
+    logger.error("The settings file cannot be opened: %s", _exc)
+    STARTUP_PROBLEMS.append((
+        "fatal",
+        "Vyaprix could not open its settings file:\n"
+        f"{CONFIG_FILE}\n\n"
+        "Please close any other program that may be using it, or ask whoever looks after this computer to give your "
+        "Windows account permission to change that folder, then open Vyaprix again.\n\n"
+        "Your invoices and settings have not been changed."))
+    CONFIG = get_default_config()
 CURRENCY_SYMBOL = CONFIG.get("currency_symbol", "₹")
 
 
@@ -821,6 +1096,83 @@ GSTIN_FORMAT_PATTERN = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A
 PHONE_FORMAT_PATTERN = re.compile(r"^[+]?[\d\s().-]+$")
 
 
+@contextmanager
+def atomic_write(path: Any, mode: str = "w", **open_kwargs: Any):
+    """Writes a file so that it is either complete or not there: the data goes to a temporary file beside `path` (named
+    <file>.part) and replaces `path` only after everything has been written and flushed to disk. A crash, a full disk or a
+    cancelled job part-way through never leaves a half-written file where a good one was. Use it like open():
+    `with atomic_write(path, "w", newline="", encoding="utf-8") as fh:`. Raising inside the block discards the new file."""
+    target = Path(path)
+    temp = target.with_name(target.name + ".part")
+    try:
+        with open(temp, mode, **open_kwargs) as fh:
+            yield fh
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(temp, target)
+                break
+            except PermissionError:                  # Windows: a virus scanner or the search indexer holds the file for a moment
+                if attempt == 4:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_copy(source: Any, dest: Any) -> None:
+    """Copies a file so that the copy is either complete or not there (see atomic_write)."""
+    with open(source, "rb") as src, atomic_write(dest, "wb") as out:
+        shutil.copyfileobj(src, out, 1024 * 1024)
+
+
+_RESERVED_DEVICE_NAMES = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
+
+
+def safe_file_part(text: Any, limit: int = 80, fallback: str = "NA") -> str:
+    """Text made safe to be (part of) a file name on Windows. The characters Windows forbids and control characters become _,
+    dots and spaces at the ends go (Windows cannot make such a name), a name Windows keeps for its devices (CON, NUL, COM1 ...)
+    gets an _ in front, and the text is cut to `limit` characters so the whole path stays within Windows' length limit."""
+    cleaned = INVALID_FILENAME_CHARS.sub("_", re.sub(r"[\x00-\x1f\x7f]", "_", str(text or ""))).strip(". ")
+    cleaned = cleaned[:max(1, limit)].strip(". ")
+    if _RESERVED_DEVICE_NAMES.match(cleaned):
+        cleaned = "_" + cleaned
+    return cleaned or fallback
+
+
+def mailto_link(email: str, subject: str, body: Optional[str] = None) -> str:
+    """An e-mail link in which the address, the subject and the message are all percent-encoded, so nothing typed or saved in a
+    customer's record (a "?" or "&" in an address, say) can add a recipient or a header of its own."""
+    link = f"mailto:{urllib.parse.quote(str(email).strip(), safe='@')}?subject={urllib.parse.quote(subject)}"
+    return link if body is None else f"{link}&body={urllib.parse.quote(body)}"
+
+
+_CSV_FORMULA_FIRST = ("=", "+", "-", "@", "\t", "\r")
+_CSV_PLAIN_NUMBER = re.compile(r"^[+\-][\d\s().,+\-]*$")       # "+91 98765 43210", "-1,250.00": digits only, nothing that can run
+
+
+def csv_cell(value: Any) -> Any:
+    """A value for a spreadsheet file. Excel and its kind treat a cell that begins with = + - or @ as a formula, and a
+    formula typed into a customer name or a note can open a link or send data somewhere when the file is opened. Text like
+    that gets a ' in front, which makes the spreadsheet show it as plain text. Numbers, dates, empty cells and phone-number
+    or negative-number looking text are left exactly as they are."""
+    if isinstance(value, str) and value and value[0] in _CSV_FORMULA_FIRST:
+        if value[0] in ("+", "-") and _CSV_PLAIN_NUMBER.match(value):
+            return value
+        return "'" + value
+    return value
+
+
+def csv_row(values: Any) -> List[Any]:
+    """csv_cell() for every value of a row."""
+    return [csv_cell(v) for v in values]
+
+
 def is_valid_email(value: str) -> bool:
     return bool(EMAIL_FORMAT_PATTERN.match(value.strip()))
 
@@ -1038,6 +1390,76 @@ def recurring_made_text(made: List[Mapping[str, Any]]) -> str:
 # =============================================================================
 #  9. DATABASE LAYER
 # =============================================================================
+SCHEMA_VERSION: int = 1         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
+                                # migration step to DatabaseManager._init_db; a build never opens a file with a higher number.
+DB_BUSY_SECONDS: float = 10.0   # how long a save waits for another copy of Vyaprix that is saving at the very same moment
+AUTO_BACKUP_KEEP: int = 7       # how many daily automatic backups are kept
+
+
+class DatabaseTooNewError(Exception):
+    """The data file was written by a newer Vyaprix than this one. An older build could damage it, so it is left alone."""
+
+    def __init__(self, found: int, supported: int = SCHEMA_VERSION):
+        super().__init__(f"data format {found} is newer than the format {supported} this version understands")
+        self.found = found
+        self.supported = supported
+
+
+def friendly_db_error(exc: BaseException) -> str:
+    """What to tell the person when the database refused something: plain words and a way forward. The exact error goes to
+    the log, never to the screen."""
+    logger.warning("Database error: %s", exc, exc_info=exc)
+    text = str(exc).lower()
+    if isinstance(exc, sqlite3.IntegrityError):
+        if "invoices.invoice_number" in text:
+            return "That invoice number is already used by another invoice. Please choose a different number."
+        if "quotation_number" in text:
+            return "That quotation number is already used. Please choose a different number."
+        if "recurring_number" in text:
+            return "That recurring invoice number is already used. Please choose a different number."
+        if "clients.name" in text:
+            return "A client with that name already exists."
+        if "catalog.title" in text:
+            return "An item with that name already exists."
+        return "That could not be saved because it clashes with information Vyaprix already has."
+    if "locked" in text or "busy" in text:
+        return ("Your data is being used by another copy of Vyaprix or another program right now, so this could not be saved. "
+                "Please wait a moment and try again.")
+    if "disk is full" in text or "disk full" in text or "no space" in text:
+        return "The disk is full, so this could not be saved. Please free up some space and try again."
+    if "i/o error" in text:
+        return ("Windows reported a problem while reading or writing the disk, so this could not be saved. "
+                "Please check that the drive is connected and working, then try again.")
+    if "readonly" in text or "read-only" in text or "unable to open" in text:
+        return ("Vyaprix cannot change its data file right now. The file or its folder may be locked or set to read-only. "
+                "Please check that your Windows account may save files in the Vyaprix data folder, then try again.")
+    if any(word in text for word in ("malformed", "not a database", "corrupt")):
+        return ("Vyaprix found a problem in its data file. Please close Vyaprix and open it again: it will check your data "
+                "and offer to restore a backup.")
+    return f"Vyaprix could not save this because of an unexpected problem. More details were saved in this file:\n{LOG_FILE}"
+
+
+def friendly_os_error(exc: BaseException) -> str:
+    """The same for a file that could not be read or written (a PDF, a CSV, a backup)."""
+    logger.warning("File error: %s", exc, exc_info=exc)
+    winerror = getattr(exc, "winerror", None)
+    code = getattr(exc, "errno", None)
+    if winerror in (32, 33):
+        return "The file is open in another program. Please close it there and try again."
+    if code == errno.ENOSPC or winerror in (39, 112):
+        return "The disk is full. Please free up some space and try again."
+    if code == errno.EROFS or winerror == 19:
+        return "The disk is write-protected, so nothing can be saved there. Please choose another place."
+    if isinstance(exc, PermissionError) or code in (errno.EACCES, errno.EPERM) or winerror == 5:
+        return ("Windows does not allow Vyaprix to save there, or the file is open in another program. Please close the file "
+                "if it is open, or choose another folder, such as Documents.")
+    if isinstance(exc, FileNotFoundError) or code == errno.ENOENT or winerror in (2, 3):
+        return "The folder or file could not be found. It may have been moved or deleted."
+    if code == errno.ENAMETOOLONG or winerror == 206:
+        return "The file name or folder path is too long. Please choose a shorter one."
+    return f"The file could not be saved because of an unexpected problem. More details were saved in this file:\n{LOG_FILE}"
+
+
 class DatabaseManager:
     """
     Data-access layer.
@@ -1053,24 +1475,82 @@ class DatabaseManager:
         hardware without risking corruption.
     """
 
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
-        self._init_db()
+    def __init__(self, db_path: Path, *, backup_before_upgrade: bool = True):
+        self.db_path = Path(db_path)
+        self.backup_dir = self.db_path.parent / "backups"          # (the automatic and the before-upgrade copies)
+        self._init_db(backup_before_upgrade)
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn = sqlite3.connect(self.db_path, timeout=DB_BUSY_SECONDS)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")           # a saved invoice survives a power cut (a setting of each connection)
+        try:
+            conn.execute("PRAGMA trusted_schema = OFF")     # nothing hidden in a data file may run its own functions
+        except sqlite3.Error:
+            pass
         return conn
+
+    def _write_conn(self) -> sqlite3.Connection:
+        """A connection that already holds the write lock (BEGIN IMMEDIATE), taken before anything is read. A check followed by
+        a change ("is this number free? then use it") can then never be interleaved with another copy of Vyaprix saving at
+        the same moment: the second one waits (up to DB_BUSY_SECONDS) and then sees what the first one wrote. Use it as
+        `with closing(self._write_conn()) as c: with c: ...` -- the `with c` commits at the end, or rolls everything back."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def checkpoint(self) -> None:
+        """When Vyaprix closes: folds the write-ahead log back into the data file (so the one file Vyaprix.db holds
+        everything, which matters to anybody who copies just that file) and lets SQLite refresh its statistics."""
+        try:
+            with closing(self._conn()) as c:
+                c.execute("PRAGMA busy_timeout = 1500")         # (closing must not wait long for a save that is still running)
+                c.execute("PRAGMA optimize")
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error as exc:
+            logger.warning("Could not tidy the data file when closing: %s", exc)
+
+    def _stored_schema_state(self) -> Tuple[int, bool]:
+        """(the data-format number stored in the file, whether the file already holds any tables)."""
+        with closing(self._conn()) as c:
+            version = int(c.execute("PRAGMA user_version").fetchone()[0])
+            tables = c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+        return version, tables > 0
+
+    def _backup_before_upgrade(self, found: int) -> None:
+        """A data file that is about to be upgraded to a newer layout is copied first (Vyaprix-before-upgrade-<date>.db in the
+        backups folder), so there is always a way back. Not being able to make the copy (a full disk) is logged and the
+        upgrade carries on: the upgrade only adds to the file and runs as one all-or-nothing step."""
+        try:
+            size = self.db_path.stat().st_size
+            self.backup_dir.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(self.backup_dir).free < size * 2 + 20 * 1024 * 1024:
+                logger.warning("Not enough free disk space for a copy of the data before the upgrade: carrying on without one")
+                return
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            target = self.backup_dir / f"Vyaprix-before-upgrade-{stamp}.db"
+            _write_database_copy(self.db_path, target)
+            logger.info("Saved a copy of the data before upgrading it from format %d to %d: %s", found, SCHEMA_VERSION, target)
+        except Exception:
+            logger.warning("Could not save a copy of the data before the upgrade: carrying on without one", exc_info=True)
 
     # ------------------------------------------------------------------ #
     #  Schema setup & migration
     # ------------------------------------------------------------------ #
-    def _init_db(self):
+    def _init_db(self, backup_before_upgrade: bool = True):
+        found, had_tables = self._stored_schema_state()
+        if found > SCHEMA_VERSION:
+            raise DatabaseTooNewError(found)
+        if found < SCHEMA_VERSION and had_tables and backup_before_upgrade:
+            self._backup_before_upgrade(found)
         with closing(self._conn()) as c:
             try:
-                c.execute("PRAGMA journal_mode = WAL")
-                c.execute("PRAGMA synchronous = NORMAL")
+                c.execute("PRAGMA journal_mode = WAL")      # (a setting of the file: it stays)
             except sqlite3.Error:
                 pass
             with c:
@@ -1288,8 +1768,10 @@ class DatabaseManager:
                 c.execute("CREATE INDEX IF NOT EXISTS idx_invoices_created ON invoices(created_ts)")
                 c.execute("CREATE INDEX IF NOT EXISTS idx_payments_invnum  ON payments(invoice_number)")
 
-                self._migrate_legacy_payments(c)
+                if found == 0:      # only a file no versioned build has seen: afterwards deleted payments must stay deleted
+                    self._migrate_legacy_payments(c)
                 self._backfill_financials(c)
+                c.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")       # in the same all-or-nothing step
 
     @staticmethod
     def _migrate_to_id_schema(c: sqlite3.Connection, table: str, key_col: str,
@@ -1313,7 +1795,9 @@ class DatabaseManager:
     @staticmethod
     def _migrate_legacy_payments(c: sqlite3.Connection):
         """One-time migration: fold legacy advance_amount/amount_paid into the
-        new `payments` table so existing invoices keep their payment history."""
+        new `payments` table so existing invoices keep their payment history. Called only for a data file that no build
+        which stamps a data-format number has opened yet (see _init_db), and only while the payments table is still
+        empty -- so a payment deleted later is never brought back by a restart."""
         already = c.execute("SELECT COUNT(*) AS n FROM payments").fetchone()["n"]
         if already:
             return
@@ -1536,7 +2020,7 @@ class DatabaseManager:
         )
 
     def recompute_invoice_financials(self, invoice_number: str):
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 self._recompute_one(c, invoice_number)
 
@@ -1563,7 +2047,7 @@ class DatabaseManager:
         """Upsert-by-name -- used for the quick auto-save-from-invoice-form path."""
         if not name:
             return
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.execute("""
                     INSERT INTO clients (name, contact, gstin)
@@ -1577,7 +2061,7 @@ class DatabaseManager:
         if not name.strip():
             return False, "Client name is required."
         try:
-            with closing(self._conn()) as c:
+            with closing(self._write_conn()) as c:
                 with c:
                     dupe = c.execute(
                         "SELECT id FROM clients WHERE name=? AND id IS NOT ?",
@@ -1593,15 +2077,15 @@ class DatabaseManager:
                                   (name, contact, gstin, client_id))
             return True, None
         except sqlite3.Error as exc:
-            return False, str(exc)
+            return False, friendly_db_error(exc)
 
     def delete_client(self, client_id: int):
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.execute("DELETE FROM clients WHERE id=?", (client_id,))
 
     def delete_clients(self, client_ids: List[int]):
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.executemany("DELETE FROM clients WHERE id=?", [(i,) for i in client_ids])
 
@@ -1630,7 +2114,7 @@ class DatabaseManager:
         item already has)."""
         if not title:
             return
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.execute("""
                     INSERT INTO catalog (title, description, amount, unit, hsn, tax_rate)
@@ -1651,7 +2135,7 @@ class DatabaseManager:
         if not title:
             return
         unit = (unit or "").strip()
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 row = c.execute("SELECT * FROM catalog WHERE title=?", (title,)).fetchone()
                 if row is None:
@@ -1689,7 +2173,7 @@ class DatabaseManager:
                  (json.dumps([{"unit": u, "rate": r} for u, r in other_units]) if other_units else "")}
         extra = {k: v for k, v in extra.items() if v is not _UNSET}
         try:
-            with closing(self._conn()) as c:
+            with closing(self._write_conn()) as c:
                 with c:
                     dupe = c.execute(
                         "SELECT id FROM catalog WHERE title=? AND id IS NOT ?",
@@ -1707,15 +2191,15 @@ class DatabaseManager:
                                   (title, description, amount, *extra.values(), item_id))
             return True, None
         except sqlite3.Error as exc:
-            return False, str(exc)
+            return False, friendly_db_error(exc)
 
     def delete_catalog_item(self, item_id: int):
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.execute("DELETE FROM catalog WHERE id=?", (item_id,))
 
     def delete_catalog_items(self, item_ids: List[int]):
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.executemany("DELETE FROM catalog WHERE id=?", [(i,) for i in item_ids])
 
@@ -1742,7 +2226,7 @@ class DatabaseManager:
     def replace_payments(self, invoice_number: str, payments: List[Dict]):
         """Replace the full payment history for one invoice in a single
         transaction, then recompute its denormalized totals/status."""
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.execute("DELETE FROM payments WHERE invoice_number=?", (invoice_number,))
                 for p in payments:
@@ -1755,7 +2239,7 @@ class DatabaseManager:
         if safe_float(payment.get("amount")) <= 0:
             return False, "The amount must be more than zero."
         try:
-            with closing(self._conn()) as c:
+            with closing(self._write_conn()) as c:
                 with c:
                     row = c.execute("SELECT is_complimentary FROM invoices WHERE invoice_number=?",
                                     (invoice_number,)).fetchone()
@@ -1767,7 +2251,7 @@ class DatabaseManager:
                     self._recompute_one(c, invoice_number)
             return True, None
         except sqlite3.Error as exc:
-            return False, str(exc)
+            return False, friendly_db_error(exc)
 
     # ------------------------------------------------------------------ #
     #  Invoices
@@ -1809,7 +2293,7 @@ class DatabaseManager:
         if not numbers:
             return 0
         day = day or today_db()
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 cur = c.executemany(
                     "UPDATE invoices SET last_reminder=?, reminder_count=COALESCE(reminder_count, 0) + 1 "
@@ -2021,7 +2505,7 @@ class DatabaseManager:
             return c.execute("SELECT * FROM invoices WHERE invoice_number=?", (inv_id,)).fetchone()
 
     def update_notes(self, invoice_number: str, notes: str):
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.execute("UPDATE invoices SET notes=? WHERE invoice_number=?", (notes, invoice_number))
 
@@ -2029,11 +2513,11 @@ class DatabaseManager:
                      original_id: Optional[str] = None,
                      payments: Optional[List[Dict]] = None) -> Tuple[bool, Optional[str]]:
         try:
-            with closing(self._conn()) as c:
+            with closing(self._write_conn()) as c:
                 with c:
                     return self._write_invoice(c, data, is_update, original_id, payments)
         except sqlite3.Error as exc:
-            return False, str(exc)
+            return False, friendly_db_error(exc)
 
     def _write_invoice(self, c: sqlite3.Connection, data: Dict[str, Any], is_update: bool,
                        original_id: Optional[str], payments: Optional[List[Dict]]) -> Tuple[bool, Optional[str]]:
@@ -2079,7 +2563,7 @@ class DatabaseManager:
         return True, None
 
     def delete_invoice(self, inv_id: str) -> bool:
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.execute("DELETE FROM invoices WHERE invoice_number=?", (inv_id,))
         return True
@@ -2098,7 +2582,7 @@ class DatabaseManager:
         deleted = 0
         for i in range(0, total, chunk_size):
             chunk = inv_ids[i:i + chunk_size]
-            with closing(self._conn()) as c:
+            with closing(self._write_conn()) as c:
                 with c:
                     c.executemany("DELETE FROM invoices WHERE invoice_number=?", [(x,) for x in chunk])
             deleted += len(chunk)
@@ -2122,14 +2606,13 @@ class DatabaseManager:
         manually-typed correction immediately restores the right sequence.
         """
         with closing(self._conn()) as c:
-            rows = c.execute(
-                "SELECT invoice_number FROM invoices ORDER BY created_ts DESC, rowid DESC"
-            ).fetchall()
-        for r in rows:
-            m = re.match(r"^(.*-)(\d+)$", r["invoice_number"])
-            if m:
-                prefix, num_str = m.group(1), m.group(2)
-                return f"{prefix}{int(num_str) + 1:0{len(num_str)}d}"
+            # (read one row at a time and stop at the first usable number: the newest invoice nearly always is one, so this
+            #  never loads the whole table, however many invoices there are)
+            for r in c.execute("SELECT invoice_number FROM invoices ORDER BY created_ts DESC, rowid DESC"):
+                m = re.match(r"^(.*-)(\d+)$", r["invoice_number"])
+                if m:
+                    prefix, num_str = m.group(1), m.group(2)
+                    return f"{prefix}{int(num_str) + 1:0{len(num_str)}d}"
         return "INV-001"
 
     # ------------------------------------------------------------------ #
@@ -2139,10 +2622,9 @@ class DatabaseManager:
         """The number a new quotation starts with: the one after the most recently made quotation ("QT-004" after
         "QT-003"), or "QT-001" for the first."""
         with closing(self._conn()) as c:
-            rows = c.execute("SELECT quotation_number FROM quotations ORDER BY created_ts DESC, id DESC").fetchall()
-        for r in rows:
-            if re.match(r"^(.*-)(\d+)$", r["quotation_number"]):
-                return bump_number(r["quotation_number"])
+            for r in c.execute("SELECT quotation_number FROM quotations ORDER BY created_ts DESC, id DESC"):
+                if re.match(r"^(.*-)(\d+)$", r["quotation_number"]):
+                    return bump_number(r["quotation_number"])
         return "QT-001"
 
     def get_quotation(self, number: str) -> Optional[Dict[str, Any]]:
@@ -2203,7 +2685,7 @@ class DatabaseManager:
             row = {col: data[col] for col in QUOTE_SHARED_COLUMNS if col in data}
             row.update(quotation_number=number, quotation_date=data.get("invoice_date"), valid_until=data.get("due_date"),
                        grand_total=self.totals_for(data)["grand_total"])
-            with closing(self._conn()) as c:
+            with closing(self._write_conn()) as c:
                 with c:
                     if is_update:
                         old = c.execute("SELECT id, status, created_ts FROM quotations WHERE quotation_number=?",
@@ -2225,14 +2707,14 @@ class DatabaseManager:
                         c.execute(f"INSERT INTO quotations ({', '.join(row)}) VALUES (:{', :'.join(row)})", row)
             return True, None
         except sqlite3.Error as exc:
-            return False, str(exc)
+            return False, friendly_db_error(exc)
 
     def set_quotation_status(self, number: str, status: str) -> bool:
         """Records the customer's answer: Open (again), Accepted or Declined. A quotation that was made into an invoice
         keeps that status. True when the status was changed."""
         if status not in (QUOTE_OPEN, QUOTE_ACCEPTED, QUOTE_DECLINED):
             return False
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 done = c.execute("UPDATE quotations SET status=? WHERE quotation_number=? AND status != ?",
                                  (status, number, QUOTE_INVOICED)).rowcount
@@ -2240,7 +2722,7 @@ class DatabaseManager:
 
     def delete_quotations(self, quotation_ids: List[int]) -> int:
         """Deletes the quotations with these row ids. Invoices made from them are not touched."""
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.executemany("DELETE FROM quotations WHERE id=?", [(int(i),) for i in quotation_ids])
         return len(quotation_ids)
@@ -2252,7 +2734,7 @@ class DatabaseManager:
         Returns (True, the new invoice number) or (False, a plain sentence saying why it was not made)."""
         today = today or datetime.date.today()
         try:
-            with closing(self._conn()) as c:
+            with closing(self._write_conn()) as c:
                 with c:
                     quote = c.execute("SELECT * FROM quotations WHERE quotation_number=?", (number,)).fetchone()
                     if quote is None:
@@ -2271,7 +2753,7 @@ class DatabaseManager:
             return True, invoice_number
         except sqlite3.Error as exc:
             logger.error("Could not make an invoice from quotation %s: %s", number, exc, exc_info=True)
-            return False, f"The invoice could not be made.\n\n{exc}"
+            return False, f"The invoice could not be made.\n\n{friendly_db_error(exc)}"
 
     def _insert_invoice_from_template(self, c: sqlite3.Connection, template: Dict[str, Any], day: datetime.date,
                                       first_line: str) -> Tuple[Optional[str], Optional[str]]:
@@ -2305,10 +2787,9 @@ class DatabaseManager:
         """The number a new recurring invoice starts with: the one after the most recently made one ("REC-004" after
         "REC-003"), or "REC-001" for the first."""
         with closing(self._conn()) as c:
-            rows = c.execute("SELECT recurring_number FROM recurring_invoices ORDER BY created_ts DESC, id DESC").fetchall()
-        for r in rows:
-            if re.match(r"^(.*-)(\d+)$", r["recurring_number"]):
-                return bump_number(r["recurring_number"])
+            for r in c.execute("SELECT recurring_number FROM recurring_invoices ORDER BY created_ts DESC, id DESC"):
+                if re.match(r"^(.*-)(\d+)$", r["recurring_number"]):
+                    return bump_number(r["recurring_number"])
         return "REC-001"
 
     @staticmethod
@@ -2366,7 +2847,7 @@ class DatabaseManager:
                        repeat_every=max(1, int(data.get("repeat_every") or 1)), repeat_unit=data.get("repeat_unit") or "month",
                        end_mode=data.get("end_mode") or RECURRING_END_NEVER, end_count=int(data.get("end_count") or 0),
                        end_date=data.get("end_date") or None, grand_total=self.totals_for(data)["grand_total"])
-            with closing(self._conn()) as c:
+            with closing(self._write_conn()) as c:
                 with c:
                     if is_update:
                         old = c.execute("SELECT * FROM recurring_invoices WHERE recurring_number=?", (original_id,)).fetchone()
@@ -2404,7 +2885,7 @@ class DatabaseManager:
                         c.execute(f"INSERT INTO recurring_invoices ({', '.join(row)}) VALUES (:{', :'.join(row)})", row)
             return True, None
         except (sqlite3.Error, ValueError, KeyError) as exc:
-            return False, str(exc)
+            return False, friendly_db_error(exc)
 
     def set_recurring_status(self, number: str, status: str, today: Optional[datetime.date] = None) -> bool:
         """Pauses (RECURRING_PAUSED) or resumes (RECURRING_ACTIVE) a recurring invoice. A paused one makes nothing, and on
@@ -2413,7 +2894,7 @@ class DatabaseManager:
         if status not in (RECURRING_ACTIVE, RECURRING_PAUSED):
             return False
         today_text = (today or datetime.date.today()).strftime(DB_DATE_FORMAT)
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 row = c.execute("SELECT * FROM recurring_invoices WHERE recurring_number=?", (number,)).fetchone()
                 if row is None or row["status"] in (status, RECURRING_FINISHED):
@@ -2436,7 +2917,7 @@ class DatabaseManager:
     def skip_recurring(self, number: str) -> bool:
         """Leaves out the next date of a recurring invoice: no invoice is made for it and the schedule moves on. True when
         a date was skipped (a finished recurring invoice has none left)."""
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 row = c.execute("SELECT * FROM recurring_invoices WHERE recurring_number=?", (number,)).fetchone()
                 if row is None or row["status"] == RECURRING_FINISHED:
@@ -2452,7 +2933,7 @@ class DatabaseManager:
 
     def delete_recurring(self, rec_ids: List[int]) -> int:
         """Deletes the recurring invoices with these row ids. The invoices they have made are not touched."""
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 c.executemany("DELETE FROM recurring_invoices WHERE id=?", [(int(i),) for i in rec_ids])
         return len(rec_ids)
@@ -2476,13 +2957,13 @@ class DatabaseManager:
                 made += self._make_recurring_invoices(rec_id, today)
             except sqlite3.Error as exc:
                 logger.error("Could not make the invoices of recurring invoice %s: %s", number, exc, exc_info=True)
-                problems.append(f"The invoices of recurring invoice {number} could not be made.\n\n{exc}")
+                problems.append(f"The invoices of recurring invoice {number} could not be made.\n\n{friendly_db_error(exc)}")
         return made, problems
 
     def _make_recurring_invoices(self, rec_id: int, today: datetime.date) -> List[Dict[str, Any]]:
         today_text = today.strftime(DB_DATE_FORMAT)
         results: List[Dict[str, Any]] = []
-        with closing(self._conn()) as c:
+        with closing(self._write_conn()) as c:
             with c:
                 row = c.execute("SELECT * FROM recurring_invoices WHERE id=?", (rec_id,)).fetchone()
                 if row is None or row["status"] != RECURRING_ACTIVE:
@@ -2532,13 +3013,13 @@ class DatabaseManager:
             if not rows:
                 return False, "No invoices to export."
             # "utf-8-sig" puts a small marker at the start of the file so that Excel shows every name and symbol correctly.
-            with open(file_path, "w", newline="", encoding="utf-8-sig") as fh:
+            with atomic_write(file_path, "w", newline="", encoding="utf-8-sig") as fh:
                 writer = csv.writer(fh)
                 writer.writerow(rows[0].keys())
-                writer.writerows(rows)
+                writer.writerows([csv_row(row) for row in rows])
             return True, None
         except Exception as exc:
-            return False, str(exc)
+            return False, _friendly_any(exc)
 
     def get_dashboard_stats(self) -> Dict[str, Any]:
         """Single aggregate query -- O(1) round trip regardless of invoice count."""
@@ -2585,9 +3066,27 @@ def _same_file(a: Path, b: Path) -> bool:
         return False
 
 
+def _open_readonly(path: Path) -> sqlite3.Connection:
+    """Opens a data file for reading only, so that looking at somebody's backup can never change it (a normal open would, for
+    instance, roll back a half-finished save left beside it). Where read-only is not possible, it opens normally."""
+    try:
+        conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=DB_BUSY_SECONDS)
+    except sqlite3.OperationalError:
+        return sqlite3.connect(str(path), timeout=DB_BUSY_SECONDS)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()      # (a file that cannot be opened shows up here)
+        return conn
+    except sqlite3.OperationalError:
+        conn.close()
+        return sqlite3.connect(str(path), timeout=DB_BUSY_SECONDS)
+    except BaseException:
+        conn.close()
+        raise
+
+
 def _overwrite_database(source: Path, dest: Path) -> None:
-    """Makes the SQLite database at `dest` an exact copy of the one at `source`."""
-    with closing(sqlite3.connect(str(source), timeout=10)) as src, closing(sqlite3.connect(str(dest), timeout=10)) as dst:
+    """Makes the SQLite database at `dest` an exact copy of the one at `source` (which is only read)."""
+    with closing(_open_readonly(source)) as src, closing(sqlite3.connect(str(dest), timeout=10)) as dst:
         try:
             # SQLite refuses a backup into a WAL-mode database when the two page sizes differ.
             dst.execute("PRAGMA journal_mode = DELETE")
@@ -2637,18 +3136,29 @@ _CORE_INVOICE_COLUMNS = frozenset({"invoice_number", "bill_to", "items", "status
 
 
 def validate_import_database(path: Path) -> Optional[str]:
-    """None when `path` is a usable Vyaprix database, otherwise a short human-readable reason why it is not."""
+    """None when `path` is a usable Vyaprix database, otherwise a short human-readable reason why it is not. The file is
+    only read. A file that holds anything a Vyaprix data file never holds (triggers, views, virtual tables: pieces of program
+    that would run whenever Vyaprix saves something) is refused, as is one written by a newer Vyaprix."""
     path = Path(path)
     if not path.is_file():
         return "The file could not be found."
     try:
-        with closing(sqlite3.connect(str(path), timeout=10)) as conn:
+        with closing(_open_readonly(path)) as conn:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version > SCHEMA_VERSION:
+                return ("This backup was made by a newer version of Vyaprix than the one you are using. "
+                        "Please install the latest version of Vyaprix first.")
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if "invoices" not in tables:
                 return "This file is not a Vyaprix backup: there are no invoices in it."
             missing = sorted(_CORE_INVOICE_COLUMNS - {row[1] for row in conn.execute("PRAGMA table_info(invoices)")})
             if missing:
                 return "This file is not a Vyaprix backup: some of the invoice information is missing from it."
+            extras = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view') "
+                "OR (type = 'table' AND sql LIKE 'CREATE VIRTUAL%') LIMIT 1").fetchone()
+            if extras:
+                return "This file holds extra parts that a Vyaprix backup never has, so it cannot be used safely."
             verdict = conn.execute("PRAGMA quick_check(1)").fetchone()
             if not verdict or verdict[0] != "ok":
                 return "This file may be damaged, so it cannot be used safely."
@@ -2660,13 +3170,26 @@ def validate_import_database(path: Path) -> Optional[str]:
 
 class DatabaseImportError(Exception):
     """Raised by import_database_from(). `stage` is "backup" (the safety copy could not be made, nothing was touched)
-    or "import" (the import failed; `restored` says whether the previous database could be put back)."""
+    or "import" (the import failed; `restored` says whether the previous database could be put back). The message is
+    a sentence for the person (never the raw error: that goes to the log)."""
 
     def __init__(self, message: str, stage: str, restored: bool = True, backup_path: Optional[Path] = None):
         super().__init__(message)
         self.stage = stage
         self.restored = restored
         self.backup_path = backup_path
+
+
+def _friendly_any(exc: BaseException) -> str:
+    """A plain-words sentence for whatever stopped a data or file operation."""
+    if isinstance(exc, sqlite3.Error):
+        return friendly_db_error(exc)
+    if isinstance(exc, OSError) and (exc.errno is not None or getattr(exc, "winerror", None)):
+        return friendly_os_error(exc)
+    if isinstance(exc, (ValueError, FileNotFoundError, DatabaseTooNewError)):
+        return str(exc)                                  # (Vyaprix's own sentence, written for the person)
+    logger.warning("Unexpected problem: %s", exc, exc_info=exc)
+    return f"An unexpected problem stopped this. More details were saved in this file:\n{LOG_FILE}"
 
 
 def import_database_from(source: Path) -> Path:
@@ -2685,10 +3208,10 @@ def import_database_from(source: Path) -> Path:
         if had_live:
             _write_database_copy(live, backup_path)
     except Exception as exc:
-        raise DatabaseImportError(str(exc), "backup", backup_path=backup_path) from exc
+        raise DatabaseImportError(_friendly_any(exc), "backup", backup_path=backup_path) from exc
     try:
         _overwrite_database(source, live)
-        DatabaseManager(live)       # adds anything an older / smaller file is missing; fails on a file that is not ours
+        DatabaseManager(live, backup_before_upgrade=False)   # adds anything an older / smaller file is missing; fails on a file that is not ours
     except Exception as exc:
         restored = False
         try:
@@ -2697,8 +3220,142 @@ def import_database_from(source: Path) -> Path:
                 restored = True
         except Exception:
             logger.exception("Could not restore the previous database after a failed import")
-        raise DatabaseImportError(str(exc), "import", restored, backup_path) from exc
+        raise DatabaseImportError(_friendly_any(exc), "import", restored, backup_path) from exc
     return backup_path
+
+
+# --- health check, automatic backups and recovery of a damaged data file ----------------------------------------------
+DatabaseHealth = namedtuple("DatabaseHealth", "state detail")      # state: "new" | "ok" | "too_new" | "damaged" | "unreadable"
+
+
+def diagnose_database(path: Path) -> DatabaseHealth:
+    """Looks at the data file and changes nothing. "new": there is no data yet. "ok". "too_new": written by a newer Vyaprix.
+    "damaged": SQLite says it is not a database or fails its own consistency check. "unreadable": it exists but cannot be
+    opened right now (locked, no permission) -- which says nothing about whether it is damaged."""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return DatabaseHealth("new", "")
+    except OSError as exc:
+        return DatabaseHealth("unreadable", str(exc))
+    if size == 0:
+        return DatabaseHealth("new", "")
+    try:
+        with closing(sqlite3.connect(str(path), timeout=DB_BUSY_SECONDS)) as conn:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            verdict = conn.execute("PRAGMA quick_check(1)").fetchone()
+    except sqlite3.OperationalError as exc:             # locked, cannot be opened, disk error: not proof of damage
+        return DatabaseHealth("unreadable", str(exc))
+    except sqlite3.DatabaseError as exc:                # "file is not a database", "database disk image is malformed"
+        return DatabaseHealth("damaged", str(exc))
+    if version > SCHEMA_VERSION:
+        return DatabaseHealth("too_new", str(version))
+    if not verdict or verdict[0] != "ok":
+        return DatabaseHealth("damaged", str(verdict[0]) if verdict else "no answer")
+    return DatabaseHealth("ok", "")
+
+
+def make_daily_backup(db_path: Path, backup_dir: Path, keep: int = AUTO_BACKUP_KEEP,
+                      today: Optional["datetime.date"] = None) -> Optional[Path]:
+    """Makes today's automatic backup of the data (Vyaprix-auto-<date>.db) unless there is one already, checks that the copy
+    itself passes SQLite's consistency check, and keeps only the newest `keep` automatic backups. Returns the new file, or
+    None when nothing was made (already done today, not enough disk space, or the data failed the check: then the problem is
+    raised as DatabaseDamagedError so the person can be told). Safe to run in a background thread."""
+    db_path, backup_dir = Path(db_path), Path(backup_dir)
+    day = (today or datetime.date.today()).strftime("%Y%m%d")
+    target = backup_dir / f"Vyaprix-auto-{day}.db"
+    if target.exists() or not db_path.is_file():
+        return None
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(backup_dir).free < db_path.stat().st_size * 2 + 20 * 1024 * 1024:
+        logger.warning("Not enough free disk space for today's automatic backup: skipped")
+        return None
+    try:
+        _write_database_copy(db_path, target)
+    except sqlite3.OperationalError:
+        raise                                       # locked, disk error: says nothing about the data itself
+    except sqlite3.DatabaseError as exc:            # SQLite cannot even read it ("malformed", "not a database")
+        raise DatabaseDamagedError(str(exc)) from exc
+    problem = validate_import_database(target)
+    if problem:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise DatabaseDamagedError(problem)
+    for old in sorted(backup_dir.glob("Vyaprix-auto-*.db"))[:-max(1, int(keep))]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return target
+
+
+class DatabaseDamagedError(Exception):
+    """The data being backed up failed SQLite's consistency check: the backup was not kept."""
+
+
+def find_backup_files() -> List[Path]:
+    """The backups Vyaprix keeps by itself (automatic daily copies, copies made before an upgrade or a restore), newest first."""
+    found: List[Path] = []
+    for folder, pattern in ((BACKUPS_DIR, "Vyaprix-auto-*.db"), (BACKUPS_DIR, "Vyaprix-before-upgrade-*.db"),
+                            (DATA_DIR, "Vyaprix-pre-import-backup-*.db")):
+        try:
+            found += [p for p in folder.glob(pattern) if p.is_file()]
+        except OSError:
+            continue
+
+    def modified(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+    return sorted(found, key=modified, reverse=True)
+
+
+def count_invoices_in(path: Path) -> int:
+    """How many invoices a data file holds (0 when it cannot be read)."""
+    try:
+        with closing(_open_readonly(path)) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0])
+    except sqlite3.Error:
+        return 0
+
+
+def restore_over_damaged_database(source: Path) -> Path:
+    """The live data file is damaged: puts the backup `source` in its place. The damaged file (with its -wal / -shm) is not
+    deleted: it is moved to the "damaged" folder inside the data folder first, and put back if the restore fails. Returns
+    where the damaged file was kept."""
+    source, live = Path(source), Path(DB_NAME)
+    problem = validate_import_database(source)
+    if problem:
+        raise ValueError(problem)
+    kept_dir = DATA_DIR / "damaged"
+    kept_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    kept = kept_dir / f"Vyaprix-damaged-{stamp}.db"
+    moved: List[Tuple[Path, Path]] = []
+    try:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            original = live.with_name(live.name + suffix)
+            if original.exists():
+                os.replace(original, kept.with_name(kept.name + suffix))
+                moved.append((original, kept.with_name(kept.name + suffix)))
+        _write_database_copy(source, live)
+        DatabaseManager(live, backup_before_upgrade=False)       # opens it, adds anything an older backup lacks
+    except BaseException:
+        try:
+            live.unlink(missing_ok=True)                         # (a half-made restore, never the damaged original)
+        except OSError:
+            pass
+        for original, where in moved:
+            try:
+                os.replace(where, original)
+            except OSError:
+                logger.exception("Could not put the damaged data file back where it was")
+        raise
+    return kept
 
 
 def prompt_and_backup_database(parent: Optional[QWidget] = None) -> None:
@@ -2716,7 +3373,7 @@ def prompt_and_backup_database(parent: Optional[QWidget] = None) -> None:
     try:
         backup_database_to(target)
     except Exception as exc:
-        Messagebox.show_error("Backup Failed", f"Your backup could not be saved:\n{exc}", parent=parent)
+        Messagebox.show_error("Backup Failed", f"Your backup could not be saved.\n\n{_friendly_any(exc)}", parent=parent)
         return
     Messagebox.show_info("Backup Saved", f"Your backup was saved to:\n{target}", parent=parent)
 
@@ -2926,7 +3583,7 @@ class PDFGenerator:
         # but older rows (saved before that check existed) could still carry
         # unsafe characters, so never trust it blindly as a path component.
         raw_number    = str(data.get('invoice_number') or 'NA').strip()
-        safe_number   = INVALID_FILENAME_CHARS.sub('_', raw_number).strip('. ') or "NA"
+        safe_number   = safe_file_part(raw_number)
         base_filename = f"{self.FILE_PREFIX}-{safe_number}"
         target_dir    = out_dir or INVOICES_DIR
         self.filename = target_dir / f"{base_filename}.pdf"
@@ -3872,7 +4529,8 @@ class PDFGenerator:
             finally:
                 self.tight = False
                 self.page_count = pages
-        self.filename.write_bytes(result)
+        with atomic_write(self.filename, "wb") as fh:          # (a crash or a full disk never leaves half a PDF)
+            fh.write(result)
         return self.filename
 
 
@@ -4620,8 +5278,8 @@ def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, 
     out.append(["Total", "", "", "", money(t["taxable"]), money(t["cgst"]), money(t["sgst"]), money(t["igst"]),
                 money(t["round_off"]), money(t["total"])])
     # "utf-8-sig" puts a small marker at the start of the file so that Excel shows every name and symbol correctly.
-    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
-        csv.writer(fh).writerows(out)
+    with atomic_write(path, "w", newline="", encoding="utf-8-sig") as fh:
+        csv.writer(fh).writerows([csv_row(row) for row in out])
 
 
 class SalesReportGenerator(PDFGenerator):
@@ -4947,7 +5605,7 @@ def merge_pdfs(paths: List[Path], out_path: Path) -> Path:
     try:
         for p in paths:
             writer.append(str(p))
-        with open(out_path, "wb") as fh:
+        with atomic_write(out_path, "wb") as fh:
             writer.write(fh)
     finally:
         writer.close()
@@ -5584,6 +6242,41 @@ def keep_hyphenated_words_whole(text: str, metrics: QFontMetrics) -> str:
     return text.replace("-", "\u2011") if metrics.inFontUcs4(0x2011) else text
 
 
+def accessible_caption(text: str) -> str:
+    """A caption as a screen reader should say it: "Client / Company Name *" becomes "Client / Company Name (required)"."""
+    plain = re.sub(r"<[^>]+>", "", str(text or "")).replace("&", "").strip()
+    required = plain.endswith("*")
+    plain = plain.rstrip(" *:").strip()
+    return f"{plain} (required)" if required and plain else plain
+
+
+def name_fields_from_captions(root: QWidget) -> None:
+    """Gives every field the caption that is written beside or above it as its accessible name, and makes that caption its
+    buddy, so a screen reader says "Invoice Number" instead of "edit". A field's caption is the label that comes right before
+    it in the same layout. A field that already has a name keeps it."""
+    layouts = [root.layout()] if root.layout() is not None else []
+    layouts += root.findChildren(QLayout)
+    for layout in layouts:
+        caption: Optional[QLabel] = None
+        for index in range(layout.count()):
+            item = layout.itemAt(index)
+            widget = item.widget()
+            if widget is None:
+                if item.layout() is not None:
+                    caption = None                                # (spacers and stretches do not break the pairing)
+                continue
+            if isinstance(widget, QLabel):
+                caption = widget if widget.text().strip() and widget.buddy() is None else None
+            elif caption is not None and isinstance(widget, (QLineEdit, QComboBox, QAbstractSpinBox, QPlainTextEdit)):
+                name = accessible_caption(caption.text())
+                if name and not widget.accessibleName():
+                    widget.setAccessibleName(name)
+                caption.setBuddy(widget)
+                caption = None
+            else:
+                caption = None
+
+
 def make_button(text: str, role: Optional[str] = None, slot: Optional[Callable] = None,
                 tooltip: str = "", min_height: int = 0) -> QPushButton:
     btn = QPushButton(text)
@@ -5591,6 +6284,8 @@ def make_button(text: str, role: Optional[str] = None, slot: Optional[Callable] 
         btn.setProperty("role", role)
     if tooltip:
         btn.setToolTip(tooltip)
+        if not re.search(r"[A-Za-z0-9]", text):                   # a symbol-only button (✕ ◀ ⊕ ...) is named by its tip
+            btn.setAccessibleName(re.sub(r"\s*\(.*\)\s*$", "", tooltip))
     if min_height:
         btn.setMinimumHeight(min_height)
     if slot is not None:
@@ -7429,8 +8124,10 @@ class PDFViewer(QDialog):
         if not _is_windows():
             try:
                 subprocess.run(["lp", str(self.pdf_path)], check=True)
-            except Exception as exc:
-                Messagebox.show_error("Print Error", f"The {self._noun} could not be printed:\n{exc}", parent=self)
+            except Exception:
+                logger.error("Printing with lp failed", exc_info=True)
+                Messagebox.show_error("Print Error", f"The {self._noun} could not be printed.\n"
+                                                     "Please check that a printer is connected and try again.", parent=self)
             return
 
         support = _load_print_support()
@@ -7493,8 +8190,8 @@ class PDFViewer(QDialog):
             busy = True
             painter = QPainter()
             if not painter.begin(printer):
-                raise RuntimeError("The print job could not be started.\n"
-                                   "Check that the printer is switched on and not in use by another program.")
+                raise ValueError("The print job could not be started.\n"
+                                 "Check that the printer is switched on and not in use by another program.")
             dpi = min(printer.resolution() or PDF_PRINT_MAX_DPI, PDF_PRINT_MAX_DPI)
             scale = dpi / 72.0
             for page_index in range(self.total):
@@ -7515,7 +8212,8 @@ class PDFViewer(QDialog):
             if busy:
                 QApplication.restoreOverrideCursor()
                 busy = False
-            Messagebox.show_error("Print Error", f"The {self._noun} could not be printed:\n{exc}", parent=self)
+            logger.error("Printing failed", exc_info=True)
+            Messagebox.show_error("Print Error", f"The {self._noun} could not be printed:\n{_friendly_any(exc)}", parent=self)
             return
         finally:
             # Tk BUG FIX kept: cleanup is on every path (a failure part-way used to leave the painter attached to
@@ -7538,9 +8236,10 @@ class PDFViewer(QDialog):
         if not Path(path).suffix:                    # Tk: defaultextension=".pdf"
             path += ".pdf"
         try:
-            shutil.copy(self.pdf_path, path)
+            atomic_copy(self.pdf_path, path)
         except Exception as exc:
-            Messagebox.show_error("Save Error", f"The {self._noun} could not be saved:\n{exc}", parent=self)
+            logger.error("Saving a copy of the PDF failed", exc_info=True)
+            Messagebox.show_error("Save Error", f"The {self._noun} could not be saved:\n{_friendly_any(exc)}", parent=self)
             return
         _VIEWER_STATE["save_dir"] = str(Path(path).parent)
         notify(self, f"PDF saved: {Path(path).name}")
@@ -7607,6 +8306,7 @@ class ShareDialog(QDialog):
         lay.addWidget(note)
         for btn in (self.whatsapp_btn, self.email_btn):
             btn.setAutoDefault(False)
+        name_fields_from_captions(self)
 
     def _prefill_data(self):
         contact_info = self.invoice_data.get("client_contact", "") or ""
@@ -7651,24 +8351,28 @@ class ShareDialog(QDialog):
             Messagebox.show_warning("Missing Info", "Please enter an email address.", parent=self)
             return
 
+        if not is_valid_email(email):
+            Messagebox.show_warning("Check the email address", f"“{email}” does not look like an email address.", parent=self)
+            self.email_entry.setFocus()
+            return
+
         self._copy_path_to_clipboard()
 
         inv_num = self.invoice_data.get('invoice_number', 'Invoice')
-        subject = urllib.parse.quote(f"Invoice {inv_num} from {self.invoice_data.get('your_name', 'Us')}")
-        body = urllib.parse.quote(f"Hello,\n\nPlease find attached {inv_num}.\n\nThank you!")
+        subject = f"Invoice {inv_num} from {self.invoice_data.get('your_name', 'Us')}"
+        body = f"Hello,\n\nPlease find attached {inv_num}.\n\nThank you!"
         if self.kind == "statement":
-            subject = urllib.parse.quote(f"Account statement from {self.invoice_data.get('your_name') or 'us'}")
-            body = urllib.parse.quote(f"Hello,\n\nPlease find attached your account statement for "
-                                      f"{self.invoice_data.get('statement_period', '')}.{self._amount_due_sentence()}\n\nThank you!")
+            subject = f"Account statement from {self.invoice_data.get('your_name') or 'us'}"
+            body = (f"Hello,\n\nPlease find attached your account statement for "
+                    f"{self.invoice_data.get('statement_period', '')}.{self._amount_due_sentence()}\n\nThank you!")
         elif self.kind == "quotation":
-            subject = urllib.parse.quote(f"Quotation {inv_num} from {self.invoice_data.get('your_name') or 'us'}")
-            body = urllib.parse.quote(f"Hello,\n\nPlease find attached our quotation {inv_num}.{self._valid_until_sentence()}"
-                                      f"\n\nThank you!")
+            subject = f"Quotation {inv_num} from {self.invoice_data.get('your_name') or 'us'}"
+            body = f"Hello,\n\nPlease find attached our quotation {inv_num}.{self._valid_until_sentence()}\n\nThank you!"
         elif self.kind == "report":
             period = self.invoice_data.get("report_period", "")
-            subject = urllib.parse.quote(f"Sales and GST report for {period} from {self.invoice_data.get('your_name') or 'us'}")
-            body = urllib.parse.quote(f"Hello,\n\nPlease find attached the sales and GST report for {period}.\n\nThank you!")
-        self._open_link(f"mailto:{email}?subject={subject}&body={body}")
+            subject = f"Sales and GST report for {period} from {self.invoice_data.get('your_name') or 'us'}"
+            body = f"Hello,\n\nPlease find attached the sales and GST report for {period}.\n\nThank you!"
+        self._open_link(mailto_link(email, subject, body))
 
     def _amount_due_sentence(self) -> str:
         """" The amount due is ₹1,234.00." for a statement that shows money owed; nothing when nothing is owed."""
@@ -7711,10 +8415,14 @@ class _EditDialog(QDialog):
         self._root.addSpacing(14)
 
     def _add_field(self, label: str, widget: QWidget, space_after: int = 12) -> None:
-        self._root.addWidget(make_label(label, "h3"))
+        caption = make_label(label, "h3")
+        self._root.addWidget(caption)
         self._root.addSpacing(4)
         self._root.addWidget(widget)
         self._root.addSpacing(space_after)
+        caption.setBuddy(widget)
+        if not widget.accessibleName():
+            widget.setAccessibleName(accessible_caption(label))
 
     @staticmethod
     def _multiline(placeholder: str, rows: int) -> PlaceholderText:
@@ -7930,8 +8638,12 @@ class CatalogItemDialog(_EditDialog):
         for label, widget in (left, right):
             col = QVBoxLayout()
             col.setSpacing(4)
-            col.addWidget(make_label(label, "h3"))
+            caption = make_label(label, "h3")
+            col.addWidget(caption)
             col.addWidget(widget)
+            caption.setBuddy(widget)
+            if not widget.accessibleName():
+                widget.setAccessibleName(accessible_caption(label))
             row.addLayout(col, 1)
         self._root.addLayout(row)
         self._root.addSpacing(space_after)
@@ -7988,6 +8700,7 @@ class NoteDialog(_EditDialog):
         # The header above is followed by a muted explanation, exactly as in the Tk build.
         self._root.insertWidget(1, make_label("A private note for you. It is never printed on the invoice.", "muted"))
         self.text = PlaceholderText(placeholder="Write a private note about this invoice…")
+        self.text.setAccessibleName("Private note")
         self.text.setTabChangesFocus(True)
         self.text.setAcceptRichText(False)
         self.text.setPlainText(current_note or "")
@@ -8333,8 +9046,7 @@ class PaymentReminderDialog(_EditDialog):
         if not self._message():
             Messagebox.show_warning("Missing Info", "The message is empty. Please write something to send.", parent=self)
             return
-        subject = urllib.parse.quote(self.subject)
-        link = f"mailto:{email}?subject={subject}&body={urllib.parse.quote(self._message())}"
+        link = mailto_link(email, self.subject, self._message())
         if len(link) <= REMINDER_MAILTO_LIMIT:
             self._open_link(link)
             return
@@ -8344,7 +9056,7 @@ class PaymentReminderDialog(_EditDialog):
         Messagebox.show_info(
             "Paste the message", "This message is too long to pass to your email program by itself.\n"
             "It is copied: when the email opens, click in it and press Ctrl+V to paste the message.", parent=self)
-        self._open_link(f"mailto:{email}?subject={subject}")
+        self._open_link(mailto_link(email, self.subject))
 
     def _open_link(self, url: str) -> None:
         if webbrowser.open(url):
@@ -8388,6 +9100,7 @@ class OverdueRemindersDialog(QDialog):
         root.addSpacing(12)
 
         self.table = KeyTable(0, len(self.HEADERS))
+        self.table.setAccessibleName("Overdue invoices")
         t = self.table
         t.setHorizontalHeaderLabels(self.HEADERS)
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -8517,6 +9230,8 @@ class StatementDialog(_EditDialog):
         self._add_field("Period", self.period_box, space_after=10)
 
         self.from_edit, self.to_edit = make_date_edit(), make_date_edit()
+        self.from_edit.setAccessibleName("Statement from date")
+        self.to_edit.setAccessibleName("Statement to date")
         dates = QHBoxLayout()
         dates.setSpacing(12)
         for text, edit in (("From", self.from_edit), ("To", self.to_edit)):
@@ -8600,24 +9315,49 @@ class StatementDialog(_EditDialog):
         self.accept()
 
 
+class _SentenceLabel(WrapLabel):
+    """A wrapped label for a window that sizes itself around its text. It still gets the height its text needs at the width it
+    is given, but it reports one line as its smallest height: a window's layout must not reserve a column one word wide (five
+    or six lines tall) as the least room a sentence could ever need, or a one-line message would leave the window too tall."""
+
+    def minimumSizeHint(self) -> QSize:
+        margins = self.contentsMargins()
+        line = self.fontMetrics().lineSpacing() + margins.top() + margins.bottom() + 2 * max(self.margin(), 0)
+        return QSize(super().minimumSizeHint().width(), line)
+
+
+class _JobCancelled(Exception):
+    """Raised inside a background job to stop it because the person pressed Cancel (and to throw away what it had begun)."""
+
+
+class _NothingToDo(Exception):
+    """Raised inside a background job that found nothing to do."""
+
+
 class BulkProgressDialog(QDialog):
-    """Modal progress window for long bulk jobs (delete / export / print / PDF generation).
+    """A small, calm progress window for a job that takes a while: preparing invoices for printing, saving PDFs or a
+    spreadsheet, deleting many invoices at once.
 
-    `work_fn(items, report, is_aborted) -> dict` runs on a background thread and must
-    never touch a widget; it calls `report(current, total, status_text, log_line=None,
-    success_delta=0, failed_delta=0)` to post progress. A QTimer on the GUI thread drains
-    the queue every 100 ms -- the only code here allowed to touch widgets -- and calls
-    `on_done(result)` exactly once when the job ends. Use as `dlg.exec()`.
+    It shows what the job is called, one line about what it is doing now, a slim progress bar with the percentage, how many
+    are done and about how long is left, and a Cancel button -- nothing else while it runs. When the job is over, one sentence
+    says how it went, and a "Show details" link appears if something went wrong.
 
-    Window X / Esc while running == Cancel (the job stops after the current item); once the
-    job has finished they simply close the window, as in the Tkinter build."""
+    `work_fn(items, report, is_aborted) -> dict` runs on a background thread and must never touch a widget; it calls
+    `report(current, total, status_text, log_line=None, success_delta=0, failed_delta=0)` to post progress. A QTimer on the
+    GUI thread drains the queue ten times a second -- the only code here allowed to touch widgets -- and calls
+    `on_done(result)` exactly once when the job ends. Use as `run_dialog(dlg)`.
+
+    The window X and Esc mean Cancel while the job runs (it stops after the current item); once the job has finished they
+    simply close the window."""
+
+    POLL_MS = 100
+    LOG_LINES_KEPT = 2000                         # the details never grow without limit, however long the job is
 
     def __init__(self, parent, title: str, items: list, work_fn: Callable,
                  on_done: Optional[Callable[[dict], None]] = None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        _fit_to_screen(self, 580, 480, 520, 440)
 
         self._items = items
         self._work_fn = work_fn
@@ -8626,83 +9366,108 @@ class BulkProgressDialog(QDialog):
         self._abort_event = threading.Event()
         self._q: queue.Queue = queue.Queue()
         self._start_time = time.monotonic()
+        self._eta_shown_at = 0.0
         self._done = False
         self._success_count = 0
         self._failed_count = 0
         self.job_result: Optional[dict] = None     # NOT `result`: that would shadow QDialog.result()
 
         self._build(title)
-        self._thread = threading.Thread(target=self._run_worker, daemon=True)
+        self._thread = threading.Thread(target=self._run_worker, name="bulk-job", daemon=True)
         self._thread.start()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
-        self._timer.start(100)
+        self._timer.start(self.POLL_MS)
 
     def _build(self, title: str):
         main = QVBoxLayout(self)
-        main.setContentsMargins(18, 18, 18, 18)
+        main.setContentsMargins(22, 18, 22, 16)
+        main.setSpacing(0)
+        main.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)      # grows with the text size and the screen scale
 
-        main.addWidget(make_label(title, "h2"))
-        self.status_lbl = make_label("Starting…", "muted")
-        main.addSpacing(4)
+        self.title_lbl = _SentenceLabel(title)
+        self.title_lbl.setProperty("role", "h2")
+        main.addWidget(self.title_lbl)
+        main.addSpacing(6)
+        self.status_lbl = ElidedLabel("Starting…")
+        self.status_lbl.setProperty("role", "muted")
         main.addWidget(self.status_lbl)
         main.addSpacing(12)
 
         bar_row = QHBoxLayout()
         self.progress = QProgressBar()
-        self.progress.setProperty("tall", True)
         self.progress.setRange(0, max(1, self._total))
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
+        self.progress.setAccessibleName("Progress")
         self.pct_lbl = make_label("0%", "h3", align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.pct_lbl.setFixedWidth(52)
+        self.pct_lbl.setMinimumWidth(self.fontMetrics().horizontalAdvance("100%") + 10)
         bar_row.addWidget(self.progress, 1)
         bar_row.addSpacing(10)
         bar_row.addWidget(self.pct_lbl)
         main.addLayout(bar_row)
 
-        main.addSpacing(10)
+        main.addSpacing(8)
         stats = QHBoxLayout()
-        self.processed_lbl = QLabel(f"Processed: 0 / {self._total}")
-        self.eta_lbl = make_label("Estimating…", "muted")
+        self.processed_lbl = make_label(f"0 of {self._total}", "muted")
+        self.eta_lbl = make_label("", "muted", align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         stats.addWidget(self.processed_lbl)
         stats.addStretch()
         stats.addWidget(self.eta_lbl)
         main.addLayout(stats)
 
-        main.addSpacing(4)
-        counts = QHBoxLayout()
-        self.success_lbl = make_label("✔  Success: 0", "h3", "success")
-        self.failed_lbl = make_label("✖  Failed: 0", "h3", "danger")
-        counts.addWidget(self.success_lbl)
-        counts.addSpacing(18)
-        counts.addWidget(self.failed_lbl)
-        counts.addStretch()
-        main.addLayout(counts)
-
+        # Nothing below is shown until there is something to say.
         main.addSpacing(12)
-        main.addWidget(make_label("Details:", "h3"))
-        main.addSpacing(2)
+        self.result_lbl = _SentenceLabel("")
+        self.result_lbl.setAccessibleName("Result")
+        self.result_lbl.hide()
+        main.addWidget(self.result_lbl)
+        self.details_btn = make_button("Show details", "link", self._toggle_details)
+        self.details_btn.hide()
+        main.addWidget(self.details_btn, 0, Qt.AlignmentFlag.AlignLeft)
         self.log_text = QPlainTextEdit()
         self.log_text.setReadOnly(True)
         self.log_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self.log_text.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.log_text.setMaximumBlockCount(self.LOG_LINES_KEPT)
+        self.log_text.setMinimumHeight(self.fontMetrics().height() * 7)
+        self.log_text.setAccessibleName("Details")
+        self.log_text.hide()
         main.addWidget(self.log_text, 1)
 
         main.addSpacing(14)
         btn_row = QHBoxLayout()
         btn_row.addStretch()
-        self.abort_btn = make_button("✕  Cancel", "danger-outline", self._on_abort_click)
-        self.close_btn = make_button("Close", "secondary", lambda: QDialog.accept(self))
-        self.close_btn.hide()                 # only shown once the operation finishes -- see _on_finished()
+        self.abort_btn = make_button("Cancel", "danger-outline", self._on_abort_click)
+        self.close_btn = make_button("Close", "primary", lambda: QDialog.accept(self))
+        _no_default_button(self.abort_btn)        # a stray Enter key must not cancel the job
+        self.close_btn.hide()                     # only shown once the job has finished -- see _on_finished()
         btn_row.addWidget(self.abort_btn)
         btn_row.addWidget(self.close_btn)
         main.addLayout(btn_row)
 
-    def _log(self, line: str):
-        self.log_text.appendPlainText(line)
-        bar = self.log_text.verticalScrollBar()
-        bar.setValue(bar.maximum())
+        width = max(440, self.fontMetrics().horizontalAdvance("M") * 36)
+        area = screen_area(self)
+        if area is not None:
+            width = min(width, max(320, area.width() - 40))
+        self.resize(width, 10)
+        self._fit_height()
+
+    def _fit_height(self) -> None:
+        """Makes the window exactly as tall as what it shows needs at its present width. (A layout cannot know by itself how many
+        lines a sentence takes at a given width, so the window asks for it and is never left with empty space or cut off.)"""
+        needed = self.heightForWidth(self.width())
+        if needed < 0:
+            needed = self.sizeHint().height()
+        area = screen_area(self)
+        if area is not None:
+            needed = min(needed, max(200, area.height() - 40))
+        self.resize(self.width(), max(self.minimumSizeHint().height(), needed))
+
+    def _toggle_details(self):
+        show = self.log_text.isHidden()
+        self.log_text.setVisible(show)
+        self.details_btn.setText("Hide details" if show else "Show details")
+        self._fit_height()
 
     # ---- window-close semantics -------------------------------------------- #
     def reject(self):                         # Esc
@@ -8722,7 +9487,7 @@ class BulkProgressDialog(QDialog):
         self._abort_event.set()
         self.abort_btn.setEnabled(False)
         self.abort_btn.setText("Cancelling…")
-        self.status_lbl.setText("Cancelling -- finishing the current item…")
+        self.status_lbl.setText("Stopping after the one it is working on…")
 
     # ------------------------------------------------------------------ #
     #  Worker thread side -- touches only self._q, never a widget
@@ -8735,51 +9500,69 @@ class BulkProgressDialog(QDialog):
         try:
             result = self._work_fn(self._items, report, self._abort_event.is_set)
         except Exception as exc:
-            logger.error(f"Bulk operation failed: {exc}", exc_info=True)
+            logger.error("Bulk operation failed", exc_info=True)
             result = {"success": self._success_count, "failed": max(0, self._total - self._success_count),
-                      "aborted": False, "result": None, "error": str(exc)}
+                      "aborted": False, "result": None, "error": _friendly_any(exc)}
         self._q.put({"type": "done", "result": result})
 
     # ------------------------------------------------------------------ #
     #  GUI-thread side
     # ------------------------------------------------------------------ #
     def _poll(self):
+        """Takes everything the worker has posted since the last tick and updates the window once for all of it, so a job
+        that finishes hundreds of items a second still costs the screen only ten redraws a second."""
+        last: Optional[dict] = None
+        lines: List[str] = []
+        finished: Optional[dict] = None
         try:
             while True:
                 msg = self._q.get_nowait()
                 if msg["type"] == "progress":
-                    self._on_progress(msg)
+                    last = msg
+                    self._success_count += msg.get("success_delta") or 0
+                    self._failed_count += msg.get("failed_delta") or 0
+                    if msg.get("log_line"):
+                        lines.append(msg["log_line"])
                 elif msg["type"] == "done":
-                    self._on_finished(msg["result"])
+                    finished = msg["result"]
         except queue.Empty:
             pass
+        if lines:
+            self.log_text.appendPlainText("\n".join(lines))
+        if last is not None and not self._done:
+            self._show_progress(last)
+        if finished is not None:
+            self._on_finished(finished)
 
-    def _on_progress(self, msg: dict):
+    def _show_progress(self, msg: dict):
         current, total = msg["current"], msg["total"]
         self.progress.setRange(0, max(1, total))
         self.progress.setValue(min(current, max(1, total)))
-        pct = int(current / total * 100) if total else 0
-        self.pct_lbl.setText(f"{pct}%")
-        self.processed_lbl.setText(f"Processed: {current} / {total}")
-        self.status_lbl.setText(msg["status_text"])
+        self.pct_lbl.setText(f"{int(current / total * 100) if total else 0}%")
+        self.processed_lbl.setText(f"{current} of {total}")
+        status = msg["status_text"]
+        if self._failed_count:
+            status += f"   ({self._failed_count} could not be done)"
+        if not self._abort_event.is_set():
+            self.status_lbl.setText(status)
+        now = time.monotonic()
+        if now - self._eta_shown_at >= 1.0:                      # (once a second: a number that jumps every tick is tiring to read)
+            self._eta_shown_at = now
+            self.eta_lbl.setText(self._time_left_text(current, total, now - self._start_time))
 
-        if msg.get("success_delta"):
-            self._success_count += msg["success_delta"]
-            self.success_lbl.setText(f"✔  Success: {self._success_count}")
-        if msg.get("failed_delta"):
-            self._failed_count += msg["failed_delta"]
-            self.failed_lbl.setText(f"✖  Failed: {self._failed_count}")
-        if msg.get("log_line"):
-            self._log(msg["log_line"])
-
-        elapsed = time.monotonic() - self._start_time
-        if current > 0 and elapsed > 0.4:
-            rate = current / elapsed
-            remaining = max(0, total - current)
-            eta_seconds = (remaining / rate) if rate > 0 else 0
-            self.eta_lbl.setText(f"~{self._format_duration(eta_seconds)} remaining")
-        else:
-            self.eta_lbl.setText("Estimating…")
+    @staticmethod
+    def _time_left_text(current: int, total: int, elapsed: float) -> str:
+        if current < 2 or elapsed < 1.5 or total <= 0:
+            return "Working out the time left…"
+        seconds = (total - current) * elapsed / current
+        if seconds < 5:
+            return "Almost done"
+        if seconds < 60:
+            return f"About {int(round(seconds / 5.0)) * 5} seconds left"
+        minutes = int(seconds // 60) + 1
+        if minutes < 60:
+            return "About 1 minute left" if minutes == 1 else f"About {minutes} minutes left"
+        return "More than an hour left"
 
     @staticmethod
     def _format_duration(seconds: float) -> str:
@@ -8792,6 +9575,14 @@ class BulkProgressDialog(QDialog):
         hours, minutes = divmod(minutes, 60)
         return f"{hours}h {minutes}m"
 
+    def _say(self, text: str, tone: Optional[str]):
+        """The one sentence about how the job went, in the colour that fits."""
+        self.result_lbl.setText(text)
+        self.result_lbl.setProperty("tone", tone or "")
+        self.result_lbl.style().unpolish(self.result_lbl)
+        self.result_lbl.style().polish(self.result_lbl)
+        self.result_lbl.show()
+
     def _on_finished(self, result: dict):
         if self._done:
             return
@@ -8802,27 +9593,41 @@ class BulkProgressDialog(QDialog):
         success = result.get("success", self._success_count)
         failed = result.get("failed", self._failed_count)
         error = result.get("error")
+        total = self._total
 
         if error:
-            self.status_lbl.setText(f"Stopped because something went wrong: {error}")
-            self._log(f"ERROR: {error}")
+            self.status_lbl.setText("Stopped")
+            self._say(f"⚠  This could not be finished.\n{error}", "danger")
+            self.log_text.appendPlainText(f"This could not be finished: {error}")
         elif aborted:
-            self.status_lbl.setText(f"Cancelled -- {success} completed, {failed} failed before stopping.")
-        else:
-            self.status_lbl.setText(f"Done -- {success} succeeded, {failed} failed.")
+            self.status_lbl.setText("Cancelled")
+            self._say(f"Cancelled after {success} of {total}." + (f" {failed} could not be done." if failed else ""), None)
+        elif failed:
+            self.status_lbl.setText("Finished, with problems")
             self.progress.setValue(self.progress.maximum())
             self.pct_lbl.setText("100%")
+            self._say(f"⚠  {success} of {total} done. {failed} could not be done.", "danger")
+        else:
+            self.status_lbl.setText("Finished")
+            self.progress.setValue(self.progress.maximum())
+            self.pct_lbl.setText("100%")
+            self._say(f"✔  All {success} done." if success == total else f"✔  {success} done.", "success")
         self.eta_lbl.setText("")
+        self.processed_lbl.setText(f"{success} of {total} done")
+        if error or failed:
+            self.details_btn.show()
 
         self.abort_btn.hide()
         self.close_btn.show()
+        self.close_btn.setDefault(True)
         self.close_btn.setFocus()
+        self._fit_height()
 
         if self._on_done:
             try:
                 self._on_done(result)
-            except Exception as exc:
-                logger.error(f"Bulk operation on_done callback failed: {exc}", exc_info=True)
+            except Exception:
+                logger.error("Bulk operation on_done callback failed", exc_info=True)
 
 
 class AboutDialog(QDialog):
@@ -9413,9 +10218,10 @@ class _AssetRow(QWidget):
             dest = ASSETS_DIR / self.dest_filename
             if not (dest.exists() and _same_file(source, dest)):
                 self._keep_original(dest)
-                shutil.copy(source, dest)
+                atomic_copy(source, dest)
         except Exception as exc:
-            Messagebox.show_error("Error", f"Could not save file: {exc}", parent=self.window())
+            logger.error("Could not keep the chosen picture", exc_info=True)
+            Messagebox.show_error("The picture could not be saved", _friendly_any(exc), parent=self.window())
             return False
         self.set_path(f"assets/{self.dest_filename}")
         self.changed.emit()
@@ -10316,7 +11122,7 @@ class SettingsFrame(QWidget):
             path = PDFGenerator(data, cfg, payments=payments, out_dir=folder).generate()
         except Exception as exc:
             logger.exception("Could not make the sample invoice")
-            return Messagebox.show_error("Preview Failed", f"The sample invoice could not be made:\n{exc}", parent=self)
+            return Messagebox.show_error("Preview Failed", f"The sample invoice could not be made:\n{_friendly_any(exc)}", parent=self)
         PDFViewer(self, path).show()
 
     def event(self, event):
@@ -10454,7 +11260,7 @@ class SettingsFrame(QWidget):
             if exc.stage == "backup":
                 Messagebox.show_error(
                     "Restore Failed", "A safety copy of your current data could not be made, so nothing was "
-                                      f"changed:\n{exc}", parent=self)
+                                      f"changed.\n\n{exc}", parent=self)
             elif exc.restored:
                 Messagebox.show_error(
                     "Restore Failed",
@@ -10663,7 +11469,8 @@ class SettingsFrame(QWidget):
         try:
             save_config(config)
         except OSError as exc:
-            return Messagebox.show_error("Save Failed", f"Your settings could not be saved:\n{exc}", parent=self)
+            logger.error("Could not save the settings", exc_info=True)
+            return Messagebox.show_error("Save Failed", f"Your settings could not be saved:\n{_friendly_any(exc)}", parent=self)
         for row in self._asset_rows.values():
             row.commit()
 
@@ -10899,6 +11706,7 @@ class _ManagerFrame(QWidget):
         self.search_entry.setClearButtonEnabled(True)
         self.search_entry.setPlaceholderText("Search…")
         self.search_entry.setToolTip(self.SEARCH_TIP)
+        self.search_entry.setAccessibleName(f"Search {(self.TITLE or 'the list').lower()}")
         self.search_entry.textChanged.connect(lambda _text: self._debounce_search())
         srch.addWidget(self.search_entry)
         srch.addStretch()
@@ -10906,6 +11714,7 @@ class _ManagerFrame(QWidget):
         outer.addSpacing(8)
 
         self.table = KeyTable(0, len(self.COL_DEFS))
+        self.table.setAccessibleName(self.TITLE or "List")
         self.table.setHorizontalHeaderLabels([c[1] for c in self.COL_DEFS])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -11173,6 +11982,7 @@ class QuotationsFrame(_ManagerFrame):
         self.filter_combo.setMinimumWidth(190)
         self.filter_combo.setToolTip("Show only the quotations that are open, accepted, expired, declined or already "
                                      "turned into an invoice")
+        self.filter_combo.setAccessibleName("Show quotations by status")
         guard_wheel(self.filter_combo)
         self.filter_combo.currentIndexChanged.connect(lambda _index: self._populate())
         search_row = self._search_row
@@ -11390,6 +12200,7 @@ class RecurringFrame(_ManagerFrame):
             self.filter_combo.addItem(text, key)
         self.filter_combo.setMinimumWidth(190)
         self.filter_combo.setToolTip("Show only the recurring invoices that are active, paused or finished")
+        self.filter_combo.setAccessibleName("Show recurring invoices by status")
         guard_wheel(self.filter_combo)
         self.filter_combo.currentIndexChanged.connect(lambda _index: self._populate())
         search_row = self._search_row
@@ -11688,15 +12499,17 @@ class ReportsFrame(QWidget):
         self.year_type_combo.addItem("Financial year", True)
         self.year_type_combo.addItem("Calendar year", False)
         self.fy_combo = QComboBox()
-        for widget, tip in ((self.month_combo, "Pick the month"), (self.year_combo, "Pick the year"),
-                            (self.week_edit, "Pick any day: the report is for the week (Monday to Sunday) that day is in"),
-                            (self.year_type_combo, "A financial year runs from 1 April to 31 March, a calendar year from "
-                                                   "1 January to 31 December"),
-                            (self.fy_combo, "Pick the year")):
+        for widget, tip, name in ((self.month_combo, "Pick the month", "Month"), (self.year_combo, "Pick the year", "Year"),
+                                  (self.week_edit, "Pick any day: the report is for the week (Monday to Sunday) that day is in",
+                                   "A day in the week to show"),
+                                  (self.year_type_combo, "A financial year runs from 1 April to 31 March, a calendar year from "
+                                                         "1 January to 31 December", "Financial year or calendar year"),
+                                  (self.fy_combo, "Pick the year", "Year")):
             if isinstance(widget, QComboBox):
                 guard_wheel(widget)
             widget.setFixedHeight(32)                    # as tall as the buttons, so the bar keeps its height whatever it shows
             widget.setToolTip(tip)
+            widget.setAccessibleName(name)
         self.week_edit.setMinimumWidth(140)
         self._month_group = group(self.month_combo, self.year_combo)
         self._week_group = group(self.week_edit)
@@ -11756,6 +12569,7 @@ class ReportsFrame(QWidget):
         self.stack = QStackedWidget()
         for key, _text, _tip in self.TABS:
             table = self._make_table(key)
+            table.setAccessibleName(_text)
             self._tables[key] = table
             self.stack.addWidget(table)
             self._empty[key] = EmptyState(table)                 # a friendly message laid over the list while it has no rows
@@ -11961,6 +12775,8 @@ class ReportsFrame(QWidget):
         self._year_group.setVisible(kind == "year")
         self.prev_btn.setToolTip(f"Show the {noun} before")
         self.next_btn.setToolTip(f"Show the {noun} after")
+        self.prev_btn.setAccessibleName(f"Show the {noun} before")
+        self.next_btn.setAccessibleName(f"Show the {noun} after")
         self.last_btn.setText(f"Last {noun.title()}")
         self.this_btn.setText(f"This {noun.title()}")
         self.last_btn.setToolTip(f"Show last {noun}'s report")
@@ -12108,7 +12924,7 @@ class ReportsFrame(QWidget):
             write_sales_report_csv(report, path, load_config())
         except Exception as exc:
             logger.error("Could not save the sales report (%s): %s", report_period_key(period), exc, exc_info=True)
-            Messagebox.show_error("The spreadsheet could not be saved", str(exc), parent=self.controller)
+            Messagebox.show_error("The spreadsheet could not be saved", _friendly_any(exc), parent=self.controller)
             return
         Messagebox.show_info("Spreadsheet saved", f"The report for {report['title']} was saved to:\n{path}", parent=self.controller)
 
@@ -12304,6 +13120,7 @@ class DashboardFrame(QWidget):
         self.search_entry.setMaximumWidth(260)
         self.search_entry.setToolTip("Find an invoice by its number, the client's name or a note (Ctrl+F)")
         self.search_entry.setPlaceholderText("Search…")
+        self.search_entry.setAccessibleName("Search invoices")
         # Ctrl+A means "Select All invoices" on this screen (see select_all() below), but inside the
         # search box a focused QLineEdit claims Ctrl+A for itself (select all *text*), which is exactly
         # the "don't hijack the keystroke while typing" behaviour the Tk build had to bind by hand.
@@ -12332,6 +13149,7 @@ class DashboardFrame(QWidget):
 
     def _table(self, outer: QVBoxLayout):
         self.table = KeyTable(0, len(self.COL_DEFS))
+        self.table.setAccessibleName("Invoices")
         t = self.table
         t.setHorizontalHeaderLabels([c[1] for c in self.COL_DEFS])
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -12449,6 +13267,7 @@ class DashboardFrame(QWidget):
         row.addWidget(make_label("Invoices per page:", "small"))
         row.addSpacing(6)
         self.page_size_combo = QComboBox()
+        self.page_size_combo.setAccessibleName("Invoices per page")
         self.page_size_combo.addItems([str(n) for n in self.PAGE_SIZE_OPTIONS])
         self.page_size_combo.setCurrentText(str(self._page_size))
         guard_wheel(self.page_size_combo)
@@ -12920,7 +13739,8 @@ class DashboardFrame(QWidget):
             except Exception as exc:
                 failed += len(chunk)
                 report(done, total, "Some invoices could not be deleted",
-                       log_line=f"Could not delete a group of {len(chunk)} invoices: {exc}", failed_delta=len(chunk))
+                       log_line=f"Could not delete a group of {len(chunk)} invoices: {_friendly_any(exc)}",
+                       failed_delta=len(chunk))
         aborted = is_aborted() and (success + failed) < total
         return {"success": success, "failed": failed, "aborted": aborted, "result": None}
 
@@ -12935,13 +13755,17 @@ class DashboardFrame(QWidget):
         incrementally instead of loading the whole result set into memory first -- the difference between
         "fine at a few hundred invoices" and "fine at 100,000+". Handles both an explicit selection (ids
         given) and "export everything" (ids=None, fed from DatabaseManager.iter_all_invoices_chunked) with
-        the same progress-reporting shape either way."""
+        the same progress-reporting shape either way.
+
+        The file is written under a temporary name and only put in place once it is complete: cancelling, or an error half-way,
+        leaves no half-finished spreadsheet that could be mistaken for the whole thing (and never damages an older file of the
+        same name)."""
         def work(items, report, is_aborted):
             total = len(items)
             written = 0
             try:
                 # "utf-8-sig" puts a small marker at the start of the file so that Excel shows every name and symbol correctly.
-                with open(file_path, "w", newline="", encoding="utf-8-sig") as fh:
+                with atomic_write(file_path, "w", newline="", encoding="utf-8-sig") as fh:
                     writer = None
                     if ids is not None:
                         CHUNK = 500
@@ -12953,7 +13777,7 @@ class DashboardFrame(QWidget):
                                 writer = csv.writer(fh)
                                 writer.writerow(chunk_rows[0].keys())
                             if writer:
-                                writer.writerows(chunk_rows)
+                                writer.writerows([csv_row(row) for row in chunk_rows])
                             written += len(chunk_rows)
                             report(written, total, f"Saving… ({written} of {total})",
                                    log_line=f"Saved {len(chunk_rows)} invoices", success_delta=len(chunk_rows))
@@ -12966,19 +13790,23 @@ class DashboardFrame(QWidget):
                                 keys = [k for k in chunk_rows[0].keys() if k != "_rowid"]
                                 writer = csv.writer(fh)
                                 writer.writerow(keys)
-                            writer.writerows([tuple(r[k] for k in keys) for r in chunk_rows])
+                            writer.writerows([csv_row([r[k] for k in keys]) for r in chunk_rows])
                             written += len(chunk_rows)
                             report(written, total, f"Saving… ({written} of {total})",
                                    log_line=f"Saved {len(chunk_rows)} invoices", success_delta=len(chunk_rows))
-                aborted = is_aborted() and written < total
-                if written == 0 and not aborted:
-                    return {"success": 0, "failed": 0, "aborted": False, "result": None,
-                            "error": "There are no invoices to save yet."}
-                return {"success": written, "failed": 0, "aborted": aborted,
-                        "result": None if aborted else file_path}
+                    if is_aborted() and written < total:
+                        raise _JobCancelled()
+                    if written == 0:
+                        raise _NothingToDo()
+                return {"success": written, "failed": 0, "aborted": False, "result": file_path}
+            except _JobCancelled:
+                return {"success": written, "failed": 0, "aborted": True, "result": None}
+            except _NothingToDo:
+                return {"success": 0, "failed": 0, "aborted": False, "result": None,
+                        "error": "There are no invoices to save yet."}
             except Exception as exc:
                 return {"success": written, "failed": max(0, total - written), "aborted": False,
-                        "result": None, "error": str(exc)}
+                        "result": None, "error": _friendly_any(exc)}
         return work
 
     def _on_bulk_export_done(self, result: dict):
@@ -13050,7 +13878,7 @@ class DashboardFrame(QWidget):
             except Exception as exc:
                 failed += 1
                 report(idx, total, f"Could not prepare invoice {inv_id}",
-                       log_line=f"Could not prepare invoice {inv_id}: {exc}", failed_delta=1)
+                       log_line=f"Could not prepare invoice {inv_id}: {_friendly_any(exc)}", failed_delta=1)
             if len(current_batch) >= PRINT_BATCH_SIZE:
                 flush_batch()
 
@@ -13177,7 +14005,7 @@ class DashboardFrame(QWidget):
             q.put({"status": "success", "kind": "single", "path": path, "invoice_data": row})
         except Exception as exc:
             logger.error(f"PDF generation failed ({invoice_id}): {exc}", exc_info=True)
-            q.put({"status": "error", "message": str(exc)})
+            q.put({"status": "error", "message": _friendly_any(exc)})
 
 
 # -----------------------------------------------------------------------------
@@ -13274,6 +14102,7 @@ class _ChevronButton(QToolButton):
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setToolTip("Show suggestions")
+        self.setAccessibleName("Show suggestions")
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -13572,6 +14401,11 @@ class _ItemRow(QWidget):
         lay.addLayout(second)
         lay.addSpacing(4)
         lay.addWidget(hline())
+        for widget, name in ((self.title_edit, "Item or service name"), (self.qty_edit, "Quantity"), (self.unit_combo, "Unit"),
+                             (self.amount_edit, "Rate of one unit"), (self.disc_edit, "Discount on this line"),
+                             (self.line_lbl, "Line amount"), (self.desc_edit, "Description of the item"),
+                             (self.hsn_edit, "HSN or SAC code"), (self.gst_combo, "GST percent of this item")):
+            widget.setAccessibleName(name)
         self.set_per_item(False)
         self._refresh_line()
 
@@ -13937,6 +14771,7 @@ class InvoiceFormFrame(QWidget):
         self._section_totals(self.body_layout)
         self._section_save_bar(self.body_layout)
         self.body_layout.addStretch()
+        name_fields_from_captions(self)
         self._restore_tab_order()
 
     @staticmethod
@@ -14156,12 +14991,14 @@ class InvoiceFormFrame(QWidget):
         dl.setContentsMargins(0, 0, 0, 0)
         dl.setSpacing(6)
         self.global_discount_entry = QLineEdit("0")
+        self.global_discount_entry.setAccessibleName("Overall discount")
         restrict_to_decimal(self.global_discount_entry, 2)
         format_as_decimal_on_blur(self.global_discount_entry)
         self.global_discount_entry.textChanged.connect(self._recalc_totals)
         advance_on_enter(self.global_discount_entry)
         dl.addWidget(self.global_discount_entry, 1)
         self.disc_type_combo = QComboBox()
+        self.disc_type_combo.setAccessibleName("Overall discount is an amount or a percent")
         self.disc_type_combo.addItems(["amount", "%"])
         self.disc_type_combo.setMinimumWidth(92)
         self.disc_type_combo.currentTextChanged.connect(self._recalc_totals)
@@ -14541,6 +15378,7 @@ class InvoiceFormFrame(QWidget):
         head.addWidget(self.default_terms_btn)
         right.addLayout(head)
         self.terms_text = self._text_box("e.g. Payment within 15 days. Late fee 2% per month.")
+        self.terms_text.setAccessibleName("Terms and conditions")
         right.addWidget(self.terms_text)
         row.addLayout(right, 1)
         lay.addLayout(row)
@@ -14573,6 +15411,7 @@ class InvoiceFormFrame(QWidget):
         lay.addWidget(self._notes_hint)
         lay.addSpacing(6)
         self.notes_text = self._text_box("Internal notes (optional) — not shown on the PDF")
+        self.notes_text.setAccessibleName("Internal notes")
         lay.addWidget(self.notes_text)
         parent.addWidget(card)
 
@@ -17156,7 +17995,47 @@ class InvoiceApp(QMainWindow):
         except Exception:                       # the figures running up is a nicety; the program is open either way
             logger.debug("Could not play the opening movement", exc_info=True)
         QTimer.singleShot(0, self._tell_recurring_news)
+        QTimer.singleShot(0, self._tell_start_notices)
+        QTimer.singleShot(8000, self._start_daily_backup)        # (a little after the window is up: start-up stays quick)
         self._warn_if_fallback_font()
+
+    def _start_daily_backup(self) -> None:
+        """Once a day, in the background: today's automatic backup of the data (the newest seven are kept)."""
+        if not self._closing_for_good:
+            threading.Thread(target=self._daily_backup_worker, name="daily-backup", daemon=True).start()
+
+    def _daily_backup_worker(self) -> None:
+        try:
+            made = make_daily_backup(DB_NAME, BACKUPS_DIR)
+            if made is not None:
+                logger.info("Automatic backup saved: %s", made.name)
+        except DatabaseDamagedError as exc:
+            logger.error("Today's automatic backup did not pass the data check: %s", exc)
+            self.task_queue.put({
+                "status": "error",
+                "message": "Vyaprix found a problem in your data while making today's automatic backup, so that backup was not "
+                           "kept.\n\nPlease save a backup copy of your data now (Settings, then Save a Backup Copy), then close "
+                           "Vyaprix and open it again: it will check your data and offer to restore the latest good backup."})
+        except Exception:
+            logger.warning("Could not make today's automatic backup", exc_info=True)
+
+    def _tell_start_notices(self) -> None:
+        """Once the window is up (and later, every half hour): what went wrong and was put right on its own, in plain words --
+        a damaged settings file that was restored, a data folder that had to be replaced."""
+        for notice in take_notices():
+            Messagebox.show_warning("Please note", notice, parent=self)
+
+    def bring_to_front(self) -> None:
+        """Vyaprix was opened a second time: this window comes forward instead (restored if it was minimised). A box that is
+        waiting for an answer comes forward in its place, because that is what has to be dealt with first."""
+        if self._closing_for_good or not self._handed_over:
+            return                                  # still opening: the window comes to the front by itself in a moment
+        target = QApplication.activeModalWidget() or self
+        if target.isMinimized():
+            target.setWindowState(target.windowState() & ~Qt.WindowState.WindowMinimized)
+        target.show()
+        target.raise_()
+        target.activateWindow()
 
     def _close_splash(self, fade: bool = False) -> None:
         """Removes the opening screen: it fades away (fade=True) or is closed at once."""
@@ -17596,8 +18475,8 @@ class InvoiceApp(QMainWindow):
             path, info = make_statement(self.db_manager, request["client"], request["start"], request["end"])
             q.put({"status": "success", "kind": "statement", "path": path, "invoice_data": info})
         except Exception as exc:
-            logger.error("Statement failed (%s): %s", request.get("client"), exc, exc_info=True)
-            q.put({"status": "error", "message": f"The statement could not be made.\n\n{exc}"})
+            logger.error("Statement failed", exc_info=True)           # (a customer's name stays out of the log file)
+            q.put({"status": "error", "message": f"The statement could not be made.\n\n{_friendly_any(exc)}"})
 
     def open_quotation_pdf(self, number: str) -> None:
         """View / Print on the Quotations page: makes the quotation's PDF in the background and shows it."""
@@ -17611,7 +18490,7 @@ class InvoiceApp(QMainWindow):
             q.put({"status": "success", "kind": "quotation", "path": path, "invoice_data": info})
         except Exception as exc:
             logger.error("Quotation PDF failed (%s): %s", number, exc, exc_info=True)
-            q.put({"status": "error", "message": f"The quotation could not be made.\n\n{exc}"})
+            q.put({"status": "error", "message": f"The quotation could not be made.\n\n{_friendly_any(exc)}"})
 
     def open_sales_report_pdf(self, period: ReportPeriod) -> None:
         """View / Print on the Reports page: makes the PDF of the sales and GST report in the background and shows it."""
@@ -17625,7 +18504,7 @@ class InvoiceApp(QMainWindow):
             q.put({"status": "success", "kind": "report", "path": path, "invoice_data": info})
         except Exception as exc:
             logger.error("Sales report failed (%s): %s", report_period_key(period), exc, exc_info=True)
-            q.put({"status": "error", "message": f"The report could not be made.\n\n{exc}"})
+            q.put({"status": "error", "message": f"The report could not be made.\n\n{_friendly_any(exc)}"})
 
     def make_invoice_from_quotation(self, number: str) -> None:
         """Make Invoice on the Quotations page: turns the quotation into an invoice and opens that invoice, so it can be
@@ -17674,6 +18553,7 @@ class InvoiceApp(QMainWindow):
 
     def _recurring_tick(self) -> None:
         try:
+            self._tell_start_notices()
             self.make_recurring_invoices()
         finally:
             if not self._closing_for_good:
@@ -17759,18 +18639,13 @@ class InvoiceApp(QMainWindow):
         self._splash_timer.stop()
         self.memory.stop()
         self._close_splash()
+        self.db_manager.checkpoint()
         super().closeEvent(event)
 
 
 # =============================================================================
 #  17. START-UP, SHUTDOWN & ENTRY POINT
 # =============================================================================
-def startup_background_task(app_instance):
-    """Put whatever heavy lifting you need at start-up here. It runs in a thread, so it never freezes the splash screen
-    or the GUI. If it needs to update the GUI it MUST go through the app's task_queue, never touch a widget itself."""
-    logger.info("Background thread started successfully.")
-
-
 def _orderly_shutdown(app: QApplication) -> None:
     """Closes and deletes every window in order, then flushes the pending deletions, BEFORE the interpreter exits.
     PySide6 can crash while it destroys widgets at interpreter shutdown that are only kept alive by a Python slot
@@ -17798,6 +18673,46 @@ def _log_unhandled_exception(exc_type, exc_value, exc_tb) -> None:
         logger.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))   # file + console (stream handler)
     except Exception:
         sys.__excepthook__(exc_type, exc_value, exc_tb)
+    _tell_unexpected_error()
+
+
+_ERROR_NOTICE_GAP_SECONDS: float = 60.0
+_error_notice_state = {"last": -1e9, "open": False}
+
+
+def _tell_unexpected_error() -> None:
+    """After an unexpected error was written to the log: tells the person, in plain words, that something did not work
+    out, instead of leaving them wondering why a click did nothing. At most one notice a minute and never from inside the
+    failing code itself (it is shown from the event loop), so a problem that repeats cannot bury the screen in boxes."""
+    try:
+        state = _error_notice_state
+        now = time.monotonic()
+        if state["open"] or now - state["last"] < _ERROR_NOTICE_GAP_SECONDS:
+            return
+        if QApplication.instance() is None:
+            return
+        state["last"] = now
+        QTimer.singleShot(0, _show_unexpected_error_box)
+    except Exception:
+        pass
+
+
+def _show_unexpected_error_box() -> None:
+    state = _error_notice_state
+    if state["open"]:
+        return
+    state["open"] = True
+    try:
+        _close_splash_windows()
+        QMessageBox.warning(
+            None, "Something went wrong",
+            "Vyaprix ran into an unexpected problem, so what you were doing may not have finished.\n\n"
+            "Please check it and try again. If this keeps happening, please send us this file so we can look into it:\n"
+            f"{LOG_FILE}")
+    except Exception:
+        logger.warning("Could not show the error notice", exc_info=True)
+    finally:
+        state["open"] = False
 
 
 def _log_unhandled_thread_exception(args) -> None:
@@ -17843,21 +18758,290 @@ def configure_high_dpi() -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "windows:dpiawareness=2")
 
 
+def _instance_name() -> str:
+    """The name the running Vyaprix of this Windows user listens on. It holds the user's name, so two people who are
+    signed in on the same computer at the same time each get their own Vyaprix."""
+    user = os.environ.get("USERNAME") or os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+    return "EllowLabs.Vyaprix." + re.sub(r"[^A-Za-z0-9_.-]", "_", user)[:60]
+
+
+class SingleInstanceGuard(QObject):
+    """Makes sure only one Vyaprix is open per Windows user. Opening it a second time brings the first window to the front
+    instead of starting a second copy (two copies of the program working in the same data folder at the same time is how
+    duplicate recurring invoices and "database is locked" messages happen).
+
+    The first Vyaprix listens on a local pipe/socket that exists only while it runs, so there is no lock file that could be
+    left behind by a crash: the system removes the pipe when the process ends, however it ended."""
+
+    activateRequested = Signal()
+
+    def __init__(self, name: Optional[str] = None, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._name = name or _instance_name()
+        self._server: Optional[QLocalServer] = None
+        self.other_answered: bool = False          # the Vyaprix that is already open was asked to come forward and replied
+
+    def acquire(self) -> bool:
+        """True: this is the only Vyaprix, carry on. False: another one is open (and has been asked to come to the front)."""
+        if self._ask_running_instance():
+            return False
+        QLocalServer.removeServer(self._name)       # (a socket file left by a crash on Linux/macOS; Windows has nothing to remove)
+        server = QLocalServer(self)
+        server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)     # only this Windows user may talk to it
+        if not server.listen(self._name):
+            if self._ask_running_instance():        # two copies were started at the very same moment: the other won
+                return False
+            logger.warning("Could not watch for a second copy of Vyaprix: %s", server.errorString())
+            return True                             # never refuse to start just because this check could not be set up
+        server.newConnection.connect(self._on_new_connection)
+        self._server = server
+        return True
+
+    def _ask_running_instance(self) -> bool:
+        """True if a Vyaprix is already listening. It is told to come to the front (the first window may be waiting behind
+        other programs); `other_answered` says whether it replied."""
+        socket = QLocalSocket()
+        socket.connectToServer(self._name)
+        if not socket.waitForConnected(500):
+            return False
+        pid = 0
+        if socket.waitForReadyRead(1500):
+            parts = bytes(socket.readAll().data()).decode("ascii", "ignore").split()
+            if len(parts) == 2 and parts[0] == "VYAPRIX" and parts[1].isdigit():
+                pid = int(parts[1])
+                self.other_answered = True
+        if pid:
+            _allow_foreground_for(pid)              # Windows only lets a program take the front if it has been allowed to
+            socket.write(b"show\n")
+            socket.waitForBytesWritten(1000)
+        socket.disconnectFromServer()
+        return True
+
+    def _on_new_connection(self) -> None:
+        server = self._server
+        while server is not None and (client := server.nextPendingConnection()) is not None:
+            client.setParent(self)
+            client.disconnected.connect(client.deleteLater)
+            client.readyRead.connect(self._on_message)
+            client.write(f"VYAPRIX {os.getpid()}\n".encode("ascii"))
+            client.flush()
+
+    def _on_message(self) -> None:
+        client = self.sender()
+        if isinstance(client, QLocalSocket) and b"show" in bytes(client.readAll().data()):
+            self.activateRequested.emit()
+
+    def release(self) -> None:
+        """Stops listening (when Vyaprix is closing)."""
+        server, self._server = self._server, None
+        if server is not None:
+            server.close()
+
+
+def _allow_foreground_for(pid: int) -> None:
+    """Windows: lets the process `pid` (the Vyaprix that is already open) come to the front on behalf of this one, which the
+    user has just started and so is allowed to. Silently does nothing elsewhere."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
+    except Exception:
+        logger.debug("Could not allow the first Vyaprix to come to the front", exc_info=True)
+
+
+_CRASH_LOG_HANDLE: Any = None
+
+
+def _enable_crash_log() -> None:
+    """If Python or Qt ever stops the whole program in a way no `except` can catch (a hard crash), the faulthandler writes
+    where it happened to logs/crash.log at that moment: without it a windowed program just vanishes without a trace."""
+    global _CRASH_LOG_HANDLE
+    try:
+        import faulthandler
+        crash_log = LOGS_DIR / "crash.log"
+        too_big = _path_exists(crash_log) and crash_log.stat().st_size > 512 * 1024
+        _CRASH_LOG_HANDLE = open(crash_log, "w" if too_big else "a", encoding="utf-8")
+        faulthandler.enable(file=_CRASH_LOG_HANDLE, all_threads=True)
+    except Exception:
+        logger.warning("Could not set up the crash log", exc_info=True)
+
+
+def _private_state_dir() -> Optional[Path]:
+    """A folder of the signed-in user's own (never shared with the other Windows accounts) for small bookkeeping files, or
+    None when there is no such folder."""
+    folder = _private_data_root() / "EllowDigital" / "Vyaprix"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+    except OSError:
+        return None
+
+
+def _start_session_marker() -> bool:
+    """Leaves a small marker for as long as this session lasts and says whether the session before it ended without
+    Vyaprix closing properly (a power cut, the process ended from Task Manager, a crash)."""
+    folder = _private_state_dir()
+    if folder is None:
+        return False
+    marker = folder / "session.running"
+    ended_badly = _path_exists(marker)
+    try:
+        marker.write_text(f"{os.getpid()}\n{datetime.datetime.now().isoformat()}\n", encoding="utf-8")
+    except OSError as exc:
+        logger.debug("Could not write the session marker: %s", exc)
+    return ended_badly
+
+
+def _end_session_marker() -> None:
+    folder = _private_state_dir()
+    if folder is not None:
+        try:
+            (folder / "session.running").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+#: True when the previous session did not end properly (a power cut, a crash, the process ended from Task Manager). It is
+#: written to the log so the cause can be looked into. The data file is checked every time Vyaprix opens, whatever happened before.
+PREVIOUS_SESSION_ENDED_BADLY: bool = False
+
+
+def _remove_leftover_temp_files(max_age_seconds: float = 3600.0) -> int:
+    """Removes the half-written temporary files (*.part, *.tmp) that a power cut or a crash can leave behind while a file is
+    being saved. Only files untouched for an hour go: one that is being written right now, by this or another copy, stays.
+    Returns how many were removed."""
+    now = time.time()
+    removed = 0
+    for folder in (DATA_DIR, BACKUPS_DIR, INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, REPORTS_DIR):
+        for pattern in ("*.part", "*.tmp"):
+            try:
+                candidates = list(folder.glob(pattern))
+            except OSError:
+                continue
+            for leftover in candidates:
+                try:
+                    if leftover.is_file() and now - leftover.stat().st_mtime > max_age_seconds:
+                        leftover.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+    if removed:
+        logger.info("Removed %d leftover temporary file(s) from an earlier session that was cut short", removed)
+    return removed
+
+
+def _offer_database_recovery(detail: str) -> bool:
+    """The data file failed its check. Nothing is deleted or replaced unless the person agrees: they may restore the newest
+    good backup Vyaprix made (the damaged file is kept aside, not deleted), choose a backup file of their own, or close
+    Vyaprix. True when a backup was restored and Vyaprix can go on."""
+    logger.error("The data file did not pass its check: %s", detail)
+    newest = next((p for p in find_backup_files() if validate_import_database(p) is None), None)
+    box = QMessageBox(QMessageBox.Icon.Warning, "Your data needs attention",
+                      "Vyaprix found a problem in its data file, so it has not opened it. Nothing has been changed or deleted.")
+    restore_button = None
+    if newest is not None:
+        when = datetime.datetime.fromtimestamp(newest.stat().st_mtime).strftime("%d %B %Y, %I:%M %p")
+        box.setInformativeText(
+            f"The newest good backup was saved on {when} and holds {count_invoices_in(newest):,} invoices.\n\n"
+            "If you restore it, the damaged file is kept in the \"damaged\" folder inside the Vyaprix data folder, so nothing is "
+            "lost. Anything you saved after that time will not be in the backup.")
+        restore_button = box.addButton("Restore That Backup", QMessageBox.ButtonRole.AcceptRole)
+    else:
+        box.setInformativeText("Vyaprix did not find a backup of its own. If you saved a backup copy yourself, you can choose it.")
+    choose_button = box.addButton("Choose a Backup File...", QMessageBox.ButtonRole.ActionRole)
+    close_button = box.addButton("Close Vyaprix", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(close_button)
+    while True:
+        box.exec()
+        clicked = box.clickedButton()
+        if restore_button is not None and clicked is restore_button and newest is not None:
+            source = newest
+        elif clicked is choose_button:
+            chosen, _ = QFileDialog.getOpenFileName(None, "Choose a Backup to Restore", str(documents_dir()),
+                                                    "Vyaprix backup (*.db);;All Files (*)")
+            if not chosen:
+                continue
+            source = Path(chosen)
+        else:
+            return False
+        try:
+            kept = restore_over_damaged_database(source)
+        except Exception as exc:
+            QMessageBox.critical(None, "Restore failed",
+                                 f"That backup could not be restored.\n\n{_friendly_any(exc)}\n\n"
+                                 "Your data has not been changed.")
+            continue
+        QMessageBox.information(None, "Backup restored",
+                                f"Your backup was restored.\n\nThe damaged file was kept as:\n{kept}")
+        return True
+
+
+def _database_is_ready() -> bool:
+    """Looks at the data file before the window opens. False when Vyaprix must not go on; the reason has been shown."""
+    health = diagnose_database(DB_NAME)
+    logger.info("Data check: %s", health.state)
+    if health.state in ("new", "ok"):
+        return True
+    if health.state == "too_new":
+        QMessageBox.critical(None, "Vyaprix needs an update",
+                             "Your data was saved by a newer version of Vyaprix than the one you are using.\n\n"
+                             "To protect it, this version has not opened it. Please install the latest version of Vyaprix.\n\n"
+                             "Your data has not been changed.")
+        return False
+    if health.state == "unreadable":
+        logger.error("The data file cannot be opened: %s", health.detail)
+        QMessageBox.critical(None, "Vyaprix could not open your data",
+                             f"Vyaprix could not open its data file:\n{DB_NAME}\n\n"
+                             "Another program may be using it, or Windows may not allow your account to open it. Please close "
+                             "other programs that might be using it, then open Vyaprix again.\n\n"
+                             "Your data has not been changed.")
+        return False
+    return _offer_database_recovery(health.detail)
+
+
 def main() -> int:
+    global PREVIOUS_SESSION_ENDED_BADLY
     app = None
+    guard: Optional[SingleInstanceGuard] = None
+    started = False
     try:
         if QApplication.instance() is None:
             configure_high_dpi()
         app = QApplication.instance() or QApplication(sys.argv)
         app.setApplicationName(APP_NAME)
-        tune_caches()
         sys.excepthook = _log_unhandled_exception
         threading.excepthook = _log_unhandled_thread_exception
-        window = InvoiceApp()
+        _enable_crash_log()
 
-        # Start the background task as a daemon thread before the event loop runs. The event loop stays on the main thread.
-        bg_thread = threading.Thread(target=startup_background_task, args=(window,), daemon=True)  # daemon: dies with the app
-        bg_thread.start()
+        # Something that makes it pointless to go on (no folder to keep the data in, a settings file that cannot be opened)
+        # is said in plain words, once, and nothing is changed.
+        fatal = next((text for kind, text in STARTUP_PROBLEMS if kind == "fatal"), None)
+        if fatal is not None:
+            QMessageBox.critical(None, "Vyaprix could not start", fatal)
+            return 1
+
+        guard = SingleInstanceGuard(parent=app)
+        if not guard.acquire():
+            if not guard.other_answered:
+                QMessageBox.information(
+                    None, "Vyaprix is already open",
+                    "Vyaprix is already open on this computer, but it did not answer just now.\n\n"
+                    "Please switch to it using the taskbar. If it is busy, give it a moment.")
+            return 0
+
+        tune_caches()
+        PREVIOUS_SESSION_ENDED_BADLY = _start_session_marker()
+        started = True
+        if PREVIOUS_SESSION_ENDED_BADLY:
+            logger.warning("The previous session did not end normally (power cut, crash or the process was ended); "
+                           "the data file is checked as it opens, as on every start")
+        _remove_leftover_temp_files()
+        if not _database_is_ready():
+            return 1
+
+        window = InvoiceApp()
+        guard.activateRequested.connect(window.bring_to_front)
 
         exit_code = app.exec()
         del window
@@ -17875,8 +19059,12 @@ def main() -> int:
             pass
         raise
     finally:
+        if guard is not None:
+            guard.release()
         if app is not None:
             _orderly_shutdown(app)
+        if started:
+            _end_session_marker()               # reached only when Vyaprix is closing properly: a crash leaves the marker
 
 
 if __name__ == "__main__":
