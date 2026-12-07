@@ -13722,6 +13722,7 @@ class ListMenu(QObject):
             menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         else:
             menu = QMenu(self.combo)
+            menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)       # a new menu every time: free it when it closes
         db = database_of(self.combo)
         if db is None:
             return menu
@@ -13787,6 +13788,7 @@ class ChoiceField(QWidget):
     def build_menu(self) -> QMenu:
         """What the button offers: the names in the person's order, then 'Manage ...' (read by the tests too)."""
         menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)           # a new menu every time: free it when it closes
         names = self.names()
         for name in names:
             label = f"{name}%" if self.kind == KIND_GST else name
@@ -13848,6 +13850,7 @@ class SavedTextMenu(QObject):
 
     def build_menu(self) -> QMenu:
         menu = QMenu(self.button)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)           # a new menu every time: free it when it closes
         entries = saved_texts(self.kind)
         for entry in entries:
             action = menu.addAction(entry.name)

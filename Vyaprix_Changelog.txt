@@ -1,869 +1,320 @@
 ====================================================================================================
-VYAPRIX - COMPLETE CHANGELOG
-The record of every version and build of Vyaprix, newest first.
+VYAPRIX - CHANGELOG
 ====================================================================================================
+  Latest version : v2.6
+  Latest build   : 2.6.146
+  Released on    : 7 December 2026
 
-  Latest version : v2.5
-  Latest build   : 2.5.134
-  Released on    : 5 December 2026
-
-
-HOW TO READ THIS FILE
-----------------------------------------------------------------------------------------------------
-  - Versions are listed newest first. Changes that carry a build number are listed newest first too.
-  - A build number looks like 2.5.134. The first part is the version (here v2.5). The last part
-    counts every change made to Vyaprix since version v1.5 (build 1.5.2), so every change adds one
-    to it and it never goes back.
-  - A version carries the date its newest build was handed over.
-  - Changes are written in plain words, exactly as they were recorded for each version.
-
+  A build number such as 2.6.146 is the version (v2.6) plus a running count of every change made
+  since v1.5 (build 1.5.2). Each change adds one; the count never goes back. Newest first.
 
 VERSIONS AT A GLANCE
+  v2.6 7 December 2026  2.6.146  12 changes   Multi Manager: your own lists
+  v2.5 5 December 2026  2.5.134  52 changes   Reminders, statements, quotations, recurring, reports
+  v2.4 23 November 2026 2.4.82   46 changes   Friendlier: payments, settings, plain words
+  v2.3 12 November 2026 2.3.36   12 changes   One GST line, A4 invoices, every screen
+  v2.2 10 November 2026 2.2.24    3 changes   Four invoice templates
+  v2.1 9 November 2026  2.1.21   14 changes   Quantity, unit, rate, GST, HSN / SAC
+  v2.0 6 November 2026  2.0.7     7 changes   The whole app rebuilt
+  v1.5 22 October 2026  1.5.2                 Starting point of this record (Tkinter build)
 ----------------------------------------------------------------------------------------------------
-  v2.5  -  newest build 2.5.134  -  5 December 2026  -  52 changes
-        Payment reminders, customer statements, quotations, recurring invoices and a sales and GST report
-  v2.4  -  newest build 2.4.82  -  23 November 2026  -  46 changes
-        A friendlier Vyaprix: correct amounts, easier payments and plain wording
-  v2.3  -  newest build 2.3.36  -  12 November 2026  -  12 changes
-        One GST line, professional A4 invoices, sharp and responsive on every screen
-  v2.2  -  newest build 2.2.24  -  10 November 2026  -  3 changes
-        Invoice templates
-  v2.1  -  newest build 2.1.21  -  9 November 2026  -  14 changes
-        Professional invoicing
-  v2.0  -  newest build 2.0.7  -  6 November 2026  -  7 changes
-        Rebuilt for a sharper, faster app
-  v1.5  -  build 1.5.2  -  22 October 2026  -  the version that v2.0 was rebuilt from
-
-
-BUILDS HANDED OVER
+v2.6 | 7 December 2026 | newest build 2.6.146 | 12 changes
+Multi Manager: your own units, GST rates, payment terms, payment methods and saved texts
+  2.6.146  Screen-reader names for Multi Manager and four Recurring boxes; Help topic; Ctrl+N shown.
+  2.6.145  Menu fits its sixth entry: slimmer buttons in short windows; checked at nine sizes.
+  2.6.144  Lists are kept in your data file: backups and restores carry them; safe one-time upgrade.
+  2.6.143  Saved notes and Saved terms: reusable text added to the Notes or Terms box, never twice.
+  2.6.142  Payments already recorded never change when payment methods are renamed or removed.
+  2.6.141  Payment methods list: each sets what the Reference box asks for; add your own.
+  2.6.140  Payment terms list with days (0-365): a term sets the invoice due date; arrow button, F4.
+  2.6.139  GST rates list (0 to 100, two decimals) on item lines, the item window and the invoice.
+  2.6.138  Safe unit changes: a rename updates your items only; old invoices, payments keep theirs.
+  2.6.137  Your units are offered on invoice, quotation and recurring lines and on the Items page.
+  2.6.136  Units list: the 22 usual units plus those your items use; add your own (14 characters).
+  2.6.135  New Multi Manager page in the menu: six lists to add to, change, reorder, remove; Ctrl+N.
 ----------------------------------------------------------------------------------------------------
-  Build 2.5.134   5 December 2026    (latest)
-  Build 2.5.119   2 December 2026
-  Build 2.5.112   30 November 2026
-  Build 2.5.107   29 November 2026
-  Build 2.5.100   27 November 2026
-  Build 2.5.93   26 November 2026
-  Build 2.5.87   25 November 2026
-  Build 2.4.82   23 November 2026
-  Build 2.4.76   21 November 2026
-  Build 2.4.70   20 November 2026
-  Build 2.4.50   14 November 2026
-  Build 2.3.36   12 November 2026   (newest build of v2.3)
-  Build 2.2.24   10 November 2026   (newest build of v2.2)
-  Build 2.1.21   9 November 2026    (newest build of v2.1)
-  Build 2.0.7    6 November 2026    (newest build of v2.0)
-  Build 1.5.2    22 October 2026    (the starting point, v1.5)
-
-  For v2.0 to v2.3 the record keeps one date per version, the day its newest build was handed over;
-  the build numbers shown for them follow the counting rule above.
-
-
-====================================================================================================
-v2.5 - Payment reminders, customer statements, quotations, recurring invoices and a sales and GST report
-Released 5 December 2026  |  newest build 2.5.134  |  52 changes
-====================================================================================================
-
-BUILDS 2.5.120 TO 2.5.134 - 5 December 2026
-
-  2.5.134  Every box, list, picker and button in Vyaprix now has a name that a screen reader such as
-           Narrator can read out, for example "Search items", "Quantity", "Show quotations by
-           status" and "Month", including the buttons that show only a symbol, and each caption is
-           tied to its box so the two are read together. Nothing looks different.
-
-  2.5.133  The window that shows the progress of printing, saving, exporting and deleting many
-           invoices at once has been redesigned to be compact and clear. One sentence says what
-           Vyaprix is doing, a progress bar shows the percentage, how many are done (for example 12
-           of 40) and about how much time is left, and when it ends one coloured sentence says how
-           it went. "Show details" appears only when something went wrong and opens the list of what
-           happened. "Cancel" stops after the invoice being worked on and says how many were done.
-           The window never freezes while it works, and it sizes itself to its text, so nothing is
-           cut off and no empty space is left at any window size.
-
-  2.5.132  Restoring a backup from Settings is checked before anything is touched. A file that is
-           not a Vyaprix backup, that is damaged, that holds extra program parts a Vyaprix backup
-           never has, or that was made by a newer Vyaprix is refused with a plain reason. Before the
-           restore, a safety copy of your current data is saved in the Vyaprix data folder (named
-           Vyaprix-pre-import-backup with the date and time, never over an earlier copy), and if the
-           restore fails half way the current data is put back.
-
-  2.5.131  Sharing and reminders by e-mail are safer. The Share window now checks the e-mail address
-           before it opens your e-mail program and asks you to correct one that is not valid. The
-           address, the subject and the message are handed to your e-mail program in a way that
-           stops a stray ? or & in a customer's name, address or note from adding a recipient or
-           cutting the message short, in the Share window and in the payment reminders.
-
-  2.5.130  Problems are now explained in plain words everywhere. A full disk, a file that is open in
-           another program, a folder that Windows does not allow, a data file that another program
-           is using, a write-protected disk, a name or number that is already used and a file name
-           that is too long each say what happened and what to do next, instead of technical text
-           such as "UNIQUE constraint failed". If something unexpected does go wrong, one box says
-           "Something went wrong" and names the log file to send us; it appears at most once a
-           minute, so a problem that repeats cannot fill the screen with boxes. The technical
-           details go only to the log file, and a failed customer statement no longer writes the
-           customer's name into it.
-
-  2.5.129  Spreadsheets saved from Vyaprix are safe to open in Excel. A name, address or note that
-           starts with =, +, - or @, which Excel could treat as a formula, is saved as plain text so
-           it can never run. Amounts, dates, phone numbers such as +91 98765 43210 and negative
-           amounts stay exactly as they were. This covers every spreadsheet Vyaprix saves: the ones
-           from the Invoices page and the ones from the Reports page.
-
-  2.5.128  Files are now saved safely. Invoices, quotations, statements and reports (PDF),
-           spreadsheets, backup copies, the logo and signature pictures and the settings are first
-           written under a temporary name and put in place only when they are complete, so a full
-           disk, a power cut or a file that is open in another program can no longer leave a
-           half-written file or destroy the older version. File names made from an invoice,
-           quotation or report number are cleaned so that Windows always accepts them: forbidden
-           characters, dots and spaces at the end and names such as CON or NUL are handled, and a
-           very long number is shortened.
-
-  2.5.127  Vyaprix starts more carefully. It keeps using the shared data folder it has always used.
-           If Windows does not let it use that folder and there is no data in it yet, it uses your
-           own folder instead and tells you so. If that folder already holds your data but Windows
-           does not let Vyaprix save there, Vyaprix stops with a message that says what to fix,
-           instead of quietly starting with a second, empty set of data. A folder or the log file
-           that cannot be made no longer stops Vyaprix from opening; it is noted in the log.
-
-  2.5.126  Your settings are protected in the same way. Vyaprix keeps a second copy of the settings
-           that were last saved correctly. If the settings file is ever damaged, Vyaprix keeps the
-           damaged file aside (the newest three are kept), puts the last good settings back, or
-           starts with the standard settings when there are none, and tells you in plain words what
-           happened and that your invoices are not affected. A single setting that holds the wrong
-           kind of value goes back to its standard value without touching the others, and settings
-           are saved so that a power cut cannot leave half a file.
-
-  2.5.125  If Vyaprix ends without closing properly (a power cut, a crash, or End Task in Task
-           Manager), the next start notes it in the log file and clears away half-written temporary
-           files that are more than an hour old. If Vyaprix ever stops in a way that it cannot
-           report itself, a small file called crash.log in the logs folder now records where it
-           happened. When you close Vyaprix normally it stops its timers, finishes writing
-           everything into the data file and closes every window in order, so the data folder is
-           left with one tidy data file.
-
-  2.5.124  Only one Vyaprix opens at a time on a Windows account. Opening it again, from the Start
-           menu, a shortcut or the taskbar, brings the window that is already open to the front,
-           restores it if it was minimised, and does not start a second copy that could save to the
-           same data at the same moment. If a question is waiting for your answer in the open copy,
-           that box comes forward instead. If the open copy is too busy to answer, a short message
-           says so.
-
-  2.5.123  Two mistakes that could change your figures are fixed. In one situation, when the last
-           payment in your data was deleted, the next start could bring back payments from the old
-           "amount paid" figures of invoices made by early builds; that now happens only once, when
-           old data is first opened by this build, so a payment you deleted stays deleted. And a
-           recurring invoice could be made twice when two copies of Vyaprix, for example on two
-           Windows accounts of the same computer, looked at it at the same moment. Vyaprix now
-           checks again inside the same save, so each date is made once, and all the invoices of one
-           recurring invoice are made together or not at all.
-
-  2.5.122  Saving is now all or nothing. An invoice, a payment, a client, an item, a quotation or a
-           recurring invoice is saved completely or not at all, so a power cut, a full disk or
-           another copy of Vyaprix saving at the same moment can no longer leave something half
-           saved. A save that has to wait for another copy waits up to ten seconds before it says
-           that the data is busy. When an invoice, quotation or recurring invoice number, a client
-           name or an item name is already taken, Vyaprix now says so in plain words, for example
-           "That invoice number is already used by another invoice. Please choose a different
-           number.", instead of showing technical text. The next invoice, quotation and recurring
-           invoice number is found without reading the whole list, which keeps a new invoice quick
-           to start even with very many invoices.
-
-  2.5.121  Vyaprix now makes a safety copy of your data by itself once a day, quietly in the
-           background a few seconds after it opens, and keeps the newest seven. Each copy is checked
-           as it is made. A day is skipped when the disk is nearly full, and if your data itself
-           fails the check you are told at once and asked to save a backup copy and open Vyaprix
-           again. A copy is also made before an older data file is brought up to date, which happens
-           once for the data you already have. These copies are in the "backups" folder inside the
-           Vyaprix data folder, and they are the ones offered when your data needs to be restored.
-
-  2.5.120  Vyaprix now checks its data file every time it opens, before it shows a single invoice.
-           When the file is fine, nothing changes. When it is damaged, Vyaprix does not open it and
-           does not change or delete anything: a message offers to put back the newest good backup
-           that Vyaprix made by itself (it says when that backup was saved and how many invoices it
-           holds) or a backup file that you choose, and the damaged file is kept in a "damaged"
-           folder inside the Vyaprix data folder instead of being thrown away. If the data was saved
-           by a newer Vyaprix, the message says so and asks you to install the latest version, and
-           if another program is holding the file open it says that; in both cases your data is left
-           exactly as it was.
-
-BUILDS 2.5.113 TO 2.5.119 - 2 December 2026
-
-  2.5.119  Everything on the Reports page follows the period you choose: the four boxes, the three
-           lists, View / Print and Save as Spreadsheet. The PDF and the spreadsheet name the week,
-           month or year ("23 Nov 2026 to 29 Nov 2026", "November 2026", "Financial Year 2026-27" or
-           "Calendar Year 2026"), the files are named after it (for example "Sales and GST Report-FY
-           2026-27.pdf"), and the Share message names it in the same way. A long list carries on
-           over more pages, as before. The page still fits the smallest window Vyaprix can be
-           resized to: the note under the number of invoices uses fewer words in a narrow box ("in
-           FY 2026-27" for "in Financial Year 2026-27") and nothing moves when you switch between
-           Week, Month and Year. The Help topic is now "See your sales and GST for a week, month or
-           year", and the line under the page title and the hint in the menu say "any week, month or
-           year".
-
-  2.5.118  Year: choose "Financial year" (1 April to 31 March, shown as Financial Year 2026-27) or
-           "Calendar year" (1 January to 31 December, shown as Calendar Year 2026) and then pick the
-           year from the list, which runs from the year of your oldest invoice up to this year (or
-           the year of your newest invoice, if that is later). Changing from one kind to the other
-           keeps the year that begins at the same time, so Financial Year 2026-27 becomes Calendar
-           Year 2026 and the other way round. An invoice belongs to the year of its invoice date,
-           and a year with no invoices, or only free ones, says so in words.
-
-  2.5.117  Week: pick any day in the date box and the report is for the whole week that day is in,
-           Monday to Sunday. A line above the lists says which days it covers, for example "Period:
-           23 Nov 2026 to 29 Nov 2026", and the note under the number of invoices says "in the week
-           of 23 Nov 2026". An invoice belongs to the week of its invoice date. A week without
-           invoices says so in words instead of showing a page of zeros.
-
-  2.5.116  The Reports page can now show a week or a year as well as a month. Three buttons, Week,
-           Month and Year, sit above the four boxes (the page still opens on Month). Pressing
-           another button shows the week, month or year that holds the day you were looking at. The
-           two arrows move one week, one month or one year at a time and stop at the oldest one that
-           has an invoice and at the newest (or the current one, if that is later). The two buttons
-           on the right change with the choice: Last Week and This Week, Last Month and This Month,
-           or Last Year and This Year. The page remembers what you chose while Vyaprix stays open.
-
-  2.5.115  The little calendar that opens from a date field (for example the invoice date, the due
-           date, the payment date and the dates on the Reports page) showed "..." instead of some
-           weekday names and dates, so days looked missing or out of line. The look of Vyaprix puts
-           a little space around the text of every list, and that space was also being added inside
-           the calendar, whose cells are only just wide enough for their text, so the text no longer
-           fitted and was shortened. The calendar now keeps its own spacing: all seven weekday names
-           and every date show whole, in every month (the days of the month before and after
-           included), in all eight looks of Vyaprix and in every date field of the program, and the
-           day you pick stays clearly marked.
-
-  2.5.114  A number written with a hyphen, such as Twenty-Two or Forty-Four, is no longer split
-           between two rows of the words line: it moves to the next row whole. One paisa now reads
-           "One Paisa" instead of "One Paise" (amounts such as "Fifty Paise" and "Two Paise" were
-           already right). The wording is the same on the screen, on printed invoices and on
-           quotations.
-
-  2.5.113  The line under the totals that spells the amount out in words was cut short for some
-           amounts on the invoice, quotation and recurring invoice forms: 22 rupees showed as
-           "Rupees Twenty-" and 244 rupees as "Rupees Two". The words were right, but the line was
-           given room for only one or two rows of text while the sentence needed more, so the rest
-           was hidden. The line now always has as much room as its words need, so "Rupees Twenty-Two
-           Only", "Rupees Two Hundred Forty-Four Only" and "Rupees One Thousand Two Hundred Fifty
-           Only" show whole at every window size, with or without GST, from one rupee to amounts in
-           the crores. Printed invoices and quotations always had the full words.
-
-BUILDS 2.5.108 TO 2.5.112 - 30 November 2026
-
-  2.5.112  The menu has one more entry, Reports. To keep every entry in view in a window that is not
-           very tall, the menu buttons are a little slimmer there and the menu switches to its slim
-           header slightly earlier. The four boxes on the Reports page use a smaller type when an
-           amount would not fit, so even an amount in the crores is never cut off. Help has a new
-           topic, "See your sales and GST for a month", with a button that opens the Reports page,
-           and the shortcut list shows the new keys: Ctrl+P (View or Print the Report) and Ctrl+E
-           (Save the Report as a Spreadsheet).
-
-  2.5.111  "Save as Spreadsheet" (or Ctrl+E) saves the month as a file that opens in Excel, to give
-           to your accountant: a few lines about the report, the summary, the GST by rate, the HSN /
-           SAC summary and every invoice with its customer's GSTIN. Amounts are plain numbers with
-           two places, so a spreadsheet can add them up, dates are written year-month-day, and every
-           name and symbol, including the rupee sign, shows correctly. The file name already says
-           the month, and the save window opens in the folder you used last.
-
-  2.5.110  "View / Print" (or Ctrl+P) makes the month's report as a PDF on a landscape A4 page, in
-           your own letterhead, logo and invoice look. It shows the month, the four headline
-           figures, the GST by rate, the HSN / SAC summary and every invoice with its CGST, SGST and
-           IGST; a long list carries on over more pages with its headings repeated and "Page x of y"
-           at the bottom. It opens in the same window as an invoice, so you can print it, save a
-           copy or share it by WhatsApp or email in report wording ("Please find attached the sales
-           and GST report ... for January 2026"). Reports are kept in their own "reports" folder
-           next to your invoices.
-
-  2.5.109  The Reports page always agrees with your invoices to the paisa. Every figure comes from
-           the same sums that print on each invoice, so an invoice counts for exactly its own
-           taxable value, CGST, SGST, IGST, round off and total, and the three lists add up to the
-           same totals. An invoice belongs to the month of its invoice date. Invoices with a
-           different GST rate on each item, an overall discount, IGST, no GST at all or a rounded
-           total are all handled. In the HSN / SAC list an invoice's overall discount and GST are
-           shared out over its lines in proportion to what each line is worth, and every HSN / SAC
-           code is shown with its unit, its GST rate and the quantity sold.
-
-  2.5.108  A new "Reports" entry in the menu opens the Reports page, which shows your sales and GST
-           for one month. Pick the month with the two arrows or the Month and Year lists, or press
-           This Month or Last Month; the arrows stop at the first month that has an invoice and at
-           the newest month. Four boxes at the top show how many invoices you made, your sales (what
-           you billed before GST, after discounts), the GST you charged and the total you billed.
-           Below them the same month is shown three ways: By GST Rate, By HSN / SAC and Invoices,
-           each with a bold Total line. Free invoices are not counted, and a line under the lists
-           says how many there were. A month with no invoices says so in words instead of showing a
-           page of zeros. Double-click an invoice in the Invoices list to open it.
-
-BUILDS 2.5.101 TO 2.5.107 - 29 November 2026
-
-  2.5.107  Recurring invoices are kept completely apart from invoices until one is made: they never
-           appear on the Invoices page, in its totals, in the overdue list or reminders, in a
-           customer statement or in the spreadsheet saved from the Invoices page. A backup made
-           before this version restores without losing anything, and the Recurring Invoices page
-           simply starts empty. Help has a new topic, "Make invoices that repeat by themselves", and
-           the shortcut list shows the new keys: Ctrl+Shift+R on the Invoices page, and New
-           Recurring Invoice and Search on the Recurring Invoices page.
-
-  2.5.106  "Pause" holds a recurring invoice and "Resume" starts it again; the dates that passed
-           while it was paused are not made later. "Skip Next" leaves out the next invoice: nothing
-           is made for that date and the schedule carries on with the one after it. The same choices
-           are in the right-click menu. A recurring invoice that has made all its invoices, or has
-           passed its last date, shows as Finished, and changing it makes it active again if there
-           is more to make. When you change one, the date shown is that of its next invoice: leave
-           it and "Repeats" alone and the schedule carries on exactly as it was (a schedule that
-           starts on the 31st lands on the last day of a short month and goes back to the 31st),
-           change either and it starts again from the date shown. Deleting a recurring invoice only
-           stops it; the invoices it has already made stay.
-
-  2.5.105  A date that came while Vyaprix was closed is made the next time you open it, and the
-           invoice carries the date it belonged to, so rent that fell due last week is dated last
-           week (one recurring invoice makes at most 60 at a time; the rest follow the next time
-           Vyaprix looks). When you save a recurring invoice whose first date has already passed,
-           Vyaprix first says how many invoices it is about to make and asks whether to go ahead. If
-           an invoice cannot be made, nothing of that recurring invoice is changed, a message says
-           which one it was, and the other recurring invoices carry on.
-
-  2.5.104  From then on Vyaprix writes each invoice for you when its date comes: when you open
-           Vyaprix (before the Invoices page first appears), every half hour while it stays open,
-           and right after you save or resume a recurring invoice. Each one is an ordinary invoice
-           with the next free invoice number and the same customer, items, prices, GST, discount,
-           notes and terms, and it starts unpaid. The due date follows the payment terms (for
-           example Net 15, or Due on receipt) and a note says which recurring invoice made it. A
-           short message tells you which invoices were made, and the invoice total always matches
-           the recurring invoice to the paisa.
-
-  2.5.103  Right-click an invoice and choose "Repeat This Invoice" to start a recurring invoice from
-           it. The customer, items, GST, terms and notes are copied (lines that only say where an
-           invoice came from are left out), and the first new invoice is dated one month after the
-           original.
-
-  2.5.102  Press "New Recurring Invoice" (or Ctrl+N on that page) to set up an invoice that Vyaprix
-           writes again and again, such as rent, a retainer or a subscription. The form is the
-           invoice form you already know, with the same customer, items, GST, discount and look, but
-           instead of a due date it asks how often the invoice is made (every week, every 2 weeks,
-           every month, every 2 months, every 3 months, every 6 months or every year), the date of
-           the first invoice and when it stops: never, after a number of invoices, or after a last
-           date. A line under these choices spells out the dates that will be used. There are no
-           payments or free-of-charge switch, because a recurring invoice owes nothing itself. Its
-           number follows on by itself (REC-001, REC-002 and so on) and can be changed.
-
-  2.5.101  A new "Recurring" button at the top of the Invoices page (or Ctrl+Shift+R) opens the
-           Recurring Invoices page, a list of every recurring invoice with its customer, how often
-           it repeats, the date of its next invoice, the amount of each invoice, how many it has
-           made so far and its state: Active, Paused or Finished. You can search by number,
-           customer, reference or state, and show only one kind. The Invoices entry of the menu
-           stays lit while you are on this page.
-
-BUILDS 2.5.94 TO 2.5.100 - 27 November 2026
-
-  2.5.100  Help has a new topic, "Send a quotation and turn it into an invoice", and the shortcut
-           list shows the new keys for the Quotations page (New Quotation and Search). The menu now
-           has one more entry; in a window that is not very tall it switches to pictures only a
-           little earlier, so every entry stays in view. In a narrow window the line under the title
-           of the Clients, Items and Quotations pages now ends in "..." instead of being cut off.
-
-  2.5.99  Quotations are kept completely apart from invoices: they never appear on the Invoices
-          page, in its totals, in the overdue list or reminders, in a customer statement or in the
-          spreadsheet saved from the Invoices page. A backup made before this version restores
-          without losing anything, and the Quotations page simply starts empty.
-
-  2.5.98  "View / Print" makes the quotation as a PDF in your own letterhead, logo and invoice look,
-          with QUOTATION as its title, the quotation number, date, "Valid Until" and payment terms,
-          the items, GST and discount, and the "Quotation Total". It says "This is a quotation, not
-          a tax invoice. It is valid until ..." and prints no payment details or QR code. It opens
-          in the same window as an invoice, so you can print it, save a copy or share it by WhatsApp
-          or email in quotation wording ("Please find attached our quotation ... It is valid until
-          ..."). Quotations are kept in their own "quotations" folder next to your invoices.
-
-  2.5.97  "Mark as" writes down the customer's answer: Accepted, Declined, or Open again. A declined
-          quotation cannot be made into an invoice until you open it again, and a quotation that has
-          become an invoice can no longer be changed, so the offer and the invoice never disagree.
-          Deleting a quotation never touches an invoice made from it. A quotation you have just
-          saved is shown selected on the list, with its buttons ready.
-
-  2.5.96  When the customer says yes, select the quotation and press "Make Invoice". Vyaprix makes
-          the invoice for you with today's date and the next free invoice number, and the same
-          customer, items, prices, GST, discount, notes and terms. The due date follows the payment
-          terms (for example Net 15, or Due on receipt), and the invoice starts unpaid with a note
-          saying which quotation it came from. It opens at once so you can still change it. The
-          quotation is marked Invoiced, and the invoice total always matches the quotation to the
-          paisa. If anything goes wrong, no invoice is made and the quotation stays as it was.
-
-  2.5.95  Press "New Quotation" (or Ctrl+N on the Quotations page) to make an offer before the work
-          is agreed. The quotation form is the invoice form you already know, with the same
-          customer, items, GST, discount and look, but it has a "Valid For" choice (7, 15, 30, 45,
-          60 or 90 days, or a date you pick) instead of a due date, and no payments, free-of-charge
-          switch or QR code, because nothing is owed yet. The number follows on by itself (QT-001,
-          QT-002 and so on) and can be changed.
-
-  2.5.94  A new "Quotations" entry in the menu opens the Quotations page, a list of every quotation
-          with its customer, date, the last day it is valid, amount and status: Open, Accepted,
-          Expired, Declined or Invoiced. You can search by number, customer, reference or status,
-          and show only one kind of quotation. A quotation nobody answered turns to Expired by
-          itself when its last valid day has passed.
-
-BUILDS 2.5.88 TO 2.5.93 - 26 November 2026
-
-  2.5.93  A long statement carries on over as many pages as it needs, with the table heading
-          repeated, the customer's name at the top of every page after the first and "Page x of y"
-          at the bottom. Help has a new topic, "Make a statement for a customer".
-
-  2.5.92  A finished statement opens in the same window as an invoice, so you can print it, save a
-          copy or share it. Sharing by WhatsApp or email uses statement wording ("Please find
-          attached your account statement ... The amount due is ...") with the WhatsApp number and
-          email address filled in from the client's details. Statements are kept in their own
-          "statements" folder next to your invoices, and making a statement never changes any
-          invoice or payment.
-
-  2.5.91  Below the lines of the statement come the invoices that are still unpaid at the end of the
-          period, each with its due date, what has been paid, what is still to pay and how many days
-          late it is, and a strip that sorts the unpaid money by age (not yet due, 1-30, 31-60,
-          61-90 and over 90 days late). Your bank details, UPI ID and QR code are printed only while
-          money is owed, or always if Settings says so.
-
-  2.5.90  The statement is a PDF with your own letterhead, logo and invoice look. It shows the
-          customer, the period and four figures at a glance (opening balance, invoiced, payments
-          received and amount due), then every invoice and every payment in date order with the
-          balance after each line, ending with the closing balance. Money a customer paid in advance
-          is taken off and shown as "Advance / Credit".
-
-  2.5.89  The statement period can be this financial year (1 April to 31 March), last financial
-          year, this month, last month, the last 3 months, the last 12 months, everything so far, or
-          dates you choose yourself. A line under the dates tells you, before you make the
-          statement, how many invoices and payments it will hold and how much the customer owes at
-          the end. A first date that comes after the last date is not accepted.
-
-  2.5.88  A new "Statement" button on the Clients page, and a "Customer Statement" choice when you
-          right-click a client or an invoice, open the new Customer Statement window. Choose the
-          customer and the period, then press Create Statement. Each customer is listed once,
-          however their name was typed (capital letters and extra spaces make no difference), and
-          customers who only have free invoices are left out.
-
-BUILDS 2.5.83 TO 2.5.87 - 25 November 2026
-
-  2.5.87  You can also right-click an overdue invoice and choose "Send Payment Reminder" to remind
-          its client at once; the choice is greyed out for invoices that are not overdue. Help has a
-          new topic, "Remind a customer to pay".
-
-  2.5.86  Vyaprix remembers the day each client was last reminded and how many reminders were sent.
-          The Overdue Payments window shows it, and so does the hint on the "Due On" date of an
-          overdue invoice. A copy of an invoice starts with no reminders, and the spreadsheet saved
-          from the Invoices page now includes the day of the last reminder and the number of
-          reminders.
-
-  2.5.85  Vyaprix writes a friendly payment reminder for each late client: their overdue invoices,
-          how much is still to pay on each, how many days late it is, and how to pay (your UPI ID
-          and bank details from Settings). You can change the message, then send it by WhatsApp or
-          email, which open with the message ready, or copy it. The WhatsApp number and the email
-          address are filled in from the client's invoices or the Clients page, and a 10-digit
-          Indian mobile number gets the +91 code added for WhatsApp. When a message is too long for
-          an email link, it is copied for you to paste into the email.
-
-  2.5.84  The new Overdue Payments window lists every client who is late with a payment, the client
-          who is most overdue first. For each client it shows how many invoices are overdue, how
-          much is still to pay, how many days late the oldest one is and when the client was last
-          reminded. Press Send Reminder, or the Enter key, to write to the selected client.
-
-  2.5.83  A red bar now appears above the Invoices list whenever something is overdue. It shows how
-          many invoices are overdue and how much money is waiting to be collected, with a "Send
-          Reminders" button.
-
-
-====================================================================================================
-v2.4 - A friendlier Vyaprix: correct amounts, easier payments and plain wording
-Released 23 November 2026  |  newest build 2.4.82  |  46 changes
-====================================================================================================
-
-BUILDS 2.4.77 TO 2.4.82 - 23 November 2026
-
-  2.4.82  If the part of Vyaprix that joins invoices into one file is missing from a computer, the
-          message now says so in plain words and asks you to reinstall Vyaprix, instead of showing
-          technical instructions.
-
-  2.4.81  Spreadsheet files saved from the Invoices page now open in Excel with every name and
-          symbol correct, including accented letters, Indian-language text and the rupee sign.
-
-  2.4.80  Messages on the invoice form that ask you to check something now carry the same friendly
-          heading, "Please Check", as the rest of Vyaprix. They used to say "Validation".
-
-  2.4.79  The record of every version and build now lives in this separate text file instead of
-          inside the program, so it can be kept up to date and read online without changing Vyaprix.
-
-  2.4.78  The About window is simpler and tidier: it shows the version, the build, the release date
-          and who made Vyaprix, with one Close button. The hint on the About button in the menu now
-          says which version you are using and who made Vyaprix.
-
-  2.4.77  The "What's New" button is removed from the About window, and so is the "What's New"
-          window with its long list of changes. The list of changes is no longer shown anywhere
-          inside Vyaprix.
-
-EARLIER IN v2.4 - up to build 2.4.76 (21 November 2026) - 40 changes
-
-  - Vyaprix stays light for days on end: a moment after a window or a picture is closed it is
-    cleared from memory, and when Vyaprix is minimized or left in the background it gives back the
-    memory it is not using, so Task Manager shows a much smaller number.
-  - Windows fade in as they open, an error message eases in under its box, and the "working" strip
-    and the "nothing here yet" note appear softly instead of popping up. All the movement follows
-    the "Smooth movement" switch and the Windows setting for reduced animation.
-  - The highlight in the menu glides to the page you choose and brightens under the mouse, and
-    on/off switches slide instead of jumping.
-  - The four figures on the Invoices page run up from zero when Vyaprix opens, and run up or down to
-    the new numbers whenever an invoice changes them.
-  - Pick a colour theme in Settings and the whole of Vyaprix changes at once, with the old colours
-    melting into the new ones, so you can see how every page looks before you save. Closing Settings
-    without saving puts the saved colours back.
-  - The Settings window has minimize, maximize and full-screen buttons (F11 for full screen, Esc to
-    leave it). It opens in the middle of Vyaprix and remembers the size you gave it.
-  - Every invoice line now shows its amount after the discount: Amount = Quantity x Rate - Discount.
-    The invoice form, the preview and the PDF all show the same figures, and the subtotal, the
-    discount, the total, the amount paid, the balance due and the total in words always agree with
-    the Amount column.
-  - Recording a payment now has a Reference box that changes with the payment method: the 12-digit
-    UPI transaction ID (UTR), the cheque number, or the reference / authorization number for a bank
-    transfer or a card. The Note box is still there for anything else, such as "Received from my
-    brother".
-  - The payment reference is saved with the payment and printed in the payment list on the invoice.
-  - A new "Record Payment" window on the Invoices page: add a payment to any invoice without opening
-    it.
-  - The Invoices page has an "Overdue" filter for unpaid invoices whose due date has passed, a "Due
-    On" column (shown in red when late) and a short line on each summary card that says what it adds
-    up.
-  - Settings opens in a window of its own, with its own button on the taskbar, so it can sit beside
-    Vyaprix while you work. Esc closes it, Ctrl+S saves, and the invoice you were writing is kept
-    exactly as it was while you look at Settings.
-  - Vyaprix lets go of what it no longer needs: closed pages, finished previews and old pictures are
-    cleared from memory, so it stays quick and light even after a long day of use.
-  - A free (complimentary) invoice starts with the payment terms "No payment required"; switching it
-    back to a normal invoice brings your own terms back.
-  - A new "Print on the invoice" box on the New Invoice page: print the notes and the terms, only
-    the terms, only the notes, or neither.
-  - The invoice list, the invoice form and Settings fit the window, from a small laptop screen to a
-    large monitor.
-  - The menu on the left can be folded away: press "Hide menu" (or Ctrl+\) and it slides in to a
-    narrow strip of pictures; press "Show menu" and it slides back out. Vyaprix remembers how you
-    left it.
-  - A new welcome screen: a rounded card with a soft shadow, an invoice that writes itself while
-    Vyaprix gets ready and a green READY stamp at the end. It fits any screen size, and a click
-    skips the wait.
-  - Vyaprix opens faster: the welcome screen follows what the app is really doing and gives way as
-    soon as everything is ready, instead of always waiting two and a half seconds.
-  - Everything on screen is written in plain words. "Dashboard" is now "Invoices", "Catalog" is
-    "Items", "Import Database" is "Restore from a backup", and no message uses technical terms.
-  - A new Help window (F1, or Help in the menu): short answers to the questions people ask most,
-    each with a button that takes you straight to the right place, such as starting an invoice or
-    saving a backup.
-  - Pages fade in gently, and good news such as "Invoice saved" appears as a small message that
-    slides up and goes away by itself, so nobody has to click OK.
-  - Two new switches in Settings > General: smooth movement and the welcome screen. Vyaprix also
-    follows the Windows setting for reduced animation.
-  - Tips and clearer wording in Settings, on the invoice form, in the keyboard shortcuts list and in
-    every message.
-  - The version, the build number and the release date are the same everywhere they appear: About,
-    What's New and the details stored inside every PDF invoice.
-  - What's New shows the date of every release next to its notes, and marks the release you are
-    running.
-  - The status watermark (PAID, BALANCE DUE ...) is fixed: it is no longer half hidden and half
-    shown. It is now drawn last, on top of the page, with real transparency and sized to the page,
-    so shaded rows, total boxes and colour bands can no longer cover part of it, and the text under
-    it stays readable.
-  - The status watermark can be switched off for every invoice: "Show the status watermark" in
-    Settings > Invoice Design.
-  - It can also be shown or hidden for a single invoice: the new "Status Watermark" box on the
-    invoice form (Default, On or Off) is remembered with the invoice.
-  - Payment and Invoice Design are now two separate pages in Settings. Payment: currency, bank
-    account, UPI ID and QR code, payment terms and notes, and when the payment details are printed.
-    Invoice Design: template and brand colour, status watermark, total in words, footer note and
-    default terms.
-  - Settings is redesigned: a side menu of six pages -- General, Your Details, Payment, Invoice
-    Design, Logo & Signature and Backup & Restore -- each made of cards that say what their settings
-    do.
-  - Settings fits every window size: the menu shrinks to pictures in a narrow window and two-column
-    cards flow into one column.
-  - Mistakes are explained next to the box (email, phone number, GSTIN, custom currency symbol). A
-    page that has one is marked in the menu, and Save takes you straight to it instead of showing a
-    pop-up.
-  - Settings tells you whether there is anything to save, Ctrl+S saves, and leaving Settings with
-    unsaved changes asks first.
-  - "Preview sample invoice" prints from what is on the screen, so a template, colour or watermark
-    setting can be tried before it is saved.
-  - Logo, signature and UPI QR code: drop a picture onto its row, a file that is not a readable
-    picture is refused, and going Back without saving puts back the pictures you replaced.
-  - The UPI QR code is now set up beside the UPI ID on the Payment page; Logo & Signature keeps the
-    logo and the signature.
-  - The GSTIN is written in capitals for you when you leave the box.
-  - Backup & Restore shows where your data is kept, with "Copy path" and "Show in folder" buttons.
-  - Data and backups made by earlier versions are upgraded automatically to remember each invoice's
-    watermark choice; older invoices follow the Settings switch.
-
-
-====================================================================================================
-v2.3 - One GST line, professional A4 invoices, sharp and responsive on every screen
-Released 12 November 2026  |  newest build 2.3.36  |  12 changes
-====================================================================================================
-
-  - CGST and SGST (or IGST) appear once on the invoice form and on the PDF -- one combined line
-    each, however many GST rates the items use. Hover the line on the form to see the split by rate.
-  - A "GST summary" on the PDF shows the taxable value and the tax at each rate whenever an invoice
-    uses more than one rate.
-  - The invoice PDF is redesigned for A4: header, bill-to and invoice details, items, totals,
-    payment box and signature on even margins, in all four templates.
-  - Long invoices run on to as many A4 pages as they need: the item headings repeat on every page,
-    no line is ever cut in two, and each page carries the invoice number and "Page x of y".
-  - Auto-fit: an invoice that runs only a few lines onto an extra page is fitted onto fewer pages --
-    the gaps tighten a little, the type stays the same size.
-  - The item columns size themselves to what is in them -- quantity, unit, rate, HSN / SAC, GST %
-    and amounts never wrap or get cut, and long descriptions wrap inside their cell.
+v2.5 | 5 December 2026 | newest build 2.5.134 | 52 changes
+Payment reminders, customer statements, quotations, recurring invoices, sales and GST report
+5 December 2026 - builds 2.5.120 to 2.5.134: full audit (safety, backups, reliability, access)
+  2.5.134  Every box, list, picker and button has a name a screen reader can read; nothing changes.
+  2.5.133  Compact progress window for printing, saving, exporting and deleting many invoices.
+  2.5.132  A backup is checked before it is restored, and your current data is saved aside first.
+  2.5.131  E-mail sharing and reminders check the address; a stray ? or & cannot add recipients.
+  2.5.130  Every problem (full disk, file in use, locked folder, repeated number) gets plain words.
+  2.5.129  Spreadsheets never run a name or note starting with = + - or @ as a formula in Excel.
+  2.5.128  Files are written under a temporary name and put in place only when complete.
+  2.5.127  Safer start-up: shared data folder kept; a clear stop rather than a guess when unusable.
+  2.5.126  Settings keep a spare copy; a damaged settings file is kept aside, last good one returns.
+  2.5.125  Crash or power cut: next start notes it and clears half-written files; crash.log added.
+  2.5.124  Only one Vyaprix opens per Windows account; opening it again brings the window forward.
+  2.5.123  Fixed: a deleted last payment could come back; a recurring invoice could be made twice.
+  2.5.122  Saving is all or nothing for invoices, payments, clients, items, quotations, recurring.
+  2.5.121  Automatic daily safety copy of your data (newest seven kept), each one checked.
+  2.5.120  The data file is checked at every start; a damaged one is untouched and can be restored.
+2 December 2026 - builds 2.5.113 to 2.5.119: fixes and Week / Month / Year reports
+  2.5.119  Everything on Reports follows the chosen week, month or year, PDF and spreadsheet too.
+  2.5.118  Year report: Financial Year (1 April to 31 March) or Calendar Year, picked from a list.
+  2.5.117  Week report: any day picks its Monday-to-Sunday week; the period is written above.
+  2.5.116  Reports show a week, month or year: Week / Month / Year buttons; arrows step by period.
+  2.5.115  Fixed: the calendar popup showed ... instead of some weekday names and dates.
+  2.5.114  Hyphenated numbers (Twenty-Two) are never split across lines; One Paisa reads correctly.
+  2.5.113  Fixed: amount in words was cut short (22 rupees showed as Rupees Twenty-); now whole.
+30 November 2026 - builds 2.5.108 to 2.5.112: sales and GST report
+  2.5.112  Menu gains Reports, stays in view in short windows; crores never cut off; Help topic.
+  2.5.111  Save as Spreadsheet (Ctrl+E): the report for your accountant, with customer GSTIN.
+  2.5.110  View / Print (Ctrl+P): landscape A4 report PDF with GST by rate and HSN / SAC summary.
+  2.5.109  Reports match your invoices to the paisa; an invoice counts in the month of its date.
+  2.5.108  New Reports page: sales and GST for a month, four headline boxes and three lists.
+29 November 2026 - builds 2.5.101 to 2.5.107: recurring invoices
+  2.5.107  Recurring invoices stay apart from invoices, totals, reminders and statements until made.
+  2.5.106  Pause, Resume and Skip Next; a recurring invoice that has ended is marked Finished.
+  2.5.105  Dates passed while Vyaprix was closed are made at the next start (up to 60 at a time).
+  2.5.104  Invoices are made on their date: at start-up, every half hour, and right after saving.
+  2.5.103  Right-click an invoice, Repeat This Invoice, to start a recurring invoice from it.
+  2.5.102  New Recurring Invoice (Ctrl+N): invoice form plus how often, first date, when it stops.
+  2.5.101  New Recurring page (Ctrl+Shift+R): each recurring invoice with next date, amount, state.
+27 November 2026 - builds 2.5.94 to 2.5.100: quotations
+  2.5.100  Help topic and shortcuts for quotations; menu fits one more entry; narrow title fits.
+  2.5.99   Quotations stay apart from invoices, totals, reminders and statements; old backups fit.
+  2.5.98   QUOTATION PDF in your look: Valid Until, no payment box, not a tax invoice.
+  2.5.97   Mark as Accepted, Declined or Open again; an invoiced quotation can no longer be changed.
+  2.5.96   Make Invoice turns a quotation into an invoice: next number, same items, due date.
+  2.5.95   New Quotation (Ctrl+N): the invoice form with Valid For (7 to 90 days or a date).
+  2.5.94   New Quotations page: customer, validity, amount and status of each; search and filter.
+26 November 2026 - builds 2.5.88 to 2.5.93: customer statements
+  2.5.93   Long statements run over pages with repeated headings and Page x of y; new Help topic.
+  2.5.92   A statement opens like an invoice: print, save, share by WhatsApp or e-mail.
+  2.5.91   Unpaid invoices at period end with days late and an age strip (1-30, 31-60, 61-90, 90+).
+  2.5.90   Statement PDF in your look: opening balance, invoiced, received, due, balance per line.
+  2.5.89   Statement periods: financial year, month, last 3 or 12 months, all, or your own dates.
+  2.5.88   New Customer Statement window (Clients button, right-click); each customer once.
+25 November 2026 - builds 2.5.83 to 2.5.87: payment reminders
+  2.5.87   Right-click an overdue invoice, Send Payment Reminder; new Help topic.
+  2.5.86   Remembers when each client was last reminded and how many; in the list and spreadsheet.
+  2.5.85   A friendly reminder is written for each late client: edit, send by WhatsApp or e-mail.
+  2.5.84   Overdue Payments window: late clients, most overdue first, with amounts and days late.
+  2.5.83   Red bar above the Invoices list: how many invoices are overdue and how much is waiting.
+----------------------------------------------------------------------------------------------------
+v2.4 | 23 November 2026 | newest build 2.4.82 | 46 changes
+A friendlier Vyaprix: correct amounts, easier payments, plain words
+23 November 2026 - builds 2.4.77 to 2.4.82
+  2.4.82   A missing PDF-joining part now gives a plain message asking you to reinstall Vyaprix.
+  2.4.81   Spreadsheets from the Invoices page open in Excel with every name and symbol correct.
+  2.4.80   Invoice-form checks now carry the friendly heading Please Check instead of Validation.
+  2.4.79   The record of every version and build moved to a separate text file, out of the program.
+  2.4.78   About window simplified: version, build, release date, maker and one Close button.
+  2.4.77   The What's New button and window are removed from the program.
+Earlier in v2.4 - up to build 2.4.76 (handed over as 2.4.50, 2.4.70, 2.4.76 on 14, 20, 21 Nov)
+  - Stays light for days: closed windows and pictures leave memory; minimized, it gives memory back.
+  - Windows fade in, errors ease in, the working strip appears softly; Smooth movement switch.
+  - The menu highlight glides to the chosen page; on/off switches slide.
+  - The four figures on the Invoices page count up from zero and to new numbers on change.
+  - Colour themes preview live in Settings; closing without saving puts the saved colours back.
+  - Settings has minimize, maximize and full screen (F11, Esc); opens centred, remembers size.
+  - Invoice lines show the amount after discount (Quantity x Rate - Discount) everywhere.
+  - The Payment Reference box follows the method: UPI UTR, cheque number, transfer or card ref.
+  - The payment reference is saved with the payment and printed in the invoice's payment list.
+  - New Record Payment window on the Invoices page: add a payment without opening the invoice.
+  - Overdue filter, red Due On column and a short line on each summary card on the Invoices page.
+  - Settings opens in its own window with its own taskbar button; Esc closes, Ctrl+S saves.
+  - Vyaprix lets go of what it no longer needs (closed pages, previews, pictures) to stay quick.
+  - A free (complimentary) invoice starts with No payment required terms; yours return after.
+  - New Print on the invoice box: notes and terms, only terms, only notes, or neither.
+  - Invoice list, invoice form and Settings fit any window, from a small laptop to a large monitor.
+  - The menu folds to a strip of pictures (Hide menu, Ctrl+\); Vyaprix remembers your choice.
+  - New welcome screen: rounded card, an invoice that writes itself, READY stamp; click skips.
+  - Faster opening: the welcome screen follows what the app is doing, not a fixed 2.5 seconds.
+  - Plain words: Dashboard is Invoices, Catalog is Items, Import Database is Restore.
+  - New Help window (F1): short answers with buttons that take you to the right place.
+  - Pages fade in; good news such as Invoice saved slides up and goes away by itself.
+  - Two new Settings > General switches: smooth movement and the welcome screen.
+  - Tips and clearer wording in Settings, the invoice form, shortcut list and messages.
+  - Version, build and release date are the same in About, What's New and every PDF's details.
+  - What's New shows each release's date and marks the release you are running.
+  - Fixed the status watermark (PAID, BALANCE DUE...): drawn last, transparent, sized to page.
+  - The status watermark can be switched off for all invoices in Settings > Invoice Design.
+  - Status Watermark box on the invoice form (Default, On, Off), remembered with the invoice.
+  - Payment and Invoice Design are separate Settings pages (bank, UPI, terms; look, watermark).
+  - Settings redesigned: a side menu of six pages made of cards (General to Backup & Restore).
+  - Settings fits every window: the menu shrinks to pictures and two-column cards flow into one.
+  - Mistakes explained next to the box (e-mail, phone, GSTIN, symbol); Save takes you there.
+  - Settings tells you if there is anything to save; Ctrl+S saves; leaving asks first.
+  - The Preview sample invoice prints from what is on screen, so settings can be tried first.
+  - Logo, signature and UPI QR: drop a picture on its row; unreadable files refused; Back.
+  - The UPI QR code is set up beside the UPI ID on the Payment page.
+  - The GSTIN is written in capitals when you leave the box.
+  - Backup & Restore shows where your data is kept, with Copy path and Show in folder.
+  - Older data and backups are upgraded automatically to remember each invoice's watermark choice.
+----------------------------------------------------------------------------------------------------
+v2.3 | 12 November 2026 | newest build 2.3.36 | 12 changes
+One GST line, professional A4 invoices, sharp on every screen
+  - CGST and SGST (or IGST) show as one combined line each, however many GST rates are used.
+  - A GST summary on the PDF shows taxable value and tax at each rate when an invoice uses several.
+  - Invoice PDF redesigned for A4 on even margins, in all four templates.
+  - Long invoices run over as many A4 pages as needed: repeated headings, Page x of y.
+  - Auto-fit: an invoice that spills a few lines onto an extra page is tightened onto fewer pages.
+  - Item columns size themselves to their content; long descriptions wrap inside their cell.
   - Very large amounts and very long names, addresses and notes still fit inside the page.
-  - The small previews of each invoice template in Settings are redrawn to match the new layouts.
-  - Vyaprix follows your Windows display scale: 125 % or 150 % is followed exactly, the logo, icons
-    and template previews stay sharp, and the invoice preview and Settings sharpen again when you
-    move them to another monitor.
-  - The main window opens at a size that fits your screen, cannot be made too small to use, and fits
-    itself again when you move it to a smaller monitor.
-  - The menu on the left shrinks to pictures in a narrow window and drops the logo in a short one,
-    so every screen stays usable as you resize.
-  - The version, the build number and the "What's New" list all come from one list of changes: the
-    build number counts every change made since v1.5 (build 1.5.2).
-
-
-====================================================================================================
-v2.2 - Invoice templates
-Released 10 November 2026  |  newest build 2.2.24  |  3 changes
-====================================================================================================
-
-  - Four invoice templates -- Classic, Modern, Minimal and Corporate -- picked in Settings > Invoice
-    Design, with a small preview of each and a "Preview sample invoice" button.
-  - A brand colour for Modern, Minimal and Corporate: ten ready colours, or any colour of your own.
-  - A template can be chosen for a single invoice ("Invoice Look" on the invoice form) and is
-    remembered with it.
-
-
-====================================================================================================
-v2.1 - Professional invoicing
-Released 9 November 2026  |  newest build 2.1.21  |  14 changes
-====================================================================================================
-
-  - Every invoice line has a quantity, a unit and a rate (250 Nos x Rs. 50); the line amount is
-    worked out for you.
-  - One saved item can be sold in several units, each with its own rate, and Vyaprix remembers the
-    rate per unit.
-  - GST for the whole invoice or a different GST rate for every item, chosen per invoice.
-  - HSN / SAC code on every item, saved with the item.
+  - Template previews in Settings redrawn to match the new layouts.
+  - Follows your Windows display scale (125 %, 150 %); logo, icons and previews stay sharp.
+  - The main window opens at a size that fits your screen and refits on a smaller monitor.
+  - The menu shrinks to pictures in a narrow window and drops the logo in a short one.
+  - Version, build number and What's New come from one list; builds count changes since v1.5.
+----------------------------------------------------------------------------------------------------
+v2.2 | 10 November 2026 | newest build 2.2.24 | 3 changes
+Invoice templates
+  - Four invoice templates (Classic, Modern, Minimal, Corporate) with previews and a sample.
+  - Brand colour for Modern, Minimal and Corporate: ten ready colours or your own.
+  - Choose a template for a single invoice (Invoice Look); it is remembered with the invoice.
+----------------------------------------------------------------------------------------------------
+v2.1 | 9 November 2026 | newest build 2.1.21 | 14 changes
+Professional invoicing
+  - Every line has quantity, unit and rate (250 Nos x Rs. 50); the amount is worked out.
+  - One item can be sold in several units, each with its own rate.
+  - GST for the whole invoice or a different rate for every item.
+  - HSN / SAC code on every item.
   - Item discounts as an amount or a percentage, besides the overall discount.
-  - The place of supply decides CGST + SGST or IGST (a customer's GSTIN fills it in).
-  - Due date (on receipt, 7, 15, 30 ... days, or a date you pick), customer PO / reference number
-    and a reverse-charge flag.
-  - Optional round off of the invoice total to the nearest rupee.
-  - Notes for the customer and Terms & Conditions printed on the invoice, with default terms set in
-    Settings.
-  - The invoice total in words (Rupees ... Only), switched on in Settings.
-  - The Items page shows and edits unit, HSN / SAC, GST % and the other units an item is sold in.
-  - The PDF prints quantity, unit, rate, discount and GST columns whenever an invoice uses them;
-    older invoices print as before.
-  - Data and backups made by earlier versions are upgraded automatically; saved invoices keep
-    exactly their totals.
+  - Place of supply decides CGST + SGST or IGST (a customer's GSTIN fills it in).
+  - Due date choices, customer PO / reference number and a reverse-charge flag.
+  - Optional round off to the nearest rupee.
+  - Notes and Terms & Conditions on the invoice, with default terms set in Settings.
+  - Invoice total in words (Rupees ... Only), switched on in Settings.
+  - The Items page shows and edits unit, HSN / SAC, GST % and the other units.
+  - The PDF prints quantity, unit, rate, discount and GST columns when used; old ones as before.
+  - Data and backups of earlier versions upgrade automatically; saved invoices keep totals.
   - Faster entry: Enter in the last field of the last line adds a new line.
-
-
-====================================================================================================
-v2.0 - Rebuilt for a sharper, faster app
-Released 6 November 2026  |  newest build 2.0.7  |  7 changes
-====================================================================================================
-
-  - The whole app is rebuilt from the ground up, so it looks sharper and responds faster.
-  - Vyaprix starts faster, because each part is only loaded when it is first needed.
-  - The invoice preview is built in: zoom, page navigation, print and share.
-  - Several invoices can be joined into one file for printing in a single step.
+----------------------------------------------------------------------------------------------------
+v2.0 | 6 November 2026 | newest build 2.0.7 | 7 changes
+Rebuilt for a sharper, faster app
+  - The whole app rebuilt from the ground up: sharper and faster.
+  - Starts faster: each part loads only when first needed.
+  - Built-in invoice preview with zoom, page navigation, print and share.
+  - Several invoices can be joined into one file and printed in one step.
   - Eight colour themes, including dark ones.
-  - Every screen of the earlier version is kept: the invoice list, the invoice form, Clients, Items,
-    Settings, About, Keyboard Shortcuts and the welcome screen.
-  - Windows and dialogs never open larger than the screen they are on.
-
-
+  - Every earlier screen kept (invoices, form, Clients, Items, Settings, About, shortcuts, welcome).
+  - Windows and dialogs never open larger than their screen.
 ====================================================================================================
-v1.5 - the starting point
-Build 1.5.2  |  22 October 2026
+FOR THE DEVELOPER   (not needed by users; delete this part before publishing the file online)
 ====================================================================================================
-
-  This is the version that Vyaprix v2.0 was rebuilt from. The record in this file starts with that
-  rebuild; changes made before build 1.5.2 are not part of it.
-
-
-====================================================================================================
-FOR THE DEVELOPER
-Not needed by users. Remove this part before publishing the file online, if you like.
-====================================================================================================
-
 Recording the next build
-  1. Add a line for every change at the top of the newest version's section above, newest first,
-     each with its build number. The number counts every change made since v1.5, so after build
-     2.5.134 comes 2.5.135.
-  2. In section 1 of Vyaprix.py set APP_BUILD_VERSION to the same number and APP_RELEASE_DATE to the
-     day the build is handed over (and APP_VERSION when a new version starts). These values are what
-     the About window, the opening screen, the menu and the PDF invoices show.
-  3. Update "Latest build" and "Released on" at the top of this file, the "Versions at a glance" and
-     "Builds handed over" lists, and the heading of the version (its date, newest build and number
-     of changes).
-  4. A new version starts a new section above v2.5 with its own heading, date and title. Its build
-     numbers continue the same count: v2.6 would begin with build 2.6.135.
+  - Next build: 2.6.147. A new version (v2.7) would start at 2.7.147: the last part only counts up.
+  - Change APP_VERSION, APP_BUILD_VERSION and APP_RELEASE_DATE in section 1 of Vyaprix.py, add one
+    short line per change here (newest first, about 90 characters, plain words), update the top
+    lines and the table. Keep this file compact.
+  - The program has no list of changes and no What's New window. To bring the button back once this
+    file is published, open its web address from the About window with QDesktopServices.openUrl.
+  - v1.5 / build 1.5.2 was the Tkinter build of 22 October 2026. For v2.0 to v2.3 only one date per
+    version is known: the day its newest build was handed over.
 
-Where the version information lives in the program
-  APP_NAME, APP_VERSION, APP_BUILD_VERSION, APP_RELEASE_DATE and APP_TAGLINE, in section 1 of
-  Vyaprix.py. The program no longer contains a list of changes, a What's New window or a What's New
-  button.
+Inside build 2.6.146 (builds 2.6.135 to 2.6.146)
+  - One file, no new package, nothing removed. The upgrade changes no invoice, quotation, client,
+    item, payment or setting.
+  - Data format 2: table list_entries (id, kind, name, extra, position, standard_name; unique on
+    kind + name, capitals ignored) is created and filled by _seed_lists inside the single _init_db
+    transaction together with PRAGMA user_version = 2, after a copy
+    Vyaprix-before-upgrade-<time>.db. A newer format is refused (DatabaseTooNewError);
+    validate_import_database accepts 2 and older, so a 2.5.134 backup restores.
+  - MANAGED (ManagedLists) is an in-memory copy refreshed after every change (refresh_lists).
+    unit_choices(), gst_rate_choices(), payment_term_choices(), payment_mode_names(),
+    payment_reference_spec(), saved_texts() and due_days_from_terms() never touch the database while
+    painting and fall back to the built-in presets (UNIT_PRESETS, GST_RATE_PRESETS,
+    STANDARD_PAYMENT_TERMS, PAYMENT_MODES).
+  - Writes (add, update, delete, move, sort, restore_standard, add_used list entries) are one
+    transaction each and return plain-words sentences. Renaming a unit renames it in the catalog
+    (unit, other_units) only.
+  - Screens: MultiManagerFrame, ManagedListPanel, ListEntryDialog, ManagedListDialog, manage_list();
+    ListMenu, ChoiceField and SavedTextMenu in the forms; TERMS_SET_DUE_DATE (True on the invoice
+    form only). Menus made for each use are freed with WA_DeleteOnClose (a leak the long run found
+    and this build fixes).
+  - Menu: InvoiceApp.TIGHT_BELOW = 582 and Sidebar.set_density(narrow, short, tight); menu heights
+    788 / 628 / 574 / 534 px fit the smallest window (540 px high).
 
-Bringing the What's New button back once this file is published online
-  Add a What's New button to the About window that opens the web address of the published file, for
-  example with QDesktopServices.openUrl(QUrl(address)). Nothing else in the program needs to change.
+Packages (tested at exactly these versions; pin them, ideally with hashes)
+  - Python 3.15.0b4, a beta (PEP 810 lazy import: older Pythons cannot read the program; test again
+    on the final 3.15 before packaging), PySide6-Essentials and PySide6-Addons 6.12.0, shiboken6
+    6.12.0, reportlab 5.1.0, pypdf 7.1.1, python-barcode 0.16.1, pillow 13.0.0, charset-normalizer
+    3.5.2.
+  - Known vulnerabilities: pip-audit could not be installed here, so PyPI's own vulnerability data
+    (the source pip-audit reads by default) was read for these exact versions on 7 December 2026:
+    none listed for any of them. New advisories appear all the time: run pip-audit before every
+    release.
 
-  Earlier history: v1.5 / build 1.5.2 was the Tkinter build of 22 October 2026. The notes of v2.0 to
-  v2.4 above were copied unchanged from the program's own list of changes (76 changes up to build
-  2.4.76).
+Data location - decide before the Microsoft Store
+  - All data is in one shared folder, C:\Users\Public\EllowDigital\Vyaprix (PUBLIC variable):
+    Vyaprix.db, config.json (+ .bak) and the folders invoices, quotations, statements, reports,
+    logs, backups, damaged, assets and fonts. This build moves nothing. The Multi Manager lists are
+    rows of Vyaprix.db, so backups carry them and everyone using the folder shares them.
+  - Privacy: the Public folder is readable by every Windows account on the computer (check with
+    icacls) and stays after an uninstall (test it). Nothing is encrypted; Store policy 10.5.4 asks
+    for modern cryptography for stored personal information, and BitLocker does not separate
+    accounts.
+  - Choice: keep it shared (staff share one set of invoices) or give each account its own folder,
+    for example %LOCALAPPDATA%\EllowDigital\Vyaprix (private, removed by an uninstall). To move:
+    COPY, run the data check on the copy, switch, keep the old folder until the owner confirms. Not
+    done unasked.
 
+Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run on Windows)
+  - Nothing here says Vyaprix is, or will be, certified or accepted by the Store.
+  - Package version has four parts and the Store reserves the last (use 2.6.146.0). Name and
+    Publisher must match Partner Center. A Python program must first be made a Windows program
+    (PyInstaller, Nuitka) carrying the assets and fonts folders, normally with runFullTrust: not
+    checked against Microsoft's pages, so check when the manifest is written.
+  - The install folder is read-only. Vyaprix writes data to the data folder and one small file
+    (session.running) to %LOCALAPPDATA%\EllowDigital\Vyaprix (redirected per user and package,
+    removed on uninstall, Windows 10 version 1903 and later). One copy at a time uses the pipe
+    EllowLabs.Vyaprix.<Windows user>: untested inside a package.
+  - Policy 10.5.1 needs a privacy policy (Vyaprix opens no network connection of its own): what is
+    kept, where, that it is not sent to the publisher, how to remove it. 10.5.5 allows the bank
+    details a person types for invoices if they agree. 10.14 / 10.8.3 point to a company account.
+    Run the Windows App Certification Kit on the packaged app (Windows 10 or 11); it was not run
+    here.
 
-----------------------------------------------------------------------------------------------------
-Build 2.5.134: the full audit of 5 December 2026 - notes for the developer
-----------------------------------------------------------------------------------------------------
+What was tested for build 2.6.146 (final file; Linux, Python 3.15.0b4, PySide6 6.12.0, offscreen)
+  - Full test script 119 of 119: the 101 of build 2.5.134 (two changed for the menu entry) plus 18
+    new for Multi Manager (all six lists, every wrong entry, the lists on every form, due date from
+    a term, recorded payments unchanged, nine window sizes, fall-back lists, menus freed).
+  - Start-up scenarios 48 of 48; one-copy-at-a-time 17 of 17; database scenarios 61 of 61 (14 new:
+    failed upgrade leaves the file untouched, old and 2.5.134 files upgrade unchanged, a newer
+    format is refused, a 2.5.134 backup restores); list checks at database level 90 of 90.
+  - Two 150-round runs through every page and window. Run 1: counts of widgets, windows, objects,
+    timers, workers, open files and database connections stayed exactly flat; memory grew about 4.5
+    MB (44 KB a round). Run 2 (memory allocator trimmed): memory grew about 5 MB (50 KB a round).
+  - 22 of 22 test invoice PDFs (every look and status, a 70-line invoice, odd data) are
+    byte-identical to build 2.5.134's (same build number and date set in both); opening time
+    unchanged (about 1.5 seconds on the test machine).
+  - pyflakes: only two unused imports (QFormLayout, QTabWidget); attribute check: four names that
+    reportlab provides itself.
+  - Not tested (needs Windows): real Public-folder permissions, the pipe in a package, 125 / 150 /
+    200 percent scaling on a real screen, a real printer, Narrator, antivirus, a restart or real
+    power cut during a save, the Windows program, MSIX package, install / uninstall, the
+    Certification Kit, a Store submission. The longest run lasted minutes, not days.
 
-  Builds 2.5.120 to 2.5.134 come from a full review of the program for reliability, data safety,
-  security, memory use, start-up and closing, accessibility and the printing progress window. What a
-  user can notice is described in the 15 entries above. Vyaprix is still one file, Vyaprix.py, and
-  needs no new package. Nothing was removed. The first time this build opens an existing data file
-  it stamps it with a data-format number (PRAGMA user_version = 1) after saving a copy of it in the
-  backups folder; no invoice, client, item or setting is changed by that.
+Known limits and next steps
+  1. Decide the data location and encryption questions before any Store submission: the biggest open
+     risk.
+  2. Build the package on Windows; run the Certification Kit and the two-launch test; fix what they
+     report.
+  3. Run for days on real Windows and watch memory in Task Manager (Linux: about 5 MB over the 150
+     rounds, about 50 KB a round, every window, timer and worker count flat; that points at Qt, not
+     the program).
+  4. Two Windows accounts open at once share the data: saves are all or nothing and wait up to ten
+     seconds; an open page shows what it read when it opened.
+  5. Sign the program and package for copies given out outside the Store.
+  6. The starting entries (22 units, 6 GST rates, 7 payment terms, 6 payment methods) were chosen
+     for this build; each can be changed in Multi Manager. Check they suit your customers.
+  7. By design a unit rename changes items, not invoices, quotations or payments already made;
+     removing an entry never changes what uses it.
+  8. The Multi Manager page was driven by the test script on a simulated screen; nobody has used it
+     by hand on real Windows, with a screen reader or at a high display scale. Do that before
+     handing the build out.
 
-Packages the program was tested with
-  Python 3.15 (the program uses the lazy import statement of PEP 810, so older Python versions
-  cannot even read it), PySide6-Essentials 6.12.0, PySide6-Addons 6.12.0, shiboken6 6.12.0,
-  reportlab 5.1.0, pypdf 7.1.1, python-barcode 0.16.1, pillow 13.0.0 and charset-normalizer 3.5.2.
-  Keep exactly these versions pinned in the build that makes the program (a requirements file with
-  exact versions, ideally with hashes). pip-audit, which looks the exact versions up in the PyPI
-  vulnerability database, reported no known vulnerability for any of them on 5 December 2026. New
-  advisories appear all the time, so run it again before every release.
-
-Where the data is kept - a decision is needed before the Microsoft Store
-  Everything Vyaprix saves is in one folder, C:\Users\Public\EllowDigital\Vyaprix (the Public folder
-  is read from the PUBLIC environment variable): the data file Vyaprix.db, config.json with its .bak
-  copy, and the folders invoices, quotations, statements, reports, logs, backups, damaged, assets
-  and fonts. Earlier builds kept their data there, so this build keeps it there too and moves
-  nothing.
-  - Risk 1, privacy: the Public folder is meant to be shared by every account on the computer, so
-    the customer names, phone numbers, GST numbers, bank details and invoice amounts in it can be
-    read by every Windows account on that computer (check with icacls on a real machine). The folder
-    also stays when Vyaprix is uninstalled: Microsoft's page on how packaged apps behave says that
-    writes outside the package are allowed when the user has permission, and that an uninstall
-    removes the package files and the writes that were redirected into AppData; it does not mention
-    the Public folder, so test what an uninstall leaves behind.
-  - Risk 2, data at rest: the data file, the settings and the PDFs are not encrypted. Microsoft
-    Store policy 10.5.4 says that if a product collects, stores or transmits personal information it
-    must do so securely, by using modern cryptography methods, and customer names, phone numbers and
-    GST numbers are personal information. Windows account protection and BitLocker are the usual
-    answer for a file in a private folder; for the Public folder they do not separate one account
-    from another.
-  The choice is yours: keep the shared folder (several people on one computer share one set of
-  invoices, which some businesses want) or give each Windows account its own folder (private, and a
-  Store-style uninstall can remove it, but staff on one computer would no longer share data). A safe
-  way to move, if you choose to: COPY the folder to
-  C:\Users\<name>\AppData\Local\EllowDigital\Vyaprix, run the data check on the copy, switch the
-  program over, and leave the old folder untouched until the owner confirms that everything is
-  there. This build does not do it, because moving a business's records without being asked is a
-  risk of its own.
-
-Microsoft Store and MSIX notes
-  These points come from Microsoft's own pages, read on 5 December 2026 (package version numbering,
-  how packaged desktop apps behave, the Microsoft Store policies, and the Windows App Certification
-  Kit). Nothing below was run on Windows, and nothing here says that Vyaprix is, or will be,
-  certified or accepted by the Microsoft Store.
-  - Package version: four parts, Major.Minor.Build.Revision, and the Store reserves the last one,
-    which must be 0 when you build the package (the Store may change it). For this build use
-    2.5.134.0. Microsoft does not require a higher number with every submission and the Store
-    delivers the highest version that applies to a device, but keep the numbers rising anyway.
-  - Package identity: the Name and Publisher in the manifest must be the ones Partner Center shows
-    for the app name you reserve. A program written in Python has to be turned into a Windows
-    program (for example with PyInstaller or Nuitka) before it can be packaged, and the packaged
-    program must carry the assets and fonts folders that Vyaprix reads from beside itself. A
-    packaged desktop program normally declares the runFullTrust capability. These three points were
-    not checked against Microsoft's pages in this review: check them when the manifest is written.
-  - Install folder: Microsoft says the package is read-only. Vyaprix is built not to write there:
-    its data goes to the data folder above, and one small bookkeeping file (session.running) goes to
-    %LOCALAPPDATA%\EllowDigital\Vyaprix, which Microsoft says is redirected into a per-user,
-    per-package area and removed on uninstall (Windows 10 version 1903 and later).
-  - Only one copy: Vyaprix listens on a local pipe named EllowLabs.Vyaprix.<Windows user name> so
-    that a second launch brings the first window forward. Whether that pipe can be reached from
-    inside the package was not tested: start the installed package twice on Windows and check that
-    the second launch only brings the first forward.
-  - Privacy policy: policy 10.5.1 requires a privacy policy for products that handle personal
-    information and names Desktop Bridge and Win32 products as always needing one. Vyaprix itself
-    opens no network connection: it hands e-mail and WhatsApp links to the person's own programs and
-    prints through Windows. The policy should say what is kept on the computer, where, that it is
-    not sent to the publisher, and how to remove it. Policy 10.5.5 allows financial data only when
-    it relates to what the product does and the person has expressly agreed; the bank details that a
-    person types into Settings to have them printed on invoices fit that, but say so in the privacy
-    policy and check the wording of the policy again when you submit.
-  - Account type: policy 10.14 says a company account must be used for businesses and for products
-    that need financial information (policy 10.8.3 lists bank account and tax ID details) for their
-    main function, or whose publisher name reads as a business. Vyaprix is published by a business
-    and holds bank and GST details, so plan to publish from a company account and confirm in Partner
-    Center.
-  - Name and behaviour: policy 10.1 wants a unique product name without marketing or descriptive
-    text, and policy 10.4.2 wants the product to start up promptly and stay responsive. This build
-    shows its opening screen straight away, does long work in background threads and shows a
-    progress window for batches.
-  - Windows App Certification Kit: it runs on Windows 10 or 11 only, in a signed-in session, on the
-    packaged app (appcert.exe test with -appxpackagepath and -reportoutputpath). Microsoft
-    recommends running it before submission and says the Store may apply its own tests too, so a
-    clean local run is not a promise of acceptance. It was not run here.
-
-What was tested for build 2.5.134
-  All of it was run on the final file, on Linux, with Python 3.15, PySide6 6.12.0 and Qt's offscreen
-  display.
-  - The full test script of the program: 101 of 101 tests passed. It opens the real window and walks
-    through start-up, every page, the invoice, quotation, recurring, statement and report workflows,
-    printing and saving, the progress window, backup and restore, closing, and the accessibility
-    names of every control.
-  - Start-up scenarios, each run in its own process: 48 of 48 passed (a first start; damaged, empty,
-    wrong-kind and unreadable settings, with and without a spare copy; data folders that cannot be
-    used).
-  - One-copy-at-a-time scenarios, with real separate processes: 17 of 17 passed (a second launch
-    brings the first window forward and leaves by itself; a copy killed from outside is noticed at
-    the next start, which is not blocked; a second Windows account starts normally).
-  - Database scenarios: 47 of 47 passed (new, older, newer and damaged data files; upgrades and the
-    copy saved before one; daily backups; restores, including one that fails half way; checks of a
-    file chosen for restore; saving while the data is locked; four copies saving the same invoice
-    number or making the same recurring invoices at once; the next invoice number with 60,000
-    invoices).
-  - A long run: 150 rounds of opening every page and window. The counts of windows, timers,
-    background workers, open files and database connections stayed flat. The memory the process
-    holds grew by a small amount (about 5 MB over the 150 rounds, about 45 KB a round) that Python's
-    own objects do not explain; see the limits below.
-  - Invoice PDFs: 22 test invoices (every look, each in partly paid, paid, unpaid, overpaid and free
-    versions, plus a 70-line invoice and one with odd data) were made by this build and by build
-    2.5.119, with the same build number and date set in both, and compared byte for byte: all 22 are
-    identical. The time Vyaprix needs to open was measured on both and is the same (about 1.5
-    seconds until the Invoices page is ready, on the test machine).
-  - Code checks: the program reads without error; pyflakes reports only two unused imports
-    (QFormLayout and QTabWidget), which are harmless; pip-audit reported no known vulnerability for
-    the pinned packages.
-
-What could not be tested here
-  Everything that needs Windows itself: the real permissions of the Public folder, the pipe inside a
-  package, 125, 150 and 200 percent display scaling on a real screen, printing to a real printer,
-  Narrator, antivirus programs, a Windows restart during a save, and a real power cut (it was only
-  simulated by ending the process while saving). Also not done: building the Windows program, the
-  MSIX package, installing and uninstalling it, the Windows App Certification Kit, and a Store
-  submission. The longest continuous run lasted a few minutes; nothing was run for hours or days.
-
-Known limits and suggested next steps
-  1. Decide the data location and encryption questions above before a Store submission. They are the
-     biggest open risk, and they are decisions about how Vyaprix is meant to be used, not defects.
-  2. Build the package on Windows, install it, and run the Windows App Certification Kit and the
-     two-launch test there. Fix whatever it reports; do not assume it passes.
-  3. Run Vyaprix for several days on a real Windows computer and watch its memory in Task Manager.
-     On Linux the process's memory grew by 5 MB over the 150 rounds, about 45 KB a round in the long
-     run test while every Python count stayed flat; that points at Qt rather than at the program,
-     but only a long Windows run can settle it.
-  4. Two Windows accounts signed in at the same time each run their own Vyaprix on the same shared
-     data. The data file copes (each save is one all-or-nothing step and waits up to ten seconds for
-     the other, and the four-copies test above passed), but a page that is already open shows what
-     was read when it was opened.
-  5. Sign the program and the package with your own certificate for any copy you hand out outside
-     the Store.
+Build 2.5.134 (audit of 5 December 2026), as handed over
+  - Builds 2.5.120 to 2.5.134; one file, no new package, nothing removed; the first start stamped
+    data format 1 (PRAGMA user_version) after saving a copy; build 2.6 raises it to 2.
+  - Tested then: full script 101 of 101, start-up 48 of 48, one-copy 17 of 17, database 47 of 47,
+    one 150-round run (memory +5 MB, 45 KB a round), 22 PDFs identical to build 2.5.119, pip-audit
+    clean on 5 December 2026.
+  - Correction: that 150-round run measured memory only; the counts those notes called flat came
+    from earlier 40-round runs. The runs of build 2.6.146 measured them all.
 
 End of file.
