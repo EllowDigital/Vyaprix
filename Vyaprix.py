@@ -60,7 +60,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon,
     QImage, QImageReader, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPixmapCache,
-    QRadialGradient, QRegularExpressionValidator, QShortcut, QValidator,
+    QRadialGradient, QRegularExpressionValidator, QShortcut, QTextCursor, QValidator,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -130,9 +130,9 @@ else:
 # with this program, not in this file: when a new build is handed over, change the three values below and add the
 # build to that file.
 APP_NAME: str          = "Vyaprix"
-APP_VERSION: str       = "v2.5"
-APP_BUILD_VERSION: str = "2.5.134"
-APP_RELEASE_DATE: str  = "5 December 2026"
+APP_VERSION: str       = "v2.6"
+APP_BUILD_VERSION: str = "2.6.146"
+APP_RELEASE_DATE: str  = "7 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -1027,7 +1027,8 @@ LIST_SPECS: Tuple[ListSpec, ...] = (
         ("Payment method", "Asks for", "Payments recorded"),
         extra_caption="When recording a payment, ask for", extra_input="reference",
         extra_help="This decides what the Reference box asks for when you record a payment made this way.",
-        note="Payments that were already recorded keep the name they were saved with.",
+        note="The first method is the one offered first when a payment is recorded. Payments that were already recorded "
+             "keep the name they were saved with.",
         standard=tuple((mode, STANDARD_METHOD_KINDS.get(mode, "optional")) for mode in PAYMENT_MODES)),
     ListSpec(
         KIND_NOTE, "Saved notes", "Saved notes",
@@ -9091,15 +9092,18 @@ class ClientDialog(_EditDialog):
 class _UnitRateRow(QWidget):
     """One "unit | rate | x" line of the catalog dialog's "also sold per" list."""
     remove_requested = Signal(object)
+    lists_changed = Signal()                 # the person changed their units from here (right-click menu)
 
     def __init__(self, unit: str = "", rate: float = 0.0, parent: Optional[QWidget] = None):
         super().__init__(parent)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(_ROW_GAP)
-        self.unit_combo = make_editable_combo(UNIT_PRESETS, _UNIT_W + 30, "Unit", 14, advance=False)
+        self.unit_combo = make_editable_combo(unit_choices(), _UNIT_W + 30, "Unit", 14, advance=False)
         self.unit_combo.setCurrentText(unit)
-        self.unit_combo.setToolTip("The other unit this item is sold in (pick one or type your own)")
+        self.unit_combo.setToolTip("The other unit this item is sold in (pick one or type your own).\n"
+                                   "Right-click to keep it in your units.")
+        ListMenu(self.unit_combo, KIND_UNIT, self.lists_changed.emit)
         lay.addWidget(self.unit_combo)
         self.rate_edit = make_money_edit(rate, _AMOUNT_W + 10, "The rate for one of this unit", advance=False)
         lay.addWidget(self.rate_edit)
@@ -9117,10 +9121,15 @@ class _UnitRateRow(QWidget):
     def values(self) -> Tuple[str, float]:
         return self.unit_combo.currentText().strip(), safe_float(self.rate_edit.text())
 
+    def refresh_managed_lists(self) -> None:
+        """The person's units changed: offer the new list (the unit typed or chosen stays)."""
+        refill_combo(self.unit_combo, unit_choices())
+
 
 class _UnitRatesEditor(QWidget):
     """The "also sold per ..." list: the other units one catalog item is sold in, each with its own rate
     ("Tent": Nos 500 -- Day 150 -- Week 800)."""
+    lists_changed = Signal()                 # one of its rows changed the person's units
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -9144,6 +9153,7 @@ class _UnitRatesEditor(QWidget):
     def add_row(self, unit: str = "", rate: float = 0.0) -> _UnitRateRow:
         row = _UnitRateRow(unit, rate)
         row.remove_requested.connect(self.remove_row)
+        row.lists_changed.connect(self.lists_changed)
         self._rows_layout.addWidget(row)
         self.rows.append(row)
         return row
@@ -9165,6 +9175,10 @@ class _UnitRatesEditor(QWidget):
         """The (unit, rate) pairs that have a unit name -- a row left blank is ignored."""
         return [vals for vals in (row.values() for row in self.rows) if vals[0]]
 
+    def refresh_managed_lists(self) -> None:
+        for row in self.rows:
+            row.refresh_managed_lists()
+
 
 class CatalogItemDialog(_EditDialog):
     """Add or edit a single Product & Service Catalog entry: its name, description, unit and rate, the HSN/SAC code and
@@ -9182,8 +9196,10 @@ class CatalogItemDialog(_EditDialog):
         self.desc_text = self._multiline("Description (optional)", 3)
         self._add_field("Description", self.desc_text)
 
-        self.unit_combo = make_editable_combo(UNIT_PRESETS, 190, "e.g. Nos, Day, Plate", 14, advance=False)
-        self.unit_combo.setToolTip("The unit the usual rate is for, such as Nos, Day or Plate (pick one or type your own)")
+        self.unit_combo = make_editable_combo(unit_choices(), 190, "e.g. Nos, Day, Plate", 14, advance=False)
+        self.unit_combo.setToolTip("The unit the usual rate is for, such as Nos, Day or Plate (pick one or type your own).\n"
+                                   "Right-click to keep it in your units.")
+        ListMenu(self.unit_combo, KIND_UNIT, self.refresh_managed_lists)
         self.amount_entry = QLineEdit()
         # UX polish: strict numeric controls (same as the Tk build)
         restrict_to_decimal(self.amount_entry)
@@ -9195,11 +9211,24 @@ class CatalogItemDialog(_EditDialog):
         self.hsn_entry.setToolTip("The HSN code for goods or the SAC code for services (2 to 8 digits). "
                                   "It is printed under the item on the invoice.")
         restrict_to_digits(self.hsn_entry, 8)
-        self.gst_combo = make_editable_combo(GST_RATE_PRESETS, 190, "not set", 6, advance=False)
+        self.gst_combo = make_editable_combo(gst_rate_choices(), 190, "not set", 6, advance=False)
         self.gst_combo.lineEdit().setValidator(_DecimalValidator(2, self.gst_combo))
         self.gst_combo.setToolTip("The GST rate this item is usually charged at. Leave it empty to use the invoice's "
-                                  "own rate.")
-        self._add_pair(("HSN / SAC Code", self.hsn_entry), ("GST Rate (%)", self.gst_combo))
+                                  "own rate.\nRight-click to keep it in your GST rates.")
+        ListMenu(self.gst_combo, KIND_GST, self.refresh_managed_lists)
+        self._add_pair(("HSN / SAC Code", self.hsn_entry), ("GST Rate (%)", self.gst_combo), space_after=2)
+        links = QHBoxLayout()
+        links.setSpacing(2)
+        self.manage_units_btn = make_button("My Units…", "link", self._manage_units,
+                                            tooltip="Add your own units, or change the list (Multi Manager)")
+        self.manage_rates_btn = make_button("My GST Rates…", "link", self._manage_rates,
+                                            tooltip="Add your own GST rates, or change the list (Multi Manager)")
+        for button in (self.manage_units_btn, self.manage_rates_btn):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            links.addWidget(button)
+        links.addStretch(1)
+        self._root.addLayout(links)
+        self._root.addSpacing(10)
 
         self._root.addWidget(make_label("Also Sold In Other Units", "h3"))
         self._root.addSpacing(2)
@@ -9207,6 +9236,7 @@ class CatalogItemDialog(_EditDialog):
                                         "unit fills in its rate.", "muted", wrap=True))
         self._root.addSpacing(6)
         self.units_editor = _UnitRatesEditor()
+        self.units_editor.lists_changed.connect(self.refresh_managed_lists)
         self._root.addWidget(self.units_editor)
         self._root.addSpacing(15)
 
@@ -9225,6 +9255,21 @@ class CatalogItemDialog(_EditDialog):
 
         self._add_buttons("💾 Save", self._save)
         self.title_entry.setFocus()
+
+    def refresh_managed_lists(self) -> None:
+        """The person's units or GST rates changed: every pick-list in this window offers the new lists (what is typed or
+        chosen in them stays)."""
+        refill_combo(self.unit_combo, unit_choices())
+        refill_combo(self.gst_combo, gst_rate_choices())
+        self.units_editor.refresh_managed_lists()
+
+    def _manage_units(self) -> None:
+        if manage_list(self, self.db_manager, KIND_UNIT):
+            self.refresh_managed_lists()
+
+    def _manage_rates(self) -> None:
+        if manage_list(self, self.db_manager, KIND_GST):
+            self.refresh_managed_lists()
 
     def _add_pair(self, left: Tuple[str, QWidget], right: Tuple[str, QWidget], space_after: int = 12) -> None:
         """Two labelled fields side by side."""
@@ -9339,10 +9384,25 @@ class RecordPaymentDialog(_EditDialog):
         self._add_field("Amount received", self.amount_edit)
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(PAYMENT_MODES)
-        self.mode_combo.setCurrentText("Cash")
+        self.mode_combo.addItems(payment_mode_names())
+        self.mode_combo.setCurrentIndex(0)                 # the first method of the person's list is offered first
+        self.mode_combo.setToolTip("How the money was paid. Right-click to change the list of payment methods.")
         guard_wheel(self.mode_combo)
-        self._add_field("Paid by", self.mode_combo)
+        ListMenu(self.mode_combo, KIND_METHOD, self._methods_changed)
+        head = QHBoxLayout()
+        paid_by = make_label("Paid by", "h3")
+        head.addWidget(paid_by)
+        head.addStretch(1)
+        self.methods_btn = make_button("My Payment Methods…", "link", self._manage_methods,
+                                       tooltip="Add your own payment methods, or change the list (Multi Manager)")
+        self.methods_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        head.addWidget(self.methods_btn)
+        self._root.addLayout(head)
+        self._root.addSpacing(4)
+        self._root.addWidget(self.mode_combo)
+        self._root.addSpacing(12)
+        paid_by.setBuddy(self.mode_combo)
+        self.mode_combo.setAccessibleName("Paid by")
 
         self.reference_label = make_label("Reference", "h3")
         self.reference_edit = QLineEdit()
@@ -9365,7 +9425,7 @@ class RecordPaymentDialog(_EditDialog):
 
     def _on_mode_changed(self, mode: str) -> None:
         """The reference box asks for what the chosen payment method has: a UTR, a cheque number, a reference ..."""
-        spec = PAYMENT_REFERENCE_FIELDS.get(mode)
+        spec = payment_reference_spec(mode)
         self.reference_label.setVisible(spec is not None)
         self.reference_edit.setVisible(spec is not None)
         if spec is None:
@@ -9383,6 +9443,15 @@ class RecordPaymentDialog(_EditDialog):
         if self.isVisible():
             self.adjustSize()
 
+    def _methods_changed(self) -> None:
+        """The person changed their payment methods from this window: offer the new list and ask the Reference box again."""
+        refill_combo(self.mode_combo, payment_mode_names())
+        self._on_mode_changed(self.mode_combo.currentText())
+
+    def _manage_methods(self) -> None:
+        if manage_list(self, self.db_manager, KIND_METHOD):
+            self._methods_changed()
+
     def _save(self):
         amount = safe_float(self.amount_edit.text())
         if amount <= 0:
@@ -9390,7 +9459,7 @@ class RecordPaymentDialog(_EditDialog):
             self.amount_edit.setFocus()
             return
         mode = self.mode_combo.currentText()
-        reference = self.reference_edit.text().strip() if mode in PAYMENT_REFERENCE_FIELDS else ""
+        reference = self.reference_edit.text().strip() if payment_reference_spec(mode) is not None else ""
         if problem := payment_reference_problem(mode, reference):
             Messagebox.show_error("Check the reference", problem, parent=self)
             self.reference_edit.setFocus()
@@ -11560,11 +11629,14 @@ class SettingsFrame(QWidget):
 
         card = _SettingsCard("Terms and notes")
         self.pay_terms = self._entry("Due on Receipt")
+        self.pay_terms_field = ChoiceField(self.pay_terms, KIND_TERMS, "Default payment terms")
+        self._track(self.pay_terms)
         self.payment_notes_text = self._multiline(
             "Anything else to show on the invoice -- cheque instructions, a late-fee policy, "
             "alternate payment methods, etc.", 3)
-        card.add(self._field("Default payment terms", self.pay_terms,
-                             "Each new invoice starts with this; you can change it on the invoice."))
+        card.add(self._field("Default payment terms", self.pay_terms_field,
+                             "Each new invoice starts with this; you can change it on the invoice. The arrow offers your "
+                             "payment terms from Multi Manager."))
         card.add(self._field("Payment notes", self.payment_notes_text, optional=True))
         page.add(card)
 
@@ -15740,6 +15812,7 @@ class _ItemRow(QWidget):
     remove_requested = Signal(object)        # this row asks the form to delete it
     title_picked = Signal(object, str)       # (row, title) -- a catalog title was chosen
     title_edited = Signal(object, str)       # (row, title) -- the title text changed (any way)
+    lists_changed = Signal()                 # the person changed their units or GST rates from this row (right-click menu)
 
     def __init__(self, titles: List[str], title: str = "", description: str = "", amount: float = 0.0,
                  discount: float = 0.0, parent: Optional[QWidget] = None):
@@ -15765,9 +15838,11 @@ class _ItemRow(QWidget):
         self.qty_edit = make_qty_edit(1.0)
         self.qty_edit.textChanged.connect(self._on_edited)
         top.addWidget(self.qty_edit)
-        self.unit_combo = make_editable_combo(UNIT_PRESETS, _UNIT_W, "Unit", 14)
-        self.unit_combo.setToolTip("Unit of measure: pick one or type your own (Nos, Day, Plate, Sq.ft ...)")
+        self.unit_combo = make_editable_combo(unit_choices(), _UNIT_W, "Unit", 14)
+        self.unit_combo.setToolTip("Unit of measure: pick one or type your own (Nos, Day, Plate, Sq.ft ...).\n"
+                                   "Right-click to keep it in your units, or to change the list.")
         self.unit_combo.activated.connect(self._on_unit_activated)
+        ListMenu(self.unit_combo, KIND_UNIT, self._lists_changed)
         top.addWidget(self.unit_combo)
         self.amount_edit = make_money_edit(amount, _AMOUNT_W, "Rate: the price of one unit (before any discount)")
         self.amount_edit.textChanged.connect(self._on_edited)
@@ -15806,9 +15881,11 @@ class _ItemRow(QWidget):
         second.addWidget(self.hsn_edit)
         self.gst_caption = make_label("GST %", "muted")
         second.addWidget(self.gst_caption)
-        self.gst_combo = make_editable_combo(GST_RATE_PRESETS, _GST_W, "%", 6)
+        self.gst_combo = make_editable_combo(gst_rate_choices(), _GST_W, "%", 6)
         self.gst_combo.lineEdit().setValidator(_DecimalValidator(2, self.gst_combo))
-        self.gst_combo.setToolTip("GST rate of this item (pick one or type your own)")
+        self.gst_combo.setToolTip("GST rate of this item (pick one or type your own).\n"
+                                  "Right-click to keep it in your GST rates, or to change the list.")
+        ListMenu(self.gst_combo, KIND_GST, self._lists_changed)
         self.gst_combo.setCurrentText("18")
         self.gst_combo.lineEdit().textEdited.connect(self._on_gst_touched)
         self.gst_combo.activated.connect(self._on_gst_touched)
@@ -15842,6 +15919,21 @@ class _ItemRow(QWidget):
 
     def _on_gst_touched(self, *_):
         self._gst_touched = True
+
+    def _lists_changed(self) -> None:
+        """The person changed their units or GST rates from this row: it offers the new lists, and so does the form."""
+        self.refresh_managed_lists()
+        self.lists_changed.emit()
+
+    def refresh_managed_lists(self) -> None:
+        """The person's units or GST rates changed: offer the new lists (what is typed or chosen in the boxes stays)."""
+        refill_combo(self.unit_combo, self._unit_names())
+        refill_combo(self.gst_combo, gst_rate_choices())
+
+    def _unit_names(self) -> List[str]:
+        """What the unit list offers: the units of the picked catalog item first, then every unit of the person's list."""
+        taken = {unit.casefold() for unit in self._dropdown_units}
+        return self._dropdown_units + [u for u in unit_choices() if u.casefold() not in taken]
 
     def _on_unit_activated(self, index: int):
         """A unit chosen from the list loads that unit's saved rate when the catalog has one for this item."""
@@ -15897,13 +15989,7 @@ class _ItemRow(QWidget):
         if wanted == self._dropdown_units:
             return
         self._dropdown_units = wanted
-        current = self.unit_combo.currentText()
-        self.unit_combo.blockSignals(True)
-        self.unit_combo.clear()
-        self.unit_combo.addItems(wanted + [u for u in UNIT_PRESETS if u.casefold() not in {w.casefold() for w in wanted}])
-        self.unit_combo.setCurrentIndex(-1)
-        self.unit_combo.setCurrentText(current)
-        self.unit_combo.blockSignals(False)
+        refill_combo(self.unit_combo, self._unit_names())
 
     def apply_catalog(self, entry: Dict[str, Any]) -> None:
         """Fill the line from a catalog item: rate, unit, HSN/SAC and GST rate (a quantity already typed stays)."""
@@ -15983,11 +16069,15 @@ class _PaymentRow(QWidget):
     """One line of the payment ledger: date, amount, mode, note."""
     changed = Signal()
     remove_requested = Signal(object)
+    lists_changed = Signal()                 # the person changed their payment methods from this row (right-click menu)
 
-    def __init__(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: str = "Cash", note: str = "",
+    def __init__(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: Optional[str] = None, note: str = "",
                  payment_id: Optional[int] = None, parent: Optional[QWidget] = None, reference: str = ""):
         super().__init__(parent)
         self.payment_id = payment_id
+        # A payment that was saved with a reference keeps showing it, even when its payment method no longer asks for one
+        # (until another method is chosen): opening and saving an invoice must never drop what was recorded.
+        self._keep_stored_reference = bool(str(reference or "").strip())
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 6, 0, 0)
         lay.setSpacing(6)
@@ -16006,10 +16096,12 @@ class _PaymentRow(QWidget):
         row.addWidget(self.amount_edit)
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(PAYMENT_MODES)
-        self.mode_combo.setCurrentText(mode if mode in PAYMENT_MODES else "Cash")
+        self.mode_combo.addItems(payment_mode_names())
+        self._select_mode(mode)
         self.mode_combo.setFixedWidth(_MODE_W)
+        self.mode_combo.setToolTip("How the money was paid. Right-click to change the list of payment methods.")
         guard_wheel(self.mode_combo)
+        ListMenu(self.mode_combo, KIND_METHOD, self._methods_changed)
         row.addWidget(self.mode_combo)
 
         # The reference box changes with the payment method: a UPI payment asks for its 12-digit UTR, a cheque for its
@@ -16023,7 +16115,7 @@ class _PaymentRow(QWidget):
         advance_on_enter(self.reference_edit)
         self._digits_only = QRegularExpressionValidator(QRegularExpression(r"^\d*$"), self.reference_edit)   # one, reused
         row.addWidget(self.reference_edit)
-        self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
+        self.mode_combo.currentTextChanged.connect(self._mode_picked)
 
         self.note_edit = QLineEdit(note)
         self.note_edit.setPlaceholderText("Note (optional)")
@@ -16042,9 +16134,32 @@ class _PaymentRow(QWidget):
         lay.addWidget(hline())
         self._on_mode_changed(self.mode_combo.currentText())
 
-    def _on_mode_changed(self, mode: str) -> None:
+    def _select_mode(self, mode: Optional[str]) -> None:
+        """Shows the payment method `mode` (nothing given: the first one of the person's list). A method that is not in the
+        list any more -- it was removed or renamed after this payment was recorded -- is added to this row's list, so that
+        opening and saving the invoice never changes what was recorded."""
+        mode = str(mode or "").strip()
+        index = self.mode_combo.findText(mode, Qt.MatchFlag.MatchFixedString) if mode else 0
+        if index < 0:
+            self.mode_combo.addItem(mode)
+            index = self.mode_combo.count() - 1
+        self.mode_combo.setCurrentIndex(index)
+
+    def _reference_spec(self, mode: str) -> Optional[Tuple[str, str, bool, int]]:
+        """What the reference box asks for with the payment method `mode`: None when it asks for nothing."""
+        spec = payment_reference_spec(mode)
+        if spec is None and self._keep_stored_reference:
+            return REFERENCE_KINDS["optional"][1]                # a recorded reference is shown, not hidden and dropped
+        return spec
+
+    def _mode_picked(self, mode: str) -> None:
+        """Another payment method was chosen: the reference box follows it, whatever the old payment had recorded."""
+        self._keep_stored_reference = False
+        self._on_mode_changed(mode)
+
+    def _on_mode_changed(self, mode: str, clear_misfits: bool = True) -> None:
         """Re-shape the reference box for the chosen payment method (what it asks for, what it accepts)."""
-        spec = PAYMENT_REFERENCE_FIELDS.get(mode)
+        spec = self._reference_spec(mode)
         self.reference_edit.setVisible(spec is not None)
         if spec is None:
             return
@@ -16054,13 +16169,24 @@ class _PaymentRow(QWidget):
         self.reference_edit.setValidator(self._digits_only if digits_only else None)
         self.reference_edit.setMaxLength(longest)
         text = self.reference_edit.text()
-        if digits_only and text and not text.isdigit():
+        if clear_misfits and digits_only and text and not text.isdigit():
             self.reference_edit.clear()                          # what was typed for another method does not fit this one
-        elif len(text) > longest:
+        elif clear_misfits and len(text) > longest:
             self.reference_edit.setText(text[:longest])
 
+    def _methods_changed(self) -> None:
+        """The person changed their payment methods from this row: it offers the new list (and so does the form)."""
+        self.refresh_managed_lists()
+        self.lists_changed.emit()
+
+    def refresh_managed_lists(self) -> None:
+        """The person's payment methods changed: offer the new list. The method shown stays, and so does what was typed in
+        the reference box; the box only asks for what the method now asks for."""
+        refill_combo(self.mode_combo, payment_mode_names())
+        self._on_mode_changed(self.mode_combo.currentText(), clear_misfits=False)
+
     def _has_reference(self) -> bool:
-        return self.mode_combo.currentText() in PAYMENT_REFERENCE_FIELDS
+        return self._reference_spec(self.mode_combo.currentText()) is not None
 
     def _on_remove(self, _checked: bool = False):
         self.remove_requested.emit(self)
@@ -16122,6 +16248,7 @@ class InvoiceFormFrame(QWidget):
     NOUN = "invoice"
     NOUN_TITLE = "Invoice"          # the name as it stands in a title or on a button: "New Invoice", "Save Invoice"
     NUMBER_NAME = "Invoice"         # ... and in front of "Number" in a message: "Invoice Number cannot contain ..."
+    TERMS_SET_DUE_DATE = True       # a payment term from the person's list that has a number of days sets the due date
 
     def __init__(self, parent, controller):
         super().__init__(parent)
@@ -16309,7 +16436,11 @@ class InvoiceFormFrame(QWidget):
         self.payment_terms_entry = QLineEdit()
         self.payment_terms_entry.setPlaceholderText("e.g. Due on Receipt, Net 15")
         advance_on_enter(self.payment_terms_entry)
-        lay.addWidget(self._labeled("Payment Terms", self.payment_terms_entry))
+        self.terms_field = ChoiceField(self.payment_terms_entry, KIND_TERMS, "Payment Terms")
+        self.terms_field.chosen.connect(self._on_terms_chosen)
+        terms_row = self._labeled("Payment Terms", self.terms_field)
+        terms_row.label.setBuddy(self.payment_terms_entry)
+        lay.addWidget(terms_row)
 
         self.po_entry = QLineEdit()
         self.po_entry.setMaxLength(60)
@@ -16373,7 +16504,9 @@ class InvoiceFormFrame(QWidget):
         format_as_decimal_on_blur(self.tax_rate_entry)
         self.tax_rate_entry.textChanged.connect(self._on_default_rate_changed)
         advance_on_enter(self.tax_rate_entry)
-        self._tax_rate_row = self._labeled("GST / Tax Rate (%)", self.tax_rate_entry)
+        self.rate_field = ChoiceField(self.tax_rate_entry, KIND_GST, "GST / Tax Rate (%)")
+        self._tax_rate_row = self._labeled("GST / Tax Rate (%)", self.rate_field)
+        self._tax_rate_row.label.setBuddy(self.tax_rate_entry)
         lay.addWidget(self._tax_rate_row)
 
         self.gst_type_combo = QComboBox()
@@ -16430,7 +16563,7 @@ class InvoiceFormFrame(QWidget):
         row.addWidget(right, 1)
         parent.addLayout(row)
 
-        self.gst_dependents = [self.tax_mode_combo, self.tax_rate_entry, self.gst_type_combo, self.place_combo,
+        self.gst_dependents = [self.tax_mode_combo, self.rate_field, self.tax_rate_entry, self.gst_type_combo, self.place_combo,
                                self.reverse_toggle]
 
     def _fill_template_combo(self):
@@ -16478,6 +16611,45 @@ class InvoiceFormFrame(QWidget):
     def _on_tax_mode_changed(self, _index: int = 0):
         self._apply_field_states()
         self._recalc_totals()
+
+    def _on_terms_chosen(self, name: str) -> None:
+        """A payment term was picked from the person's list. When the term has a number of days, the due date follows it
+        (an invoice only: a quotation's date is the day its offer ends, and a recurring invoice takes its due dates from the
+        terms when it makes each invoice)."""
+        days = MANAGED.days_for_terms(name)
+        if days is not None and self.TERMS_SET_DUE_DATE:
+            self._set_due_from_terms(days)
+
+    def _set_due_from_terms(self, days: int) -> None:
+        """Sets the due date to `days` days after the invoice date: with the matching choice of the Due Date list when it has
+        one (On receipt, 7 days ...), else as a date of its own that still follows the invoice date."""
+        index = self.due_combo.findData(days)
+        if index > 0:
+            self.due_combo.setCurrentIndex(index)
+            self._on_due_chosen(index)
+        else:
+            self.due_combo.setCurrentIndex(self.due_combo.findData(_DUE_CUSTOM))
+            self._set_due_active(True)
+            self._set_due_in(days)
+
+    def _manage_list(self, kind: str) -> None:
+        """Opens one of the person's lists (units, payment methods ...) in a window of its own; the pick-lists of every row
+        are filled again when the person changed it."""
+        if manage_list(self.controller, self.db_manager, kind):
+            self._refresh_row_lists()
+
+    def _manage_units(self) -> None:
+        self._manage_list(KIND_UNIT)
+
+    def _manage_methods(self) -> None:
+        self._manage_list(KIND_METHOD)
+
+    def _refresh_row_lists(self) -> None:
+        """The person changed a list: every item row and payment row offers the new lists (what is typed stays)."""
+        for item_row in self.item_rows:
+            item_row.refresh_managed_lists()
+        for payment_row in self.payment_rows:
+            payment_row.refresh_managed_lists()
 
     def _on_default_rate_changed(self, *_):
         """The invoice's (default) GST rate was edited: lines whose own rate was never chosen follow it."""
@@ -16630,6 +16802,10 @@ class InvoiceFormFrame(QWidget):
         self.add_item_btn = make_button("＋  Add Item  (Ctrl+Shift+A)", "secondary-outline", self._add_item_row_clicked,
                                         tooltip="Add a blank item row (Ctrl+Shift+A or Ctrl+Plus)")
         row.addWidget(self.add_item_btn)
+        self.units_btn = make_button("My Units…", "link", self._manage_units,
+                                     tooltip="Add your own units (Pair, Bundle, Hour ...), or change the list (Multi Manager)")
+        self.units_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        row.addWidget(self.units_btn)
         row.addStretch()
         lay.addLayout(row)
         parent.addWidget(card)
@@ -16647,6 +16823,7 @@ class InvoiceFormFrame(QWidget):
             self._on_item_title_edited(row, row.title_edit.text())          # offer the units its catalog item is sold in
         row.changed.connect(self._recalc_totals)
         row.remove_requested.connect(self._remove_item_row)
+        row.lists_changed.connect(self._refresh_row_lists)
         row.title_picked.connect(self._on_catalog_picked)
         row.title_edited.connect(self._on_item_title_edited)
         for last in (row.hsn_edit, row.gst_combo):                            # Enter in the last field starts the next row
@@ -16722,6 +16899,10 @@ class InvoiceFormFrame(QWidget):
         row = QHBoxLayout()
         self.add_payment_btn = make_button("＋  Add Payment", "secondary-outline", self._add_payment_row_clicked)
         row.addWidget(self.add_payment_btn)
+        self.methods_btn = make_button("My Payment Methods…", "link", self._manage_methods,
+                                       tooltip="Add your own payment methods, or change the list (Multi Manager)")
+        self.methods_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        row.addWidget(self.methods_btn)
         row.addStretch()
         lay.addLayout(row)
         parent.addWidget(card)
@@ -16729,11 +16910,12 @@ class InvoiceFormFrame(QWidget):
     def _add_payment_row_clicked(self):
         self._add_payment_row()
 
-    def _add_payment_row(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: str = "Cash",
+    def _add_payment_row(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: Optional[str] = None,
                          note: str = "", payment_id: Optional[int] = None, reference: str = "") -> _PaymentRow:
         row = _PaymentRow(amount, payment_date, mode, note, payment_id, reference=reference)
         row.changed.connect(self._recalc_totals)
         row.remove_requested.connect(self._remove_payment_row)
+        row.lists_changed.connect(self._refresh_row_lists)
         row.set_editable(not self.no_charge_toggle.isChecked())
         self.payments_layout.addWidget(row)
         self.payment_rows.append(row)
@@ -16779,9 +16961,19 @@ class InvoiceFormFrame(QWidget):
 
         left = QVBoxLayout()
         left.setSpacing(2)
-        left.addWidget(_caption("Note to the customer"))
+        notes_head = QHBoxLayout()
+        notes_head.addWidget(_caption("Note to the customer"))
+        notes_head.addStretch()
+        self.saved_notes_btn = make_button("Saved notes ▾", "link",
+                                           tooltip="Add one of your saved notes to this box, or change your saved notes "
+                                                   "(Multi Manager)")
+        self.saved_notes_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        notes_head.addWidget(self.saved_notes_btn)
+        left.addLayout(notes_head)
         self.customer_notes_text = self._text_box("e.g. Thank you for your business!")
+        self.customer_notes_text.setAccessibleName("Note to the customer")
         left.addWidget(self.customer_notes_text)
+        self._saved_notes_menu = SavedTextMenu(self.saved_notes_btn, KIND_NOTE, self.customer_notes_text)
         row.addLayout(left, 1)
 
         right = QVBoxLayout()
@@ -16789,6 +16981,11 @@ class InvoiceFormFrame(QWidget):
         head = QHBoxLayout()
         head.addWidget(_caption("Terms & Conditions"))
         head.addStretch()
+        self.saved_terms_btn = make_button("Saved terms ▾", "link",
+                                           tooltip="Add one of your saved terms to this box, or change your saved terms "
+                                                   "(Multi Manager)")
+        self.saved_terms_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        head.addWidget(self.saved_terms_btn)
         self.default_terms_btn = make_button("Use default terms", "link", self._use_default_terms,
                                              tooltip="Fill this box with the default terms from Settings > Invoice Design")
         self.default_terms_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -16797,6 +16994,7 @@ class InvoiceFormFrame(QWidget):
         self.terms_text = self._text_box("e.g. Payment within 15 days. Late fee 2% per month.")
         self.terms_text.setAccessibleName("Terms and conditions")
         right.addWidget(self.terms_text)
+        self._saved_terms_menu = SavedTextMenu(self.saved_terms_btn, KIND_CONDITIONS, self.terms_text)
         row.addLayout(right, 1)
         lay.addLayout(row)
         parent.addWidget(card)
@@ -16805,7 +17003,9 @@ class InvoiceFormFrame(QWidget):
         """A box that will not be printed is greyed out (its text is kept, in case the choice is changed back)."""
         choice = self.print_extras_combo.currentData() or "both"
         self.customer_notes_text.setEnabled(choice in ("both", "notes"))
+        self.saved_notes_btn.setEnabled(choice in ("both", "notes"))
         self.terms_text.setEnabled(choice in ("both", "terms"))
+        self.saved_terms_btn.setEnabled(choice in ("both", "terms"))
         self.default_terms_btn.setEnabled(choice in ("both", "terms"))
 
     def _use_default_terms(self):
@@ -17523,6 +17723,7 @@ class QuotationFormFrame(InvoiceFormFrame):
     NOUN = "quotation"
     NOUN_TITLE = "Quotation"
     NUMBER_NAME = "Quotation"
+    TERMS_SET_DUE_DATE = False                       # its date is the day the offer ends, not a due date
 
     def __init__(self, parent, controller):
         super().__init__(parent, controller)
@@ -17655,6 +17856,7 @@ class RecurringFormFrame(InvoiceFormFrame):
     NOUN = "recurring invoice"
     NOUN_TITLE = "Recurring Invoice"
     NUMBER_NAME = "Recurring"
+    TERMS_SET_DUE_DATE = False                       # each invoice it makes takes its due date from the terms
     SHOWN_DATES = 4                                  # how many of the coming dates are listed under the schedule
     DEFAULT_COUNT = 12                               # "After a number of invoices" starts at a year of months
 
@@ -17703,6 +17905,7 @@ class RecurringFormFrame(InvoiceFormFrame):
         self.repeat_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.repeat_combo.setMinimumContentsLength(10)
         self.repeat_combo.setToolTip("How often an invoice is made: every week, month, quarter or year.")
+        self.repeat_combo.setAccessibleName("Repeats")
         guard_wheel(self.repeat_combo)
         self.repeat_combo.currentIndexChanged.connect(self._schedule_changed)
         self._repeat_row = self._labeled("Repeats", self.repeat_combo)
@@ -17714,6 +17917,7 @@ class RecurringFormFrame(InvoiceFormFrame):
         self.end_combo.setMinimumContentsLength(10)
         self.end_combo.setToolTip("When the invoices stop: never (until you stop it), after a number of invoices, or after a "
                                   "last date.")
+        self.end_combo.setAccessibleName("Stops")
         guard_wheel(self.end_combo)
         self.end_combo.currentIndexChanged.connect(self._on_end_changed)
         self._end_row = self._labeled("Stops", self.end_combo)
@@ -17723,6 +17927,7 @@ class RecurringFormFrame(InvoiceFormFrame):
         self.end_count_spin.setValue(self.DEFAULT_COUNT)
         self.end_count_spin.setMaximumWidth(130)
         self.end_count_spin.setToolTip("How many invoices it makes in all. The ones it has already made count too.")
+        self.end_count_spin.setAccessibleName("Number of Invoices")
         guard_wheel(self.end_count_spin)
         advance_on_enter(self.end_count_spin)
         self.end_count_spin.valueChanged.connect(self._schedule_changed)
@@ -17730,6 +17935,7 @@ class RecurringFormFrame(InvoiceFormFrame):
 
         self.end_date_edit = make_date_edit()
         self.end_date_edit.setToolTip("No invoice is dated after this day.")
+        self.end_date_edit.setAccessibleName("Last Date")
         advance_on_enter(self.end_date_edit)
         self.end_date_edit.dateChanged.connect(self._on_end_date_edited)
         self._end_date_row = self._labeled("Last Date", self.end_date_edit)
@@ -19573,7 +19779,7 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+N", DashboardFrame,   self._sc_new_invoice,      "New Invoice", around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", ClientsFrame,     self._sc_new_client,       "New Client",  around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", CatalogFrame,     self._sc_new_catalog_item, "New Item",    around, display="Ctrl+N")
-        sc.register_contextual("Ctrl+N", MultiManagerFrame, self._sc_new_list_entry, "Add to the List in Multi Manager", around,
+        sc.register_contextual("Ctrl+N", MultiManagerFrame, self._sc_new_list_entry, "Add to the List on Screen", around,
                                display="Ctrl+N")
         sc.register_contextual("Ctrl+N", QuotationsFrame,  self._sc_new_quotation,    "New Quotation", around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", QuotationFormFrame, self._sc_new_quotation,  "New Quotation", around, show_in_reference=False)
