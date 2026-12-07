@@ -60,7 +60,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon,
     QImage, QImageReader, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPixmapCache,
-    QRadialGradient, QRegularExpressionValidator, QShortcut, QValidator,
+    QRadialGradient, QRegularExpressionValidator, QShortcut, QTextCursor, QValidator,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -130,9 +130,9 @@ else:
 # with this program, not in this file: when a new build is handed over, change the three values below and add the
 # build to that file.
 APP_NAME: str          = "Vyaprix"
-APP_VERSION: str       = "v2.5"
-APP_BUILD_VERSION: str = "2.5.134"
-APP_RELEASE_DATE: str  = "5 December 2026"
+APP_VERSION: str       = "v2.6"
+APP_BUILD_VERSION: str = "2.6.146"
+APP_RELEASE_DATE: str  = "7 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -435,10 +435,11 @@ NO_PAYMENT_TERMS: str = "No payment required"
 
 
 def payment_reference_problem(mode: str, reference: str) -> str:
-    """"" when a payment's reference is fine, else a plain sentence saying what is wrong with it. Only a UPI reference
-    is checked (a UTR has exactly 12 digits); every other reference is free text."""
+    """"" when a payment's reference is fine, else a plain sentence saying what is wrong with it. Only a UPI-style
+    reference is checked (a UTR has exactly 12 digits: the payment methods that ask for one are the ones set up that way in
+    Multi Manager, UPI to begin with); every other reference is free text."""
     reference = (reference or "").strip()
-    if mode == "UPI" and reference and not (reference.isdigit() and len(reference) == UPI_REFERENCE_LENGTH):
+    if reference and payment_reference_kind(mode) == "upi" and not (reference.isdigit() and len(reference) == UPI_REFERENCE_LENGTH):
         return f"A UPI reference (UTR) has exactly {UPI_REFERENCE_LENGTH} digits. Please check the number or leave it empty."
     return ""
 
@@ -928,6 +929,273 @@ DUE_CHOICES: List[Tuple[str, Optional[int]]] = [("None", None), ("On receipt", 0
 QUOTE_VALID_CHOICES: List[Tuple[str, int]] = [("7 days", 7), ("15 days", 15), ("30 days", 30), ("45 days", 45),
                                               ("60 days", 60), ("90 days", 90), ("Choose a date", _DUE_CUSTOM)]
 
+# --- Multi Manager: the lists a person keeps for their own invoices -------------------------------------------------------
+# Units, GST rates, payment terms, payment methods and the notes and terms they use again and again are kept in the data
+# file (table list_entries), edited on the Multi Manager page and offered by the pick-lists of the invoice form, the items
+# and the payments. The built-in presets above are what each list starts with, and what a list falls back to while the
+# data file has not been read (or cannot be read).
+KIND_UNIT, KIND_GST, KIND_TERMS, KIND_METHOD, KIND_NOTE, KIND_CONDITIONS = (
+    "unit", "gst_rate", "payment_terms", "payment_method", "saved_note", "saved_terms")
+
+#: What a payment method asks for in the "Reference" box of a payment: key -> (how the choice is worded in the editor,
+#: (caption, hint shown in the empty box, digits only, longest entry), or None when no box is shown at all).
+REFERENCE_KINDS: Dict[str, Tuple[str, Optional[Tuple[str, str, bool, int]]]] = {
+    "none":          ("Nothing - no reference is asked for", None),
+    "reference":     ("A reference number", ("Reference / authorization no.", "Reference number", False, 40)),
+    "authorization": ("A card authorization number", ("Reference / authorization no.", "Authorization number", False, 40)),
+    "upi":           ("A UPI transaction ID (12 digits)", ("UPI transaction ID / UTR", "12-digit UTR number", True, 12)),
+    "cheque":        ("A cheque number", ("Cheque number", "Cheque number", False, 20)),
+    "optional":      ("Anything, if the customer gives one", ("Reference (optional)", "Any reference", False, 40)),
+}
+#: how each reference choice reads in the Multi Manager table
+REFERENCE_SHORT: Dict[str, str] = {
+    "none": "Nothing", "reference": "Reference number", "authorization": "Authorization number",
+    "upi": "UPI transaction ID", "cheque": "Cheque number", "optional": "Optional reference",
+}
+#: the reference each built-in payment method has always asked for
+STANDARD_METHOD_KINDS: Dict[str, str] = {
+    "Cash": "none", "UPI": "upi", "Bank Transfer": "reference", "Card": "authorization", "Cheque": "cheque", "Other": "optional",
+}
+UNIT_MEANINGS: Dict[str, str] = {
+    "Nos": "Numbers", "Pcs": "Pieces", "Kg": "Kilogram", "Gm": "Gram", "Ltr": "Litre", "Mtr": "Metre",
+    "Sq.ft": "Square foot", "Sq.mtr": "Square metre",
+}
+#: the payment terms Multi Manager starts with: (the term, the days after the invoice date it falls due)
+STANDARD_PAYMENT_TERMS: List[Tuple[str, str]] = [
+    ("Due on receipt", "0"), ("Net 7", "7"), ("Net 15", "15"), ("Net 30", "30"), ("Net 45", "45"), ("Net 60", "60"),
+    ("Advance payment", "0"),
+]
+UNIT_NAME_MAX, GST_NAME_MAX, TERM_NAME_MAX, METHOD_NAME_MAX, TITLE_MAX = 14, 6, 60, 24, 40
+MEANING_MAX, NOTE_TEXT_MAX, CONDITIONS_TEXT_MAX, TERM_DAYS_MAX = 40, 600, 2000, 365
+
+
+@dataclass(frozen=True)
+class ListSpec:
+    """Everything one Multi Manager list needs to be shown, edited and checked."""
+    kind: str
+    section: str                         # its name in Multi Manager's own menu
+    title: str                           # the heading of its page
+    intro: str                           # one sentence under the heading: what the list is for
+    noun: str                            # one entry in a sentence ("unit"); a_noun adds the right article
+    a_noun: str
+    name_caption: str                    # caption of the first box of the editor
+    name_hint: str
+    name_max: int
+    columns: Tuple[str, str, str]        # headings of the table: (name, the second part, how much it is used)
+    extra_caption: str = ""              # caption of the second box of the editor ("" = the list has none)
+    extra_hint: str = ""
+    extra_max: int = 0
+    extra_input: str = ""                # "text" | "days" | "reference" | "paragraph" ("" = none)
+    extra_required: bool = False
+    name_help: str = ""                  # a line under the first box of the editor, when it needs an explanation
+    extra_help: str = ""                 # ... and under the second
+    note: str = ""                       # a line of advice shown above the table, when the list needs one
+    standard: Tuple[Tuple[str, str], ...] = ()      # what the list starts with: (name, extra)
+
+
+LIST_SPECS: Tuple[ListSpec, ...] = (
+    ListSpec(
+        KIND_UNIT, "Units", "Units of measure",
+        "The units you can choose for the items on an invoice, such as Nos, Kg or Plate. Add your own, put them in the order "
+        "you like, or remove the ones you never use.",
+        "unit", "a unit", "Unit", "e.g. Nos, Day, Plate", UNIT_NAME_MAX, ("Unit", "Meaning", "Items using it"),
+        extra_caption="Meaning (optional)", extra_hint="e.g. Numbers", extra_max=MEANING_MAX, extra_input="text",
+        extra_help="For your own reference only. It is not printed on the invoice.",
+        standard=tuple((unit, UNIT_MEANINGS.get(unit, "")) for unit in UNIT_PRESETS)),
+    ListSpec(
+        KIND_GST, "GST rates", "GST rates",
+        "The GST rates offered when you add an item or choose a rate on an invoice. An invoice can still use any other rate "
+        "that you type in.",
+        "GST rate", "a GST rate", "GST rate (%)", "e.g. 18", GST_NAME_MAX, ("GST rate", "", "Items using it"),
+        name_help="For example 18 or 12.5. The % sign is added for you.",
+        standard=tuple((rate, "") for rate in GST_RATE_PRESETS)),
+    ListSpec(
+        KIND_TERMS, "Payment terms", "Payment terms",
+        "Ready-made payment terms for your invoices, such as Net 15. When a term has a number of days, the due date of the "
+        "invoice is filled in for you.",
+        "payment term", "a payment term", "Payment term", "e.g. Net 15", TERM_NAME_MAX,
+        ("Payment term", "Due after", "Used on invoices"),
+        extra_caption="Due after (days)", extra_hint="e.g. 15", extra_max=3, extra_input="days",
+        extra_help="The due date of an invoice is set this many days after its date. Leave it empty when the term has no "
+                   "fixed number of days.",
+        standard=tuple(STANDARD_PAYMENT_TERMS)),
+    ListSpec(
+        KIND_METHOD, "Payment methods", "Payment methods",
+        "The ways your customers can pay you. For each one, choose what Vyaprix asks for when you record a payment made "
+        "that way, such as a UPI transaction ID or a cheque number.",
+        "payment method", "a payment method", "Payment method", "e.g. UPI, Wallet", METHOD_NAME_MAX,
+        ("Payment method", "Asks for", "Payments recorded"),
+        extra_caption="When recording a payment, ask for", extra_input="reference",
+        extra_help="This decides what the Reference box asks for when you record a payment made this way.",
+        note="The first method is the one offered first when a payment is recorded. Payments that were already recorded "
+             "keep the name they were saved with.",
+        standard=tuple((mode, STANDARD_METHOD_KINDS.get(mode, "optional")) for mode in PAYMENT_MODES)),
+    ListSpec(
+        KIND_NOTE, "Saved notes", "Saved notes",
+        "Short notes for your customers that you use again and again, such as a thank-you line. Add one to an invoice with "
+        "a single click.",
+        "saved note", "a saved note", "Title", "e.g. Thank you", TITLE_MAX, ("Title", "Note", ""),
+        extra_caption="Note", extra_hint="The words printed on the invoice", extra_max=NOTE_TEXT_MAX,
+        extra_input="paragraph", extra_required=True),
+    ListSpec(
+        KIND_CONDITIONS, "Saved terms", "Saved terms & conditions",
+        "Terms and conditions that you use again and again. Add one to an invoice instead of typing it each time.",
+        "set of saved terms", "a set of saved terms", "Title", "e.g. Event terms", TITLE_MAX,
+        ("Title", "Terms & conditions", ""),
+        extra_caption="Terms & conditions", extra_hint="The words printed on the invoice", extra_max=CONDITIONS_TEXT_MAX,
+        extra_input="paragraph", extra_required=True),
+)
+LIST_KINDS: Tuple[str, ...] = tuple(spec.kind for spec in LIST_SPECS)
+LIST_SPEC_BY_KIND: Dict[str, ListSpec] = {spec.kind: spec for spec in LIST_SPECS}
+
+#: one saved entry of a list: its id in the data file, the list it belongs to, its name, its second part (the meaning of a
+#: unit, the days of a payment term, the reference a payment method asks for, the words of a saved note) and, for an entry
+#: that started as a built-in one, the name it started with (so that "Restore the standard entries" never adds it twice)
+ListEntry = namedtuple("ListEntry", "id kind name extra standard_name")
+
+
+def _one_line(text: Any) -> str:
+    """`text` on one line: every run of spaces, tabs and line breaks becomes one space, and anything that cannot be
+    printed is dropped."""
+    return " ".join("".join(ch for ch in str(text or "") if ch.isprintable() or ch.isspace()).split())
+
+
+_GST_RATE_TEXT = re.compile(r"^\d{1,3}(?:\.\d{1,2})?$")
+
+
+def gst_rate_name(value: Any) -> Optional[str]:
+    """A GST rate as the one text it is kept and shown as ("18", "0.25", "12.5"), or None when `value` is not a rate
+    between 0 and 100 with at most two decimals. A % sign and spaces are ignored."""
+    text = str(value if value is not None else "").replace("%", "").strip()
+    if not _GST_RATE_TEXT.match(text):
+        return None
+    number = Decimal(text)
+    if number > 100:
+        return None
+    return format(number.normalize(), "f")
+
+
+def clean_list_entry(kind: str, name: Any, extra: Any = "") -> Tuple[str, str, str]:
+    """(the name, the second part, "") to keep for what the person typed into the entry editor of the list `kind`, or
+    ("", "", a plain sentence saying what to correct)."""
+    spec = LIST_SPEC_BY_KIND.get(kind)
+    if spec is None:
+        return "", "", "That list is not known to this version of Vyaprix."
+    if kind == KIND_GST:
+        clean = gst_rate_name(name)
+        if clean is None:
+            return "", "", "Please type a GST rate between 0 and 100, with up to two decimals, such as 18 or 12.5."
+    else:
+        titled = kind in (KIND_NOTE, KIND_CONDITIONS)
+        clean = _one_line(name)
+        if not clean:
+            return "", "", "Please type a title." if titled else f"Please type the {spec.noun}."
+        if len(clean) > spec.name_max:
+            return "", "", (f"A title can have at most {spec.name_max} characters." if titled
+                            else f"{spec.a_noun[0].upper() + spec.a_noun[1:]} can have at most {spec.name_max} characters.")
+    second = str(extra if extra is not None else "")
+    if spec.extra_input == "days":
+        second = second.strip()
+        if second:
+            if not (second.isascii() and second.isdigit()) or int(second) > TERM_DAYS_MAX:
+                return "", "", f"Please type the days as a whole number from 0 to {TERM_DAYS_MAX}, or leave the box empty."
+            second = str(int(second))
+    elif spec.extra_input == "reference":
+        second = second.strip()
+        if second not in REFERENCE_KINDS:
+            return "", "", "Please choose what should be asked for when a payment is recorded."
+    elif spec.extra_input == "paragraph":
+        second = "\n".join(line.rstrip() for line in second.replace("\r\n", "\n").replace("\r", "\n").strip().split("\n"))
+        second = "".join(ch for ch in second if ch.isprintable() or ch in "\n\t")
+        if not second:
+            return "", "", "Please type the words to be added to the invoice."
+        if len(second) > spec.extra_max:
+            return "", "", f"This can have at most {spec.extra_max} characters; it has {len(second)}."
+    elif spec.extra_input == "text":
+        second = _one_line(second)
+        if len(second) > spec.extra_max:
+            return "", "", f"The meaning can have at most {spec.extra_max} characters."
+    else:
+        second = ""
+    return clean, second, ""
+
+
+class ManagedLists:
+    """The lists kept in Multi Manager, held in memory so that a pick-list never has to ask the data file. The data
+    layer (DatabaseManager.refresh_lists) replaces the whole set after every change. Until that has happened once -- and
+    whenever the data file cannot be read -- `ready` is False and every function below answers with the built-in presets."""
+
+    def __init__(self) -> None:
+        self._by_kind: Dict[str, Tuple[ListEntry, ...]] = {kind: () for kind in LIST_KINDS}
+        self._days: Dict[str, int] = {}
+        self.ready: bool = False
+
+    def publish(self, by_kind: Mapping[str, Iterable[ListEntry]]) -> None:
+        fresh = {kind: tuple(by_kind.get(kind, ())) for kind in LIST_KINDS}
+        days: Dict[str, int] = {}
+        for entry in fresh[KIND_TERMS]:
+            if entry.extra.isdigit():
+                days.setdefault(_one_line(entry.name).casefold(), int(entry.extra))
+        self._by_kind, self._days, self.ready = fresh, days, True
+
+    def entries(self, kind: str) -> Tuple[ListEntry, ...]:
+        return self._by_kind.get(kind, ())
+
+    def days_for_terms(self, terms: Any) -> Optional[int]:
+        return self._days.get(_one_line(terms).casefold())
+
+
+MANAGED = ManagedLists()
+
+
+def managed_names(kind: str, fallback: Iterable[str] = ()) -> List[str]:
+    """The names in the list `kind`, in the person's order -- or `fallback` while the lists have not been read."""
+    return [entry.name for entry in MANAGED.entries(kind)] if MANAGED.ready else list(fallback)
+
+
+def unit_choices() -> List[str]:
+    """The units offered in every unit pick-list."""
+    return managed_names(KIND_UNIT, UNIT_PRESETS)
+
+
+def gst_rate_choices() -> List[str]:
+    """The GST rates offered in every rate pick-list (as text: "18", "0.25")."""
+    return managed_names(KIND_GST, GST_RATE_PRESETS)
+
+
+def payment_term_choices() -> List[str]:
+    """The payment terms offered next to the Payment Terms box."""
+    return managed_names(KIND_TERMS, [name for name, _days in STANDARD_PAYMENT_TERMS])
+
+
+def payment_mode_names() -> List[str]:
+    """The payment methods offered when a payment is recorded. Never empty: the built-in ones when the person's list is."""
+    return managed_names(KIND_METHOD, PAYMENT_MODES) or list(PAYMENT_MODES)
+
+
+def payment_reference_kind(mode: Any) -> str:
+    """What the Reference box of a payment made by `mode` asks for: a key of REFERENCE_KINDS. A method that is in the
+    person's list says it itself; a built-in one keeps what it has always asked for; anything else (a method that was
+    removed from the list later) offers an optional box, so that a reference saved with an old payment is never hidden."""
+    key = _one_line(mode).casefold()
+    for entry in MANAGED.entries(KIND_METHOD) if MANAGED.ready else ():
+        if entry.name.casefold() == key:
+            return entry.extra if entry.extra in REFERENCE_KINDS else "optional"
+    for name, kind in STANDARD_METHOD_KINDS.items():
+        if name.casefold() == key:
+            return kind
+    return "optional"
+
+
+def payment_reference_spec(mode: Any) -> Optional[Tuple[str, str, bool, int]]:
+    """(caption, hint, digits only, longest entry) of the Reference box for `mode`, or None when it has no such box."""
+    return REFERENCE_KINDS[payment_reference_kind(mode)][1]
+
+
+def saved_texts(kind: str) -> List[ListEntry]:
+    """The saved notes (KIND_NOTE) or saved terms (KIND_CONDITIONS) of the person, in their order."""
+    return list(MANAGED.entries(kind))
+
 #: GST state / union-territory codes (the first two digits of a GSTIN) -- the "place of supply" list
 INDIAN_STATES: List[Tuple[str, str]] = [
     ("01", "Jammu and Kashmir"), ("02", "Himachal Pradesh"), ("03", "Punjab"), ("04", "Chandigarh"),
@@ -1258,8 +1526,12 @@ def compose_your_contact(config: Dict[str, Any]) -> str:
 
 def due_days_from_terms(terms: str) -> Optional[int]:
     """How many days after its date a document is due, as the payment terms say it ("Net 15", "30 days" -> 15, 30;
-    "due on receipt", "immediate", "advance" -> 0). None when the terms say nothing about days."""
+    "due on receipt", "immediate", "advance" -> 0). A term from the person's own list in Multi Manager that has a number of
+    days is taken at its word. None when the terms say nothing about days."""
     terms = str(terms or "")
+    chosen = MANAGED.days_for_terms(terms)          # a term from the person's own list says its days itself
+    if chosen is not None:
+        return chosen
     found = re.search(r"\bnet\s*(\d{1,3})\b|\b(\d{1,3})\s*days?\b", terms, re.IGNORECASE)
     if found:
         return int(found.group(1) or found.group(2))
@@ -1390,8 +1662,9 @@ def recurring_made_text(made: List[Mapping[str, Any]]) -> str:
 # =============================================================================
 #  9. DATABASE LAYER
 # =============================================================================
-SCHEMA_VERSION: int = 1         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
+SCHEMA_VERSION: int = 2         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
                                 # migration step to DatabaseManager._init_db; a build never opens a file with a higher number.
+                                # 1 = first numbered layout; 2 = adds the Multi Manager lists (table list_entries)
 DB_BUSY_SECONDS: float = 10.0   # how long a save waits for another copy of Vyaprix that is saving at the very same moment
 AUTO_BACKUP_KEEP: int = 7       # how many daily automatic backups are kept
 
@@ -1421,6 +1694,8 @@ def friendly_db_error(exc: BaseException) -> str:
             return "A client with that name already exists."
         if "catalog.title" in text:
             return "An item with that name already exists."
+        if "list_entries" in text:
+            return "That name is already in this list."
         return "That could not be saved because it clashes with information Vyaprix already has."
     if "locked" in text or "busy" in text:
         return ("Your data is being used by another copy of Vyaprix or another program right now, so this could not be saved. "
@@ -1754,6 +2029,22 @@ class DatabaseManager:
                 """)
                 c.execute("CREATE INDEX IF NOT EXISTS idx_recurring_next    ON recurring_invoices(status, next_date)")
 
+                # --- Multi Manager: the units, GST rates, payment terms, payment methods, saved notes and saved terms the
+                #     person keeps. One table for all six lists (`kind` says which); `extra` is the second part of an
+                #     entry (the meaning of a unit, the days of a payment term, what a payment method asks for, the words
+                #     of a saved note), `standard_name` the built-in name an entry started as ('' for the person's own).
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS list_entries (
+                        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind          TEXT    NOT NULL,
+                        name          TEXT    NOT NULL,
+                        extra         TEXT    NOT NULL DEFAULT '',
+                        position      INTEGER NOT NULL DEFAULT 0,
+                        standard_name TEXT    NOT NULL DEFAULT ''
+                    )
+                """)
+                c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_list_entries_name ON list_entries(kind, name COLLATE NOCASE)")
+
                 # --- indexes for search / sort / filter perf ----------------
                 # One per column DashboardFrame can sort by server-side
                 # (see DatabaseManager.get_invoices_page) or that get_next_
@@ -1770,8 +2061,11 @@ class DatabaseManager:
 
                 if found == 0:      # only a file no versioned build has seen: afterwards deleted payments must stay deleted
                     self._migrate_legacy_payments(c)
+                if found < 2:       # the Multi Manager lists are filled once; an entry the person removes later stays removed
+                    self._seed_lists(c)
                 self._backfill_financials(c)
                 c.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")       # in the same all-or-nothing step
+        self.refresh_lists()
 
     @staticmethod
     def _migrate_to_id_schema(c: sqlite3.Connection, table: str, key_col: str,
@@ -2202,6 +2496,301 @@ class DatabaseManager:
         with closing(self._write_conn()) as c:
             with c:
                 c.executemany("DELETE FROM catalog WHERE id=?", [(i,) for i in item_ids])
+
+    # ------------------------------------------------------------------ #
+    #  Multi Manager lists: units, GST rates, payment terms, payment methods, saved notes and saved terms
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _list_rows(c: sqlite3.Connection, kind: Optional[str] = None) -> List[sqlite3.Row]:
+        if kind is None:
+            return c.execute("SELECT * FROM list_entries ORDER BY kind, position, id").fetchall()
+        return c.execute("SELECT * FROM list_entries WHERE kind=? ORDER BY position, id", (kind,)).fetchall()
+
+    @staticmethod
+    def _list_entry(row: sqlite3.Row) -> ListEntry:
+        return ListEntry(int(row["id"]), str(row["kind"]), str(row["name"]), str(row["extra"] or ""),
+                         str(row["standard_name"] or ""))
+
+    def refresh_lists(self) -> bool:
+        """Reads every list from the data file and hands it to the pick-lists (MANAGED). Called when the data file is opened
+        and after every change; False (and the pick-lists keep what they had) when the file could not be read."""
+        try:
+            with closing(self._conn()) as c:
+                rows = self._list_rows(c)
+        except sqlite3.Error as exc:
+            logger.warning("Could not read the lists kept in Multi Manager: %s", exc)
+            return False
+        grouped: Dict[str, List[ListEntry]] = {kind: [] for kind in LIST_KINDS}
+        for row in rows:
+            if row["kind"] in grouped:
+                grouped[row["kind"]].append(self._list_entry(row))
+        MANAGED.publish(grouped)
+        return True
+
+    def get_list_entries(self, kind: str) -> List[ListEntry]:
+        """The entries of one list, in the person's order (what the pick-lists last saw when the file cannot be read)."""
+        try:
+            with closing(self._conn()) as c:
+                return [self._list_entry(r) for r in self._list_rows(c, kind)]
+        except sqlite3.Error as exc:
+            logger.warning("Could not read a list kept in Multi Manager: %s", exc)
+            return list(MANAGED.entries(kind))
+
+    @staticmethod
+    def _renumber_list(c: sqlite3.Connection, ids: List[int]) -> None:
+        c.executemany("UPDATE list_entries SET position=? WHERE id=?", [(n, i) for n, i in enumerate(ids, 1)])
+
+    @staticmethod
+    def _taken_name(rows: List[sqlite3.Row], name: str, own_id: Optional[int] = None) -> bool:
+        return any(r["name"].casefold() == name.casefold() and r["id"] != own_id for r in rows)
+
+    def _used_list_candidates(self, c: sqlite3.Connection, kind: str) -> List[str]:
+        """The names a list could take from what the person has already made: the units and GST rates of their items, the
+        payment terms of their invoices (the ones used most, at most 8). Only what passes the entry check is returned."""
+        found: List[str] = []
+        if kind == KIND_UNIT:
+            for row in c.execute("SELECT unit, other_units, amount FROM catalog").fetchall():
+                found.extend(unit for unit, _rate in catalog_units(dict(row)))
+        elif kind == KIND_GST:
+            found.extend(str(r["tax_rate"]) for r in c.execute(
+                "SELECT DISTINCT tax_rate FROM catalog WHERE tax_rate IS NOT NULL ORDER BY tax_rate").fetchall())
+        elif kind == KIND_TERMS:
+            found.extend(str(r["payment_terms"]) for r in c.execute(
+                "SELECT payment_terms, COUNT(*) AS n FROM invoices WHERE payment_terms IS NOT NULL AND TRIM(payment_terms) != '' "
+                "GROUP BY payment_terms ORDER BY n DESC LIMIT 30").fetchall())
+        names: List[str] = []
+        seen: Set[str] = set()
+        for text in found:
+            name, _extra, problem = clean_list_entry(kind, text)
+            if problem or name.casefold() in seen or (kind == KIND_TERMS and name.casefold() == NO_PAYMENT_TERMS.casefold()):
+                continue
+            seen.add(name.casefold())
+            names.append(name)
+        return names[:8] if kind == KIND_TERMS else names
+
+    def _seed_lists(self, c: sqlite3.Connection) -> None:
+        """The first time a data file reaches data format 2 (SCHEMA_VERSION): fills the lists with the built-in units, GST
+        rates, payment terms and payment methods, then adds the units, rates and terms that the person's own items and
+        invoices already use, so that nothing they have is missing from a list. It never runs again for the same file, so
+        an entry the person removes later stays removed. It runs inside the set-up transaction of _init_db."""
+        if c.execute("SELECT COUNT(*) FROM list_entries").fetchone()[0]:
+            return
+        for spec in LIST_SPECS:
+            names: Set[str] = set()
+            position = 0
+            for name, extra in spec.standard:
+                position += 1
+                names.add(name.casefold())
+                c.execute("INSERT INTO list_entries (kind, name, extra, position, standard_name) VALUES (?,?,?,?,?)",
+                          (spec.kind, name, extra, position, name))
+            for name in self._used_list_candidates(c, spec.kind):
+                if name.casefold() not in names:
+                    position += 1
+                    names.add(name.casefold())
+                    c.execute("INSERT INTO list_entries (kind, name, extra, position, standard_name) VALUES (?,?,?,?,'')",
+                              (spec.kind, name, "", position))
+
+    def add_list_entry(self, kind: str, name: str, extra: str = "") -> Tuple[Optional[int], Optional[str]]:
+        """Adds an entry at the end of a list. Returns (its id, None), or (None, a sentence saying what is wrong)."""
+        name, extra, problem = clean_list_entry(kind, name, extra)
+        if problem:
+            return None, problem
+        spec = LIST_SPEC_BY_KIND[kind]
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    rows = self._list_rows(c, kind)
+                    if self._taken_name(rows, name):
+                        return None, f"You already have {spec.a_noun} called “{name}”."
+                    position = max((int(r["position"]) for r in rows), default=0) + 1
+                    entry_id = c.execute(
+                        "INSERT INTO list_entries (kind, name, extra, position, standard_name) VALUES (?,?,?,?,'')",
+                        (kind, name, extra, position)).lastrowid
+        except sqlite3.Error as exc:
+            return None, friendly_db_error(exc)
+        self.refresh_lists()
+        return entry_id, None
+
+    @staticmethod
+    def _rename_unit_on_items(c: sqlite3.Connection, old: str, new: str) -> int:
+        """Inside the open transaction `c`: every item of the catalog that is sold in the unit `old` (as its main unit or as
+        one of its other units) is sold in `new` from now on. Returns how many items changed. Invoices and quotations that
+        were already made are never touched."""
+        changed = 0
+        for row in c.execute("SELECT id, unit, other_units FROM catalog").fetchall():
+            main = str(row["unit"] or "")
+            new_main = new if main.strip().casefold() == old.casefold() else main
+            others_text = row["other_units"]
+            try:
+                others = json.loads(others_text or "[]")
+            except (TypeError, ValueError):
+                others = []
+            others_changed = False
+            for other in others if isinstance(others, list) else []:
+                if isinstance(other, dict) and str(other.get("unit") or "").strip().casefold() == old.casefold():
+                    other["unit"] = new
+                    others_changed = True
+            if new_main != main or others_changed:
+                c.execute("UPDATE catalog SET unit=?, other_units=? WHERE id=?",
+                          (new_main, json.dumps(others) if others_changed else others_text, row["id"]))
+                changed += 1
+        return changed
+
+    def update_list_entry(self, entry_id: int, name: str, extra: str = "") -> Tuple[int, Optional[str]]:
+        """Changes an entry. Returns (how many items of the catalog were changed along with it, None), or (0, a sentence
+        saying what is wrong). Renaming a unit renames it on the items that are sold in it; nothing that was already
+        printed or saved as an invoice, a quotation or a payment is changed."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    row = c.execute("SELECT * FROM list_entries WHERE id=?", (entry_id,)).fetchone()
+                    if row is None:
+                        return 0, "This entry is no longer in the list. It may have been removed in another copy of Vyaprix."
+                    kind = str(row["kind"])
+                    name, extra, problem = clean_list_entry(kind, name, extra)
+                    if problem:
+                        return 0, problem
+                    if self._taken_name(self._list_rows(c, kind), name, own_id=int(row["id"])):
+                        return 0, f"You already have {LIST_SPEC_BY_KIND[kind].a_noun} called “{name}”."
+                    c.execute("UPDATE list_entries SET name=?, extra=? WHERE id=?", (name, extra, entry_id))
+                    changed = self._rename_unit_on_items(c, str(row["name"]), name) \
+                        if kind == KIND_UNIT and str(row["name"]) != name else 0
+        except sqlite3.Error as exc:
+            return 0, friendly_db_error(exc)
+        self.refresh_lists()
+        return changed, None
+
+    def delete_list_entry(self, entry_id: int) -> Optional[str]:
+        """Removes an entry from its list (None when done, else a sentence saying why not). Items, invoices and payments
+        that use it keep what they have: only the pick-list changes. The last payment method cannot be removed."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    row = c.execute("SELECT kind FROM list_entries WHERE id=?", (entry_id,)).fetchone()
+                    if row is None:
+                        return None
+                    if row["kind"] == KIND_METHOD and len(self._list_rows(c, KIND_METHOD)) <= 1:
+                        return "At least one payment method has to stay in the list."
+                    c.execute("DELETE FROM list_entries WHERE id=?", (entry_id,))
+        except sqlite3.Error as exc:
+            return friendly_db_error(exc)
+        self.refresh_lists()
+        return None
+
+    def move_list_entry(self, entry_id: int, step: int) -> Optional[str]:
+        """Moves an entry one place up (step < 0) or down (step > 0) in its list."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    row = c.execute("SELECT kind FROM list_entries WHERE id=?", (entry_id,)).fetchone()
+                    if row is None:
+                        return None
+                    ids = [int(r["id"]) for r in self._list_rows(c, row["kind"])]
+                    here = ids.index(entry_id)
+                    there = here + (1 if step > 0 else -1)
+                    if 0 <= there < len(ids):
+                        ids[here], ids[there] = ids[there], ids[here]
+                        self._renumber_list(c, ids)
+        except sqlite3.Error as exc:
+            return friendly_db_error(exc)
+        self.refresh_lists()
+        return None
+
+    def sort_list_entries(self, kind: str) -> Optional[str]:
+        """Puts a whole list in order: GST rates from low to high, payment terms by their days, everything else A to Z."""
+        def key(row: sqlite3.Row) -> Tuple[Any, ...]:
+            name = str(row["name"])
+            if kind == KIND_GST:
+                return (Decimal(name) if gst_rate_name(name) is not None else Decimal(1000), name.casefold())
+            if kind == KIND_TERMS:
+                days = str(row["extra"] or "")
+                return (int(days) if days.isdigit() else 10 ** 6, name.casefold())
+            return (name.casefold(),)
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    self._renumber_list(c, [int(r["id"]) for r in sorted(self._list_rows(c, kind), key=key)])
+        except sqlite3.Error as exc:
+            return friendly_db_error(exc)
+        self.refresh_lists()
+        return None
+
+    def restore_standard_list_entries(self, kind: str) -> Tuple[int, Optional[str]]:
+        """Puts back the built-in entries of a list that the person has removed (at the end of the list). An entry that was
+        only renamed is not added a second time. Returns (how many were added, None) or (0, a sentence)."""
+        spec = LIST_SPEC_BY_KIND.get(kind)
+        if spec is None or not spec.standard:
+            return 0, None
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    rows = self._list_rows(c, kind)
+                    known = {str(r["name"]).casefold() for r in rows} | {str(r["standard_name"] or "").casefold() for r in rows}
+                    position = max((int(r["position"]) for r in rows), default=0)
+                    added = 0
+                    for name, extra in spec.standard:
+                        if name.casefold() in known:
+                            continue
+                        position += 1
+                        added += 1
+                        c.execute("INSERT INTO list_entries (kind, name, extra, position, standard_name) VALUES (?,?,?,?,?)",
+                                  (kind, name, extra, position, name))
+        except sqlite3.Error as exc:
+            return 0, friendly_db_error(exc)
+        self.refresh_lists()
+        return added, None
+
+    def add_used_list_entries(self, kind: str) -> Tuple[int, Optional[str]]:
+        """Adds to a list what the person already uses but has not got in it yet: units and GST rates found on their items,
+        payment terms found on their invoices. Returns (how many were added, None) or (0, a sentence)."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    rows = self._list_rows(c, kind)
+                    known = {str(r["name"]).casefold() for r in rows}
+                    position = max((int(r["position"]) for r in rows), default=0)
+                    added = 0
+                    for name in self._used_list_candidates(c, kind):
+                        if name.casefold() in known:
+                            continue
+                        known.add(name.casefold())
+                        position += 1
+                        added += 1
+                        c.execute("INSERT INTO list_entries (kind, name, extra, position, standard_name) VALUES (?,?,?,?,'')",
+                                  (kind, name, "", position))
+        except sqlite3.Error as exc:
+            return 0, friendly_db_error(exc)
+        self.refresh_lists()
+        return added, None
+
+    def get_list_usage(self, kind: str) -> Dict[str, int]:
+        """How many of the person's things use each entry of a list, by the entry's name in lower case: the items that are
+        sold in a unit or charged at a rate, the invoices that carry a payment term, the payments made by a payment
+        method. Empty for the saved notes and terms (nothing keeps track of those)."""
+        counts: Dict[str, int] = {}
+
+        def add(key: str, n: int) -> None:
+            if key:
+                counts[key] = counts.get(key, 0) + int(n)
+        try:
+            with closing(self._conn()) as c:
+                if kind == KIND_UNIT:
+                    for row in c.execute("SELECT unit, other_units, amount FROM catalog").fetchall():
+                        for unit, _rate in catalog_units(dict(row)):
+                            add(unit.casefold(), 1)
+                elif kind == KIND_GST:
+                    for row in c.execute("SELECT tax_rate, COUNT(*) AS n FROM catalog WHERE tax_rate IS NOT NULL "
+                                         "GROUP BY tax_rate").fetchall():
+                        add(gst_rate_name(row["tax_rate"]) or "", row["n"])
+                elif kind == KIND_TERMS:
+                    for row in c.execute("SELECT payment_terms AS t, COUNT(*) AS n FROM invoices GROUP BY payment_terms").fetchall():
+                        add(_one_line(row["t"]).casefold(), row["n"])
+                elif kind == KIND_METHOD:
+                    for row in c.execute("SELECT mode AS t, COUNT(*) AS n FROM payments GROUP BY mode").fetchall():
+                        add(_one_line(row["t"]).casefold(), row["n"])
+        except sqlite3.Error as exc:
+            logger.warning("Could not count what uses a list kept in Multi Manager: %s", exc)
+        return counts
 
     # ------------------------------------------------------------------ #
     #  Payments
@@ -5195,7 +5784,7 @@ def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]]) -> Dict
     free = 0
     by_rate: Dict[Optional[float], Dict[str, Any]] = {}
     by_code: Dict[Tuple[str, str, Optional[float]], Dict[str, Any]] = {}
-    spelling = {unit.casefold(): unit for unit in UNIT_PRESETS}              # a unit is shown one way all through the report
+    spelling = {unit.casefold(): unit for unit in unit_choices()}            # a unit is shown one way all through the report
     ordered = sorted(rows, key=lambda r: (str(r.get("invoice_date") or ""), _number_key(r.get("invoice_number"))))
     for row in ordered:
         if row.get("is_complimentary"):
@@ -6409,6 +6998,12 @@ def _ic_items(p: QPainter, color: QColor) -> None:
     p.drawLine(QPointF(10, 13), QPointF(14, 13))
 
 
+def _ic_manager(p: QPainter, color: QColor) -> None:
+    for y in (6.5, 12.0, 17.5):
+        _dot(p, color, 5.2, y, 1.4)
+        p.drawLine(QPointF(9.5, y), QPointF(20.0, y))
+
+
 def _ic_settings(p: QPainter, color: QColor) -> None:
     for y, knob in ((7.0, 9.0), (12.0, 15.5), (17.0, 8.0)):
         p.drawLine(QPointF(4, y), QPointF(knob - 2.8, y))
@@ -6487,6 +7082,7 @@ _ICON_SHAPES: Dict[str, Callable[[QPainter, QColor], None]] = {
     "plus": _ic_plus, "invoices": _ic_invoices, "quotes": _ic_quotes, "clients": _ic_clients, "items": _ic_items, "settings": _ic_settings,
     "help": _ic_help, "info": _ic_info, "chevrons-left": _ic_chevrons_left, "chevrons-right": _ic_chevrons_right,
     "check": _ic_check, "alert": _ic_alert, "cross": _ic_cross, "book": _ic_book, "reports": _ic_reports,
+    "manager": _ic_manager,
 }
 
 
@@ -8496,15 +9092,18 @@ class ClientDialog(_EditDialog):
 class _UnitRateRow(QWidget):
     """One "unit | rate | x" line of the catalog dialog's "also sold per" list."""
     remove_requested = Signal(object)
+    lists_changed = Signal()                 # the person changed their units from here (right-click menu)
 
     def __init__(self, unit: str = "", rate: float = 0.0, parent: Optional[QWidget] = None):
         super().__init__(parent)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(_ROW_GAP)
-        self.unit_combo = make_editable_combo(UNIT_PRESETS, _UNIT_W + 30, "Unit", 14, advance=False)
+        self.unit_combo = make_editable_combo(unit_choices(), _UNIT_W + 30, "Unit", 14, advance=False)
         self.unit_combo.setCurrentText(unit)
-        self.unit_combo.setToolTip("The other unit this item is sold in (pick one or type your own)")
+        self.unit_combo.setToolTip("The other unit this item is sold in (pick one or type your own).\n"
+                                   "Right-click to keep it in your units.")
+        ListMenu(self.unit_combo, KIND_UNIT, self.lists_changed.emit)
         lay.addWidget(self.unit_combo)
         self.rate_edit = make_money_edit(rate, _AMOUNT_W + 10, "The rate for one of this unit", advance=False)
         lay.addWidget(self.rate_edit)
@@ -8522,10 +9121,15 @@ class _UnitRateRow(QWidget):
     def values(self) -> Tuple[str, float]:
         return self.unit_combo.currentText().strip(), safe_float(self.rate_edit.text())
 
+    def refresh_managed_lists(self) -> None:
+        """The person's units changed: offer the new list (the unit typed or chosen stays)."""
+        refill_combo(self.unit_combo, unit_choices())
+
 
 class _UnitRatesEditor(QWidget):
     """The "also sold per ..." list: the other units one catalog item is sold in, each with its own rate
     ("Tent": Nos 500 -- Day 150 -- Week 800)."""
+    lists_changed = Signal()                 # one of its rows changed the person's units
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -8549,6 +9153,7 @@ class _UnitRatesEditor(QWidget):
     def add_row(self, unit: str = "", rate: float = 0.0) -> _UnitRateRow:
         row = _UnitRateRow(unit, rate)
         row.remove_requested.connect(self.remove_row)
+        row.lists_changed.connect(self.lists_changed)
         self._rows_layout.addWidget(row)
         self.rows.append(row)
         return row
@@ -8570,6 +9175,10 @@ class _UnitRatesEditor(QWidget):
         """The (unit, rate) pairs that have a unit name -- a row left blank is ignored."""
         return [vals for vals in (row.values() for row in self.rows) if vals[0]]
 
+    def refresh_managed_lists(self) -> None:
+        for row in self.rows:
+            row.refresh_managed_lists()
+
 
 class CatalogItemDialog(_EditDialog):
     """Add or edit a single Product & Service Catalog entry: its name, description, unit and rate, the HSN/SAC code and
@@ -8587,8 +9196,10 @@ class CatalogItemDialog(_EditDialog):
         self.desc_text = self._multiline("Description (optional)", 3)
         self._add_field("Description", self.desc_text)
 
-        self.unit_combo = make_editable_combo(UNIT_PRESETS, 190, "e.g. Nos, Day, Plate", 14, advance=False)
-        self.unit_combo.setToolTip("The unit the usual rate is for, such as Nos, Day or Plate (pick one or type your own)")
+        self.unit_combo = make_editable_combo(unit_choices(), 190, "e.g. Nos, Day, Plate", 14, advance=False)
+        self.unit_combo.setToolTip("The unit the usual rate is for, such as Nos, Day or Plate (pick one or type your own).\n"
+                                   "Right-click to keep it in your units.")
+        ListMenu(self.unit_combo, KIND_UNIT, self.refresh_managed_lists)
         self.amount_entry = QLineEdit()
         # UX polish: strict numeric controls (same as the Tk build)
         restrict_to_decimal(self.amount_entry)
@@ -8600,11 +9211,24 @@ class CatalogItemDialog(_EditDialog):
         self.hsn_entry.setToolTip("The HSN code for goods or the SAC code for services (2 to 8 digits). "
                                   "It is printed under the item on the invoice.")
         restrict_to_digits(self.hsn_entry, 8)
-        self.gst_combo = make_editable_combo(GST_RATE_PRESETS, 190, "not set", 6, advance=False)
+        self.gst_combo = make_editable_combo(gst_rate_choices(), 190, "not set", 6, advance=False)
         self.gst_combo.lineEdit().setValidator(_DecimalValidator(2, self.gst_combo))
         self.gst_combo.setToolTip("The GST rate this item is usually charged at. Leave it empty to use the invoice's "
-                                  "own rate.")
-        self._add_pair(("HSN / SAC Code", self.hsn_entry), ("GST Rate (%)", self.gst_combo))
+                                  "own rate.\nRight-click to keep it in your GST rates.")
+        ListMenu(self.gst_combo, KIND_GST, self.refresh_managed_lists)
+        self._add_pair(("HSN / SAC Code", self.hsn_entry), ("GST Rate (%)", self.gst_combo), space_after=2)
+        links = QHBoxLayout()
+        links.setSpacing(2)
+        self.manage_units_btn = make_button("My Units…", "link", self._manage_units,
+                                            tooltip="Add your own units, or change the list (Multi Manager)")
+        self.manage_rates_btn = make_button("My GST Rates…", "link", self._manage_rates,
+                                            tooltip="Add your own GST rates, or change the list (Multi Manager)")
+        for button in (self.manage_units_btn, self.manage_rates_btn):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            links.addWidget(button)
+        links.addStretch(1)
+        self._root.addLayout(links)
+        self._root.addSpacing(10)
 
         self._root.addWidget(make_label("Also Sold In Other Units", "h3"))
         self._root.addSpacing(2)
@@ -8612,6 +9236,7 @@ class CatalogItemDialog(_EditDialog):
                                         "unit fills in its rate.", "muted", wrap=True))
         self._root.addSpacing(6)
         self.units_editor = _UnitRatesEditor()
+        self.units_editor.lists_changed.connect(self.refresh_managed_lists)
         self._root.addWidget(self.units_editor)
         self._root.addSpacing(15)
 
@@ -8630,6 +9255,21 @@ class CatalogItemDialog(_EditDialog):
 
         self._add_buttons("💾 Save", self._save)
         self.title_entry.setFocus()
+
+    def refresh_managed_lists(self) -> None:
+        """The person's units or GST rates changed: every pick-list in this window offers the new lists (what is typed or
+        chosen in them stays)."""
+        refill_combo(self.unit_combo, unit_choices())
+        refill_combo(self.gst_combo, gst_rate_choices())
+        self.units_editor.refresh_managed_lists()
+
+    def _manage_units(self) -> None:
+        if manage_list(self, self.db_manager, KIND_UNIT):
+            self.refresh_managed_lists()
+
+    def _manage_rates(self) -> None:
+        if manage_list(self, self.db_manager, KIND_GST):
+            self.refresh_managed_lists()
 
     def _add_pair(self, left: Tuple[str, QWidget], right: Tuple[str, QWidget], space_after: int = 12) -> None:
         """Two labelled fields side by side."""
@@ -8744,10 +9384,25 @@ class RecordPaymentDialog(_EditDialog):
         self._add_field("Amount received", self.amount_edit)
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(PAYMENT_MODES)
-        self.mode_combo.setCurrentText("Cash")
+        self.mode_combo.addItems(payment_mode_names())
+        self.mode_combo.setCurrentIndex(0)                 # the first method of the person's list is offered first
+        self.mode_combo.setToolTip("How the money was paid. Right-click to change the list of payment methods.")
         guard_wheel(self.mode_combo)
-        self._add_field("Paid by", self.mode_combo)
+        ListMenu(self.mode_combo, KIND_METHOD, self._methods_changed)
+        head = QHBoxLayout()
+        paid_by = make_label("Paid by", "h3")
+        head.addWidget(paid_by)
+        head.addStretch(1)
+        self.methods_btn = make_button("My Payment Methods…", "link", self._manage_methods,
+                                       tooltip="Add your own payment methods, or change the list (Multi Manager)")
+        self.methods_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        head.addWidget(self.methods_btn)
+        self._root.addLayout(head)
+        self._root.addSpacing(4)
+        self._root.addWidget(self.mode_combo)
+        self._root.addSpacing(12)
+        paid_by.setBuddy(self.mode_combo)
+        self.mode_combo.setAccessibleName("Paid by")
 
         self.reference_label = make_label("Reference", "h3")
         self.reference_edit = QLineEdit()
@@ -8770,7 +9425,7 @@ class RecordPaymentDialog(_EditDialog):
 
     def _on_mode_changed(self, mode: str) -> None:
         """The reference box asks for what the chosen payment method has: a UTR, a cheque number, a reference ..."""
-        spec = PAYMENT_REFERENCE_FIELDS.get(mode)
+        spec = payment_reference_spec(mode)
         self.reference_label.setVisible(spec is not None)
         self.reference_edit.setVisible(spec is not None)
         if spec is None:
@@ -8788,6 +9443,15 @@ class RecordPaymentDialog(_EditDialog):
         if self.isVisible():
             self.adjustSize()
 
+    def _methods_changed(self) -> None:
+        """The person changed their payment methods from this window: offer the new list and ask the Reference box again."""
+        refill_combo(self.mode_combo, payment_mode_names())
+        self._on_mode_changed(self.mode_combo.currentText())
+
+    def _manage_methods(self) -> None:
+        if manage_list(self, self.db_manager, KIND_METHOD):
+            self._methods_changed()
+
     def _save(self):
         amount = safe_float(self.amount_edit.text())
         if amount <= 0:
@@ -8795,7 +9459,7 @@ class RecordPaymentDialog(_EditDialog):
             self.amount_edit.setFocus()
             return
         mode = self.mode_combo.currentText()
-        reference = self.reference_edit.text().strip() if mode in PAYMENT_REFERENCE_FIELDS else ""
+        reference = self.reference_edit.text().strip() if payment_reference_spec(mode) is not None else ""
         if problem := payment_reference_problem(mode, reference):
             Messagebox.show_error("Check the reference", problem, parent=self)
             self.reference_edit.setFocus()
@@ -9776,6 +10440,13 @@ class HelpDialog(QDialog):
          "The Clients page remembers the people you bill and the Items page remembers what you sell and its price. When "
          "you make an invoice, pick them from the list instead of typing them again.",
          "", ""),
+        ("Make invoices fit the way you work with Multi Manager",
+         "Open Multi Manager in the menu to keep your own lists: the units you sell in (such as Bundle or Plate), the GST "
+         "rates you use, ready-made payment terms (give a term a number of days and the due date fills in by itself), the "
+         "ways your customers pay you, and notes and terms and conditions that you use again and again. Add, change, "
+         "reorder or remove anything. Whatever you keep there is offered in the lists of the invoice form, the items and "
+         "the payments. Invoices you have already made never change.",
+         "Open Multi Manager", "manager"),
         ("Write down a payment",
          "Select the invoice in your Invoices list and press Record Payment. Fill in the date, the amount and how you "
          "were paid. For UPI, a bank transfer, a card or a cheque you can also add the reference (such as the UPI "
@@ -9910,6 +10581,7 @@ class HelpDialog(QDialog):
             "quotation": lambda: app.show_frame_by_name("QuotationFormFrame"),
             "recurring": lambda: app.show_frame_by_name("RecurringFormFrame"),
             "reports": lambda: app.show_frame_by_name("ReportsFrame"),
+            "manager": lambda: app.show_frame_by_name("MultiManagerFrame"),
         }
         handler = actions.get(action)
         if handler is not None:
@@ -10957,11 +11629,14 @@ class SettingsFrame(QWidget):
 
         card = _SettingsCard("Terms and notes")
         self.pay_terms = self._entry("Due on Receipt")
+        self.pay_terms_field = ChoiceField(self.pay_terms, KIND_TERMS, "Default payment terms")
+        self._track(self.pay_terms)
         self.payment_notes_text = self._multiline(
             "Anything else to show on the invoice -- cheque instructions, a late-fee policy, "
             "alternate payment methods, etc.", 3)
-        card.add(self._field("Default payment terms", self.pay_terms,
-                             "Each new invoice starts with this; you can change it on the invoice."))
+        card.add(self._field("Default payment terms", self.pay_terms_field,
+                             "Each new invoice starts with this; you can change it on the invoice. The arrow offers your "
+                             "payment terms from Multi Manager."))
         card.add(self._field("Payment notes", self.payment_notes_text, optional=True))
         page.add(card)
 
@@ -12387,6 +13062,820 @@ class RecurringFrame(_ManagerFrame):
 # -----------------------------------------------------------------------------
 #  Dashboard (invoice list)
 # -----------------------------------------------------------------------------
+# =============================================================================
+#  MULTI MANAGER: the units, GST rates, payment terms, payment methods, saved notes and saved terms of the invoices
+#  One page (MultiManagerFrame) and one small window (ManagedListDialog) show the same panel (ManagedListPanel); the
+#  lists themselves are kept by DatabaseManager and offered by every pick-list through the functions next to MANAGED.
+# =============================================================================
+MANAGER_ADD_TEXT: Dict[str, str] = {
+    KIND_UNIT: "Add Unit", KIND_GST: "Add GST Rate", KIND_TERMS: "Add Payment Term", KIND_METHOD: "Add Payment Method",
+    KIND_NOTE: "Add Saved Note", KIND_CONDITIONS: "Add Saved Terms",
+}
+#: the menu line that fills a list with what the person already uses (only the lists that can learn it from their data)
+MANAGER_ADD_USED_TEXT: Dict[str, str] = {
+    KIND_UNIT: "Add the units my items already use", KIND_GST: "Add the GST rates my items already use",
+    KIND_TERMS: "Add the payment terms my invoices already use",
+}
+MANAGER_SORT_TEXT: Dict[str, str] = {KIND_GST: "Sort from low to high", KIND_TERMS: "Sort by days"}
+
+
+def count_noun(n: int, noun: str) -> str:
+    """"1 item", "12 items"."""
+    return f"{n:,} {noun}" if n == 1 else f"{n:,} {noun}s"
+
+
+def days_text(extra: str) -> str:
+    """How the days of a payment term read in the Multi Manager table."""
+    if not extra.isdigit():
+        return "No fixed days"
+    days = int(extra)
+    return "On the invoice date" if days == 0 else ("1 day" if days == 1 else f"{days} days")
+
+
+def list_row_cells(spec: ListSpec, entry: ListEntry, used: int) -> List[str]:
+    """What the three columns of the Multi Manager table show for one entry."""
+    count = f"{used:,}" if used else "—"
+    if spec.kind == KIND_UNIT:
+        return [entry.name, entry.extra, count]
+    if spec.kind == KIND_GST:
+        return [f"{entry.name}%", "", count]
+    if spec.kind == KIND_TERMS:
+        return [entry.name, days_text(entry.extra), count]
+    if spec.kind == KIND_METHOD:
+        return [entry.name, REFERENCE_SHORT.get(entry.extra, REFERENCE_SHORT["optional"]), count]
+    return [entry.name, _one_line(entry.extra), ""]
+
+
+def remove_prompt(spec: ListSpec, entry: ListEntry, used: int) -> Tuple[str, str]:
+    """(title, question) of the box that asks before an entry is removed from its list. It says plainly what happens to
+    the things that already use the entry: nothing -- they keep it, only the pick-list stops offering it."""
+    name = f"“{entry.name}%”" if spec.kind == KIND_GST else f"“{entry.name}”"
+    title = f"Remove {name}?"
+    keeps = "They keep it, and invoices you have already made are not changed. It will only stop being offered in the list."
+    if spec.kind == KIND_UNIT:
+        body = (f"{name} is used by {count_noun(used, 'item')} of yours. {keeps}" if used
+                else f"Remove the unit {name} from your list?")
+    elif spec.kind == KIND_GST:
+        body = (f"{name} is the rate of {count_noun(used, 'item')} of yours. {keeps}" if used
+                else f"Remove the GST rate {name} from your list?")
+    elif spec.kind == KIND_TERMS:
+        body = (f"{name} is on {count_noun(used, 'invoice')} of yours. They keep it. It will only stop being offered in the "
+                f"list." if used else f"Remove the payment term {name} from your list?")
+    elif spec.kind == KIND_METHOD:
+        body = (f"{count_noun(used, 'payment')} you recorded {'was' if used == 1 else 'were'} made by {name}. They keep it. "
+                f"It will only stop being offered when you record a payment." if used
+                else f"Remove the payment method {name} from your list?")
+    else:
+        return title, (f"Remove the {spec.noun} {name}?\n\nInvoices that already contain these words are not changed. The "
+                       f"words themselves are removed from your list.")
+    return title, body + "\n\nYou can add it again at any time."
+
+
+class ListEntryDialog(_EditDialog):
+    """Adds or changes one entry of a Multi Manager list. The boxes follow the list: a unit has a name and a meaning, a GST
+    rate only the rate, a payment term its days, a payment method what to ask for, a saved note its words."""
+
+    def __init__(self, parent, db_manager: "DatabaseManager", spec: ListSpec, entry: Optional[ListEntry] = None,
+                 used_by: int = 0, on_saved: Optional[Callable[[int], None]] = None):
+        paragraph = spec.extra_input == "paragraph"
+        adding = entry is None
+        super().__init__(parent, f"Add {spec.a_noun}" if adding else f"Change {spec.a_noun}",
+                         f"Add {spec.a_noun}" if adding else f"Change “{entry.name}”", width=560 if paragraph else 460)
+        self.db_manager = db_manager
+        self.spec = spec
+        self.entry = entry
+        self.used_by = used_by
+        self.on_saved = on_saved
+        self.extra_widget: Optional[QWidget] = None
+        self.counter: Optional[QLabel] = None
+
+        self.name_entry = PlaceholderEntry(placeholder=spec.name_hint)
+        if spec.kind == KIND_GST:
+            restrict_to_decimal(self.name_entry, 2)
+        self.name_entry.setMaxLength(spec.name_max)
+        self._add_field(f"{spec.name_caption} *", self.name_entry, space_after=3 if spec.name_help else 12)
+        if spec.name_help:
+            self._add_help(spec.name_help)
+
+        if spec.extra_input in ("text", "days"):
+            box = PlaceholderEntry(placeholder=spec.extra_hint)
+            box.setMaxLength(spec.extra_max)
+            if spec.extra_input == "days":
+                restrict_to_digits(box, 3)
+            self.extra_widget = box
+        elif spec.extra_input == "reference":
+            combo = QComboBox()
+            for key, (label, _box) in REFERENCE_KINDS.items():
+                combo.addItem(label, key)
+            guard_wheel(combo)
+            combo.setCurrentIndex(max(0, combo.findData("optional")))
+            self.extra_widget = combo
+        elif paragraph:
+            text = self._multiline(spec.extra_hint, 7)
+            text.textChanged.connect(self._update_counter)
+            self.extra_widget = text
+        if self.extra_widget is not None:
+            caption = spec.extra_caption + (" *" if spec.extra_required else "")
+            self._add_field(caption, self.extra_widget, space_after=3 if (spec.extra_help or paragraph) else 12)
+            if spec.extra_help:
+                self._add_help(spec.extra_help)
+            if paragraph:
+                self.counter = make_label("", "small", align=Qt.AlignmentFlag.AlignRight)
+                self._root.addWidget(self.counter)
+                self._root.addSpacing(10)
+                self._update_counter()
+
+        if entry is not None:
+            self.name_entry.setText(entry.name)
+            self._set_extra(entry.extra)
+        self._add_entry_buttons(adding)
+        self.name_entry.setFocus()
+        self.name_entry.selectAll()
+
+    # ---- layout helpers -------------------------------------------------------------------------------------------- #
+    def _add_help(self, text: str) -> None:
+        line = WrapLabel(text)
+        set_role(line, "small")
+        self._root.addWidget(line)
+        self._root.addSpacing(12)
+
+    def _add_entry_buttons(self, adding: bool) -> None:
+        self._root.addWidget(hline())
+        self._root.addSpacing(10)
+        row = QHBoxLayout()
+        self.status_label = make_label("", None, tone="success")
+        row.addWidget(self.status_label, 1)
+        self.save_btn = make_button("💾 Save", "success", lambda: self._save(False))
+        self.save_btn.setDefault(True)
+        row.addWidget(self.save_btn)
+        self.again_btn: Optional[QPushButton] = None
+        if adding:
+            self.again_btn = make_button("Save and Add Another", "success-outline", lambda: self._save(True),
+                                         tooltip="Save this one and keep the window open for the next")
+            self.again_btn.setAutoDefault(False)
+            row.addSpacing(8)
+            row.addWidget(self.again_btn)
+        self.cancel_btn = make_button("✕ Cancel", "secondary-outline", self.reject)
+        self.cancel_btn.setAutoDefault(False)
+        row.addSpacing(8)
+        row.addWidget(self.cancel_btn)
+        self._root.addLayout(row)
+
+    # ---- the second box ------------------------------------------------------------------------------------------- #
+    def _extra_value(self) -> str:
+        box = self.extra_widget
+        if isinstance(box, QComboBox):
+            return str(box.currentData() or "")
+        if isinstance(box, QPlainTextEdit):
+            return box.toPlainText()
+        if isinstance(box, QLineEdit):
+            return box.text()
+        return ""
+
+    def _set_extra(self, value: str) -> None:
+        box = self.extra_widget
+        if isinstance(box, QComboBox):
+            box.setCurrentIndex(max(0, box.findData(value if value in REFERENCE_KINDS else "optional")))
+        elif isinstance(box, QPlainTextEdit):
+            box.setPlainText(value)
+        elif isinstance(box, QLineEdit):
+            box.setText(value)
+
+    def _update_counter(self) -> None:
+        if self.counter is None or not isinstance(self.extra_widget, QPlainTextEdit):
+            return
+        used = len(self.extra_widget.toPlainText().strip())
+        self.counter.setText(f"{used:,} of {self.spec.extra_max:,} characters")
+        set_tone(self.counter, "danger" if used > self.spec.extra_max else "muted")
+
+    # ---- saving --------------------------------------------------------------------------------------------------- #
+    def _save(self, again: bool) -> None:
+        spec = self.spec
+        name, extra, problem = clean_list_entry(spec.kind, self.name_entry.text(), self._extra_value())
+        if problem:
+            Messagebox.show_error("Please Check", problem, parent=self)
+            blank_name = not self.name_entry.text().strip()
+            (self.name_entry if blank_name or self.extra_widget is None else self.extra_widget).setFocus()
+            return
+        if (self.entry is not None and spec.kind == KIND_UNIT and self.used_by and name != self.entry.name
+                and not Messagebox.okcancel(
+                    "Rename This Unit?",
+                    f"“{self.entry.name}” is used by {count_noun(self.used_by, 'item')} of yours. They will use "
+                    f"“{name}” from now on.\n\nInvoices and quotations you have already made are not changed.",
+                    parent=self)):
+            return
+        if self.entry is None:
+            saved_id, error = self.db_manager.add_list_entry(spec.kind, name, extra)
+        else:
+            _changed, error = self.db_manager.update_list_entry(self.entry.id, name, extra)
+            saved_id = self.entry.id
+        if error:
+            Messagebox.show_error("Could Not Save", error, parent=self)
+            return
+        if self.on_saved is not None and saved_id is not None:
+            self.on_saved(int(saved_id))
+        if not again:
+            self.accept()
+            return
+        self.status_label.setText(f"“{name}” added. You can add the next one.")
+        self.name_entry.clear()
+        if isinstance(self.extra_widget, QComboBox):
+            self.extra_widget.setCurrentIndex(max(0, self.extra_widget.findData("optional")))
+        elif self.extra_widget is not None:
+            self._set_extra("")
+        self.name_entry.setFocus()
+
+
+class ManagedListPanel(QWidget):
+    """One Multi Manager list: what it is for, the table of its entries and the buttons that add, change, move, sort and remove
+    them. The page and the small window both show it."""
+    changed = Signal()                  # an entry was added, changed, moved or removed
+
+    #: which table column stretches, and how wide the others are (0 = the column is not used by that list)
+    STRETCH: Dict[str, int] = {KIND_UNIT: 1, KIND_GST: 0, KIND_TERMS: 0, KIND_METHOD: 1, KIND_NOTE: 1, KIND_CONDITIONS: 1}
+    WIDTHS: Dict[str, Tuple[int, int, int]] = {
+        KIND_UNIT: (150, 0, 130), KIND_GST: (0, 0, 140), KIND_TERMS: (0, 170, 150), KIND_METHOD: (210, 0, 150),
+        KIND_NOTE: (210, 0, 0), KIND_CONDITIONS: (210, 0, 0),
+    }
+
+    def __init__(self, parent: Optional[QWidget], db_manager: "DatabaseManager", spec: ListSpec,
+                 window: Optional[QWidget] = None, show_heading: bool = True):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.spec = spec
+        self._window = window if window is not None else self       # what the boxes and pop-up messages belong to
+        self._entries: List[ListEntry] = []
+        self._usage: Dict[str, int] = {}
+        self._build(show_heading)
+
+    # ---- layout ---------------------------------------------------------------------------------------------------- #
+    def _build(self, show_heading: bool) -> None:
+        spec = self.spec
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        words = QVBoxLayout()
+        words.setSpacing(3)
+        if show_heading:
+            words.addWidget(make_label(spec.title, "h2"))
+        intro = WrapLabel(spec.intro)
+        set_role(intro, "muted")
+        words.addWidget(intro)
+        head.addLayout(words, 1)
+        self.add_btn = make_button(f"＋  {MANAGER_ADD_TEXT[spec.kind]}", "primary", self.add_entry,
+                                   tooltip=f"Add {spec.a_noun} to your list", min_height=36)
+        head.addWidget(self.add_btn, 0, Qt.AlignmentFlag.AlignTop)
+        outer.addLayout(head)
+        if spec.note:
+            note = WrapLabel(spec.note)
+            set_role(note, "small")
+            outer.addSpacing(4)
+            outer.addWidget(note)
+        outer.addSpacing(12)
+
+        self.table = KeyTable(0, 3)
+        self.table.setAccessibleName(spec.title)
+        self.table.setHorizontalHeaderLabels(list(spec.columns))
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header = self.table.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setSectionsClickable(False)
+        stretch = self.STRETCH[spec.kind]
+        for i in range(3):
+            header.setSectionResizeMode(i, QHeaderView.ResizeMode.Stretch if i == stretch else QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(i, self.WIDTHS[spec.kind][i] or 120)
+            self.table.setColumnHidden(i, not spec.columns[i])
+        self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.itemDoubleClicked.connect(lambda _item: self.edit_selected())
+        self.table.delete_pressed.connect(self.remove_selected)
+        self.table.enter_pressed.connect(self.edit_selected)
+        self.table.customContextMenuRequested.connect(self._show_ctx_menu)
+        self.empty_state = EmptyState(self.table)
+        outer.addWidget(self.table, 1)
+
+        self._ctx = QMenu(self)
+        self._ctx.addAction("✏️  Change", self.edit_selected)
+        self._ctx.addAction("▲  Move Up", lambda: self.move_selected(-1))
+        self._ctx.addAction("▼  Move Down", lambda: self.move_selected(1))
+        self._ctx.addSeparator()
+        self._ctx.addAction("🗑️  Remove", self.remove_selected)
+
+        self._more = QMenu(self)
+        self._more.addAction(MANAGER_SORT_TEXT.get(spec.kind, "Sort A to Z"), self.sort_all)
+        if spec.standard:
+            self._more.addAction("Put back the standard entries", self.restore_standard)
+        if spec.kind in MANAGER_ADD_USED_TEXT:
+            self._more.addAction(MANAGER_ADD_USED_TEXT[spec.kind], self.add_used)
+
+        act = QHBoxLayout()
+        act.setContentsMargins(0, 10, 0, 0)
+        act.setSpacing(8)
+        act.addStretch(1)
+        self.table.setToolTip("Click an entry to change, move or remove it. Double-click an entry to change it.")
+        self.up_btn = make_button("▲  Move Up", "secondary", lambda: self.move_selected(-1),
+                                  tooltip="Move the chosen entry up the list")
+        self.down_btn = make_button("▼  Move Down", "secondary", lambda: self.move_selected(1),
+                                    tooltip="Move the chosen entry down the list")
+        self.more_btn = make_button("More  ▾", "secondary", self._show_more_menu,
+                                    tooltip="Sort the list, put back the standard entries and more")
+        self.edit_btn = make_button("✏  Change", "secondary", self.edit_selected)
+        self.del_btn = make_button("🗑  Remove", "danger-outline", self.remove_selected)
+        for button in (self.up_btn, self.down_btn, self.edit_btn, self.del_btn):
+            button.setEnabled(False)
+        for button in (self.up_btn, self.down_btn, self.more_btn, self.edit_btn, self.del_btn):
+            act.addWidget(button)
+        outer.addLayout(act)
+
+    # ---- data ------------------------------------------------------------------------------------------------------ #
+    def reload(self, select_id: Optional[int] = None) -> None:
+        """Reads the list (and what uses each entry) again. Keeps the chosen entry chosen, or chooses `select_id`."""
+        spec = self.spec
+        keep = select_id if select_id is not None else self._selected_id()
+        self._entries = self.db_manager.get_list_entries(spec.kind)
+        self._usage = self.db_manager.get_list_usage(spec.kind) if spec.columns[2] else {}
+        table = self.table
+        table.setUpdatesEnabled(False)
+        table.blockSignals(True)
+        table.clearSelection()
+        table.setRowCount(len(self._entries))
+        chosen_row = -1
+        for row, entry in enumerate(self._entries):
+            cells = list_row_cells(spec, entry, self._usage.get(entry.name.casefold(), 0))
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment((Qt.AlignmentFlag.AlignRight if col == 2 else Qt.AlignmentFlag.AlignLeft)
+                                      | Qt.AlignmentFlag.AlignVCenter)
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, entry.id)
+                if col == 1 and spec.extra_input == "paragraph":
+                    item.setToolTip(entry.extra)
+                table.setItem(row, col, item)
+            if entry.id == keep:
+                chosen_row = row
+        if chosen_row >= 0:
+            table.select_only_row(chosen_row)
+            table.scrollToItem(table.item(chosen_row, 0))
+        table.blockSignals(False)
+        table.setUpdatesEnabled(True)
+        self._on_select()
+        if self._entries:
+            self.empty_state.show_message("")
+        else:
+            again = (", or open “More” and choose “Put back the standard entries”."
+                     if spec.standard else ".")
+            self.empty_state.show_message(f"Nothing in this list yet.\nClick “{MANAGER_ADD_TEXT[spec.kind]}” to add "
+                                          f"the first one{again}")
+
+    def _selected_id(self) -> Optional[int]:
+        row = self.table.currentRow() if self.table.selectedIndexes() else -1
+        item = self.table.item(row, 0) if row >= 0 else None
+        return int(item.data(Qt.ItemDataRole.UserRole)) if item is not None else None
+
+    def selected_entry(self) -> Optional[ListEntry]:
+        entry_id = self._selected_id()
+        return next((e for e in self._entries if e.id == entry_id), None)
+
+    def _used(self, entry: ListEntry) -> int:
+        return self._usage.get(entry.name.casefold(), 0)
+
+    def _on_select(self) -> None:
+        entry = self.selected_entry()
+        row = self._entries.index(entry) if entry is not None else -1
+        self.edit_btn.setEnabled(entry is not None)
+        self.del_btn.setEnabled(entry is not None)
+        self.up_btn.setEnabled(entry is not None and row > 0)
+        self.down_btn.setEnabled(entry is not None and row < len(self._entries) - 1)
+
+    def _after_change(self, select_id: Optional[int] = None) -> None:
+        self.reload(select_id)
+        self.changed.emit()
+
+    def _show_ctx_menu(self, pos: QPoint) -> None:
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        self.table.select_only_row(item.row())
+        self._ctx.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _show_more_menu(self) -> None:
+        self._more.exec(self.more_btn.mapToGlobal(QPoint(0, self.more_btn.height())))
+
+    def _problem(self, text: str, title: str = "Could Not Do That") -> None:
+        Messagebox.show_error(title, text, parent=self._window)
+
+    # ---- what the buttons do -------------------------------------------------------------------------------------- #
+    def add_entry(self) -> None:
+        run_dialog(ListEntryDialog(self._window, self.db_manager, self.spec, None, on_saved=self._after_change))
+
+    def edit_selected(self) -> None:
+        entry = self.selected_entry()
+        if entry is not None:
+            run_dialog(ListEntryDialog(self._window, self.db_manager, self.spec, entry, self._used(entry),
+                                       on_saved=self._after_change))
+
+    def remove_selected(self) -> None:
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        title, question = remove_prompt(self.spec, entry, self._used(entry))
+        if not Messagebox.okcancel(title, question, parent=self._window):
+            return
+        error = self.db_manager.delete_list_entry(entry.id)
+        if error:
+            self._problem(error, "Could Not Remove")
+            return
+        self._after_change()
+        notify(self._window, f"{entry.name}{'%' if self.spec.kind == KIND_GST else ''} removed from your list.", "info")
+
+    def move_selected(self, step: int) -> None:
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        error = self.db_manager.move_list_entry(entry.id, step)
+        if error:
+            self._problem(error)
+            return
+        self._after_change(entry.id)
+
+    def sort_all(self) -> None:
+        if len(self._entries) < 2:
+            return
+        if not Messagebox.okcancel("Sort This List?", "The whole list is put in order. The order you have now is replaced.",
+                                   parent=self._window):
+            return
+        error = self.db_manager.sort_list_entries(self.spec.kind)
+        if error:
+            self._problem(error)
+            return
+        self._after_change()
+
+    def restore_standard(self) -> None:
+        added, error = self.db_manager.restore_standard_list_entries(self.spec.kind)
+        if error:
+            self._problem(error)
+            return
+        self._after_change()
+        if added:
+            notify(self._window, f"{added} standard {'entry' if added == 1 else 'entries'} put back at the end of the list.")
+        else:
+            notify(self._window, "Nothing to put back: every standard entry is already in the list.", "info")
+
+    def add_used(self) -> None:
+        added, error = self.db_manager.add_used_list_entries(self.spec.kind)
+        if error:
+            self._problem(error)
+            return
+        self._after_change()
+        if added:
+            notify(self._window, f"Added {added} to the list.")
+        else:
+            notify(self._window, "Nothing new to add: everything is already in the list.", "info")
+
+    def focus_table(self) -> None:
+        self.table.setFocus()
+
+
+class MultiManagerFrame(QWidget):
+    """The Multi Manager page: a list of sections on the left (units, GST rates, payment terms, payment methods, saved notes,
+    saved terms) and the chosen section on the right."""
+    TITLE = "Multi Manager"
+    SUBTITLE = "Your units, GST rates, payment terms, payment methods and saved texts, ready on every invoice."
+
+    def __init__(self, parent, controller):
+        super().__init__(parent)
+        self.controller = controller
+        self.db_manager = controller.db_manager
+        self.panels: Dict[str, ManagedListPanel] = {}
+        self._build()
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 16, 24, 14)
+        outer.setSpacing(0)
+        words = QVBoxLayout()
+        words.setSpacing(2)
+        words.addWidget(make_label(self.TITLE, "h1"))
+        words.addWidget(make_elided_label(self.SUBTITLE, "muted"))
+        outer.addLayout(words)
+        outer.addSpacing(16)
+
+        body = QHBoxLayout()
+        body.setSpacing(18)
+        card = QFrame()
+        set_role(card, "card")
+        card.setFixedWidth(200)
+        card_col = QVBoxLayout(card)
+        card_col.setContentsMargins(4, 8, 4, 8)
+        self.nav = QListWidget()
+        set_role(self.nav, "nav")
+        self.nav.setFrameShape(QFrame.Shape.NoFrame)
+        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.nav.setSpacing(1)
+        self.nav.setAccessibleName("Lists in Multi Manager")
+        card_col.addWidget(self.nav)
+        card_col.addStretch(1)
+        body.addWidget(card, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.stack = QStackedWidget()
+        for spec in LIST_SPECS:
+            panel = ManagedListPanel(self.stack, self.db_manager, spec, window=self.controller)
+            self.panels[spec.kind] = panel
+            self.stack.addWidget(panel)
+            item = QListWidgetItem(spec.section)
+            item.setData(Qt.ItemDataRole.UserRole, spec.kind)
+            item.setSizeHint(QSize(0, 40))
+            self.nav.addItem(item)
+        body.addWidget(self.stack, 1)
+        outer.addLayout(body, 1)
+        self.nav.currentRowChanged.connect(self._on_row)
+        self.nav.setCurrentRow(0)
+        # the list of sections is exactly as tall as its entries, so the card hugs them
+        self.nav.setFixedHeight(len(LIST_SPECS) * 42 + 6)
+
+    # ---- showing --------------------------------------------------------------------------------------------------- #
+    def on_show(self, *args) -> None:
+        self.db_manager.refresh_lists()                 # what another copy of Vyaprix changed meanwhile
+        self.current_panel().reload()
+
+    def current_panel(self) -> ManagedListPanel:
+        return self.panels[LIST_KINDS[max(0, self.nav.currentRow())]]
+
+    def _on_row(self, row: int) -> None:
+        if 0 <= row < self.stack.count():
+            self.stack.setCurrentIndex(row)
+            self.panels[LIST_KINDS[row]].reload()
+
+    def show_section(self, kind: str) -> None:
+        """Chooses one of the lists (by its kind)."""
+        if kind in LIST_KINDS:
+            self.nav.setCurrentRow(LIST_KINDS.index(kind))
+
+    def add_entry(self) -> None:
+        """Ctrl+N: add to the list on screen."""
+        self.current_panel().add_entry()
+
+
+class ManagedListDialog(QDialog):
+    """One Multi Manager list in a small window of its own. The invoice form, the item window and the payment window open it so
+    that a unit, a rate or a payment method can be added without leaving what is being written."""
+
+    def __init__(self, parent: Optional[QWidget], db_manager: "DatabaseManager", kind: str):
+        super().__init__(parent)
+        spec = LIST_SPEC_BY_KIND[kind]
+        self.changed_any = False
+        self.setWindowTitle(f"{spec.section} — Multi Manager")
+        self.setModal(True)
+        _fit_to_screen(self, 700, 560, 540, 420)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(0)
+        self.panel = ManagedListPanel(self, db_manager, spec, window=self)
+        self.panel.changed.connect(self._remember_change)
+        root.addWidget(self.panel, 1)
+        root.addSpacing(12)
+        root.addWidget(hline())
+        root.addSpacing(10)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.close_btn = make_button("Close", "primary", self.accept)
+        self.close_btn.setDefault(True)
+        self.close_btn.setMinimumWidth(110)
+        row.addWidget(self.close_btn)
+        root.addLayout(row)
+        self.panel.reload()
+
+    def _remember_change(self) -> None:
+        self.changed_any = True
+
+
+def manage_list(parent: Optional[QWidget], db_manager: "DatabaseManager", kind: str) -> bool:
+    """Opens one list of Multi Manager in its small window. True when the person changed it (so the caller refreshes its
+    pick-lists)."""
+    dialog = ManagedListDialog(parent, db_manager, kind)
+    run_dialog(dialog)
+    return dialog.changed_any
+
+
+# ---- where the lists are used: the pick-lists of the invoice form, the item window and the payment window --------------------
+def _lower_first(text: str) -> str:
+    """"Units" -> "units", while "GST rates" stays as it is."""
+    return text[:1].lower() + text[1:] if text[1:2].islower() else text
+
+
+def database_of(widget: Optional[QWidget]) -> Optional["DatabaseManager"]:
+    """The data layer of the window `widget` is in (the main window, and every form and window of it, carries one)."""
+    window = widget.window() if widget is not None else None
+    db = getattr(window, "db_manager", None)
+    return db if isinstance(db, DatabaseManager) else None
+
+
+def refill_combo(combo: QComboBox, names: Iterable[str]) -> None:
+    """Gives a pick-list its entries again. What is typed in its box (or chosen in it) stays exactly as it is."""
+    wanted = list(names)
+    if [combo.itemText(i) for i in range(combo.count())] == wanted:
+        return
+    current = combo.currentText()
+    combo.blockSignals(True)
+    try:
+        combo.clear()
+        combo.addItems(wanted)
+        if combo.isEditable():
+            combo.setCurrentIndex(-1)
+            combo.setCurrentText(current)
+        else:
+            if current and combo.findText(current) < 0:
+                combo.addItem(current)                       # (a value that was saved earlier stays what it was)
+            combo.setCurrentText(current)
+    finally:
+        combo.blockSignals(False)
+
+
+class ListMenu(QObject):
+    """The right-click menu of a unit box, a GST-rate box or a payment-method list: Qt's own editing commands, then what
+    Multi Manager adds -- 'Add "Pair" to my units' for what has been typed, and 'Manage units...' to open the list.
+    `on_changed` is told whenever the person changed the list, so that the pick-lists around it can be filled again."""
+
+    def __init__(self, combo: QComboBox, kind: str, on_changed: Callable[[], None]):
+        super().__init__(combo)
+        self.combo, self.kind, self.on_changed = combo, kind, on_changed
+        self._typed = ""
+        self._source = combo.lineEdit() if combo.isEditable() else combo
+        self._source.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._source.customContextMenuRequested.connect(self._show)
+
+    def build(self) -> QMenu:
+        """The menu as it is for the box right now (the right-click handler shows it; the tests look inside it)."""
+        if self.combo.isEditable():
+            menu = self.combo.lineEdit().createStandardContextMenu()
+            menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        else:
+            menu = QMenu(self.combo)
+        db = database_of(self.combo)
+        if db is None:
+            return menu
+        words = _lower_first(LIST_SPEC_BY_KIND[self.kind].section)
+        if menu.actions():
+            menu.addSeparator()
+        name, _second, problem = clean_list_entry(self.kind, self.combo.currentText().strip()) if self.combo.isEditable() \
+            else ("", "", "")
+        if name and not problem and name.casefold() not in {e.name.casefold() for e in MANAGED.entries(self.kind)}:
+            self._typed = name
+            shown = f"{name}%" if self.kind == KIND_GST else name
+            menu.addAction(f"Add “{shown}” to my {words}").triggered.connect(self._add_typed)
+        menu.addAction(f"Manage {words}…").triggered.connect(self._manage)
+        return menu
+
+    def _show(self, pos: QPoint) -> None:
+        self.build().exec(self._source.mapToGlobal(pos))
+
+    def _add_typed(self, _checked: bool = False) -> None:
+        db = database_of(self.combo)
+        if db is None or not self._typed:
+            return
+        entry_id, problem = db.add_list_entry(self.kind, self._typed)
+        if entry_id is None:
+            Messagebox.show_info("Could Not Add", problem or "That could not be added.", parent=self.combo.window())
+            return
+        shown = f"{self._typed}%" if self.kind == KIND_GST else self._typed
+        notify(self.combo.window(), f"“{shown}” was added to your {_lower_first(LIST_SPEC_BY_KIND[self.kind].section)}.")
+        self.on_changed()
+
+    def _manage(self, _checked: bool = False) -> None:
+        db = database_of(self.combo)
+        if db is not None and manage_list(self.combo.window(), db, self.kind):
+            self.on_changed()
+
+
+class ChoiceField(QWidget):
+    """A one-line box with a small drop-down button beside it. The button offers the entries of one Multi Manager list (the
+    payment terms, the GST rates); choosing one types it into the box. The last line of the menu opens the list itself.
+    F4 or Alt+Down opens the menu from the keyboard, as in any drop-down. The box (`edit`) is the one the page already had,
+    so everything that reads or fills it goes on working."""
+    chosen = Signal(str)                 # the name of the entry that was picked (the box already shows it)
+
+    def __init__(self, edit: QLineEdit, kind: str, caption: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.edit, self.kind = edit, kind
+        words = _lower_first(LIST_SPEC_BY_KIND[kind].section)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        lay.addWidget(edit, 1)
+        self.button = make_button("▾", "tool", self.open_menu, tooltip=f"Choose from your {words} (F4)")
+        self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)         # the keyboard uses F4 in the box, not an extra Tab stop
+        lay.addWidget(self.button)
+        self.setFocusProxy(edit)
+        if not edit.accessibleName():
+            edit.setAccessibleName(caption)
+        edit.installEventFilter(self)
+
+    def names(self) -> List[str]:
+        return gst_rate_choices() if self.kind == KIND_GST else payment_term_choices()
+
+    def build_menu(self) -> QMenu:
+        """What the button offers: the names in the person's order, then 'Manage ...' (read by the tests too)."""
+        menu = QMenu(self)
+        names = self.names()
+        for name in names:
+            label = f"{name}%" if self.kind == KIND_GST else name
+            menu.addAction(label).triggered.connect(lambda _checked=False, text=name: self._pick(text))
+        if not names:
+            empty = menu.addAction("Nothing saved yet")
+            empty.setEnabled(False)
+        if database_of(self) is not None:
+            menu.addSeparator()
+            menu.addAction(f"Manage {_lower_first(LIST_SPEC_BY_KIND[self.kind].section)}…").triggered.connect(self._manage)
+        return menu
+
+    def open_menu(self) -> None:
+        if not self.edit.isEnabled():
+            return
+        self.build_menu().exec(self.mapToGlobal(QPoint(0, self.height())))
+
+    def _pick(self, name: str) -> None:
+        self.edit.setText(name)
+        self.edit.setFocus()
+        self.chosen.emit(name)
+
+    def _manage(self, _checked: bool = False) -> None:
+        db = database_of(self)
+        if db is not None:
+            manage_list(self.window(), db, self.kind)
+
+    def eventFilter(self, obj, event):
+        if obj is self.edit and event.type() == QEvent.Type.KeyPress:
+            alt_down = event.key() == Qt.Key.Key_Down and bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            if event.key() == Qt.Key.Key_F4 or alt_down:
+                self.open_menu()
+                return True
+        return super().eventFilter(obj, event)
+
+
+def add_to_text_box(box: QPlainTextEdit, text: str) -> bool:
+    """Adds `text` at the end of a notes or terms box, as a new paragraph when the box already has words in it. False, and
+    nothing changes, when the box already holds exactly these words."""
+    text = text.strip()
+    current = box.toPlainText().rstrip()
+    if not text or text in current:
+        return False
+    box.setPlainText(f"{current}\n\n{text}" if current else text)
+    cursor = box.textCursor()
+    cursor.movePosition(QTextCursor.MoveOperation.End)
+    box.setTextCursor(cursor)
+    return True
+
+
+class SavedTextMenu(QObject):
+    """The "Saved notes" and "Saved terms" buttons of the invoice form: a menu of the person's own notes (or terms and
+    conditions) from Multi Manager. Choosing one adds its words to the end of the box; the last line opens the list."""
+
+    def __init__(self, button: QPushButton, kind: str, box: QPlainTextEdit):
+        super().__init__(button)
+        self.button, self.kind, self.box = button, kind, box
+        button.clicked.connect(self.open_menu)
+
+    def build_menu(self) -> QMenu:
+        menu = QMenu(self.button)
+        entries = saved_texts(self.kind)
+        for entry in entries:
+            action = menu.addAction(entry.name)
+            action.setToolTip(entry.extra[:160])
+            action.triggered.connect(lambda _checked=False, text=entry: self._add(text))
+        if not entries:
+            menu.addAction(f"No {_lower_first(LIST_SPEC_BY_KIND[self.kind].section)} yet").setEnabled(False)
+        if database_of(self.button) is not None:
+            menu.addSeparator()
+            menu.addAction(f"Manage {_lower_first(LIST_SPEC_BY_KIND[self.kind].section)}…").triggered.connect(self._manage)
+        return menu
+
+    def open_menu(self, _checked: bool = False) -> None:
+        self.build_menu().exec(self.button.mapToGlobal(QPoint(0, self.button.height())))
+
+    def _add(self, entry: ListEntry) -> None:
+        if add_to_text_box(self.box, entry.extra):
+            notify(self.button.window(), f"“{entry.name}” was added.")
+        else:
+            notify(self.button.window(), f"“{entry.name}” is already there.", "info")
+        self.box.setFocus()
+
+    def _manage(self, _checked: bool = False) -> None:
+        db = database_of(self.button)
+        if db is not None:
+            manage_list(self.button.window(), db, self.kind)
+
+
 class ReportsFrame(QWidget):
     """The Reports page: the sales and GST report of one week, one month or one year. Four figures on top (the invoices, the
     sales, the GST charged and the total billed), then the same period three ways -- by GST rate, by HSN / SAC code and invoice
@@ -14323,6 +15812,7 @@ class _ItemRow(QWidget):
     remove_requested = Signal(object)        # this row asks the form to delete it
     title_picked = Signal(object, str)       # (row, title) -- a catalog title was chosen
     title_edited = Signal(object, str)       # (row, title) -- the title text changed (any way)
+    lists_changed = Signal()                 # the person changed their units or GST rates from this row (right-click menu)
 
     def __init__(self, titles: List[str], title: str = "", description: str = "", amount: float = 0.0,
                  discount: float = 0.0, parent: Optional[QWidget] = None):
@@ -14348,9 +15838,11 @@ class _ItemRow(QWidget):
         self.qty_edit = make_qty_edit(1.0)
         self.qty_edit.textChanged.connect(self._on_edited)
         top.addWidget(self.qty_edit)
-        self.unit_combo = make_editable_combo(UNIT_PRESETS, _UNIT_W, "Unit", 14)
-        self.unit_combo.setToolTip("Unit of measure: pick one or type your own (Nos, Day, Plate, Sq.ft ...)")
+        self.unit_combo = make_editable_combo(unit_choices(), _UNIT_W, "Unit", 14)
+        self.unit_combo.setToolTip("Unit of measure: pick one or type your own (Nos, Day, Plate, Sq.ft ...).\n"
+                                   "Right-click to keep it in your units, or to change the list.")
         self.unit_combo.activated.connect(self._on_unit_activated)
+        ListMenu(self.unit_combo, KIND_UNIT, self._lists_changed)
         top.addWidget(self.unit_combo)
         self.amount_edit = make_money_edit(amount, _AMOUNT_W, "Rate: the price of one unit (before any discount)")
         self.amount_edit.textChanged.connect(self._on_edited)
@@ -14389,9 +15881,11 @@ class _ItemRow(QWidget):
         second.addWidget(self.hsn_edit)
         self.gst_caption = make_label("GST %", "muted")
         second.addWidget(self.gst_caption)
-        self.gst_combo = make_editable_combo(GST_RATE_PRESETS, _GST_W, "%", 6)
+        self.gst_combo = make_editable_combo(gst_rate_choices(), _GST_W, "%", 6)
         self.gst_combo.lineEdit().setValidator(_DecimalValidator(2, self.gst_combo))
-        self.gst_combo.setToolTip("GST rate of this item (pick one or type your own)")
+        self.gst_combo.setToolTip("GST rate of this item (pick one or type your own).\n"
+                                  "Right-click to keep it in your GST rates, or to change the list.")
+        ListMenu(self.gst_combo, KIND_GST, self._lists_changed)
         self.gst_combo.setCurrentText("18")
         self.gst_combo.lineEdit().textEdited.connect(self._on_gst_touched)
         self.gst_combo.activated.connect(self._on_gst_touched)
@@ -14425,6 +15919,21 @@ class _ItemRow(QWidget):
 
     def _on_gst_touched(self, *_):
         self._gst_touched = True
+
+    def _lists_changed(self) -> None:
+        """The person changed their units or GST rates from this row: it offers the new lists, and so does the form."""
+        self.refresh_managed_lists()
+        self.lists_changed.emit()
+
+    def refresh_managed_lists(self) -> None:
+        """The person's units or GST rates changed: offer the new lists (what is typed or chosen in the boxes stays)."""
+        refill_combo(self.unit_combo, self._unit_names())
+        refill_combo(self.gst_combo, gst_rate_choices())
+
+    def _unit_names(self) -> List[str]:
+        """What the unit list offers: the units of the picked catalog item first, then every unit of the person's list."""
+        taken = {unit.casefold() for unit in self._dropdown_units}
+        return self._dropdown_units + [u for u in unit_choices() if u.casefold() not in taken]
 
     def _on_unit_activated(self, index: int):
         """A unit chosen from the list loads that unit's saved rate when the catalog has one for this item."""
@@ -14480,13 +15989,7 @@ class _ItemRow(QWidget):
         if wanted == self._dropdown_units:
             return
         self._dropdown_units = wanted
-        current = self.unit_combo.currentText()
-        self.unit_combo.blockSignals(True)
-        self.unit_combo.clear()
-        self.unit_combo.addItems(wanted + [u for u in UNIT_PRESETS if u.casefold() not in {w.casefold() for w in wanted}])
-        self.unit_combo.setCurrentIndex(-1)
-        self.unit_combo.setCurrentText(current)
-        self.unit_combo.blockSignals(False)
+        refill_combo(self.unit_combo, self._unit_names())
 
     def apply_catalog(self, entry: Dict[str, Any]) -> None:
         """Fill the line from a catalog item: rate, unit, HSN/SAC and GST rate (a quantity already typed stays)."""
@@ -14566,11 +16069,15 @@ class _PaymentRow(QWidget):
     """One line of the payment ledger: date, amount, mode, note."""
     changed = Signal()
     remove_requested = Signal(object)
+    lists_changed = Signal()                 # the person changed their payment methods from this row (right-click menu)
 
-    def __init__(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: str = "Cash", note: str = "",
+    def __init__(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: Optional[str] = None, note: str = "",
                  payment_id: Optional[int] = None, parent: Optional[QWidget] = None, reference: str = ""):
         super().__init__(parent)
         self.payment_id = payment_id
+        # A payment that was saved with a reference keeps showing it, even when its payment method no longer asks for one
+        # (until another method is chosen): opening and saving an invoice must never drop what was recorded.
+        self._keep_stored_reference = bool(str(reference or "").strip())
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 6, 0, 0)
         lay.setSpacing(6)
@@ -14589,10 +16096,12 @@ class _PaymentRow(QWidget):
         row.addWidget(self.amount_edit)
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(PAYMENT_MODES)
-        self.mode_combo.setCurrentText(mode if mode in PAYMENT_MODES else "Cash")
+        self.mode_combo.addItems(payment_mode_names())
+        self._select_mode(mode)
         self.mode_combo.setFixedWidth(_MODE_W)
+        self.mode_combo.setToolTip("How the money was paid. Right-click to change the list of payment methods.")
         guard_wheel(self.mode_combo)
+        ListMenu(self.mode_combo, KIND_METHOD, self._methods_changed)
         row.addWidget(self.mode_combo)
 
         # The reference box changes with the payment method: a UPI payment asks for its 12-digit UTR, a cheque for its
@@ -14606,7 +16115,7 @@ class _PaymentRow(QWidget):
         advance_on_enter(self.reference_edit)
         self._digits_only = QRegularExpressionValidator(QRegularExpression(r"^\d*$"), self.reference_edit)   # one, reused
         row.addWidget(self.reference_edit)
-        self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
+        self.mode_combo.currentTextChanged.connect(self._mode_picked)
 
         self.note_edit = QLineEdit(note)
         self.note_edit.setPlaceholderText("Note (optional)")
@@ -14625,9 +16134,32 @@ class _PaymentRow(QWidget):
         lay.addWidget(hline())
         self._on_mode_changed(self.mode_combo.currentText())
 
-    def _on_mode_changed(self, mode: str) -> None:
+    def _select_mode(self, mode: Optional[str]) -> None:
+        """Shows the payment method `mode` (nothing given: the first one of the person's list). A method that is not in the
+        list any more -- it was removed or renamed after this payment was recorded -- is added to this row's list, so that
+        opening and saving the invoice never changes what was recorded."""
+        mode = str(mode or "").strip()
+        index = self.mode_combo.findText(mode, Qt.MatchFlag.MatchFixedString) if mode else 0
+        if index < 0:
+            self.mode_combo.addItem(mode)
+            index = self.mode_combo.count() - 1
+        self.mode_combo.setCurrentIndex(index)
+
+    def _reference_spec(self, mode: str) -> Optional[Tuple[str, str, bool, int]]:
+        """What the reference box asks for with the payment method `mode`: None when it asks for nothing."""
+        spec = payment_reference_spec(mode)
+        if spec is None and self._keep_stored_reference:
+            return REFERENCE_KINDS["optional"][1]                # a recorded reference is shown, not hidden and dropped
+        return spec
+
+    def _mode_picked(self, mode: str) -> None:
+        """Another payment method was chosen: the reference box follows it, whatever the old payment had recorded."""
+        self._keep_stored_reference = False
+        self._on_mode_changed(mode)
+
+    def _on_mode_changed(self, mode: str, clear_misfits: bool = True) -> None:
         """Re-shape the reference box for the chosen payment method (what it asks for, what it accepts)."""
-        spec = PAYMENT_REFERENCE_FIELDS.get(mode)
+        spec = self._reference_spec(mode)
         self.reference_edit.setVisible(spec is not None)
         if spec is None:
             return
@@ -14637,13 +16169,24 @@ class _PaymentRow(QWidget):
         self.reference_edit.setValidator(self._digits_only if digits_only else None)
         self.reference_edit.setMaxLength(longest)
         text = self.reference_edit.text()
-        if digits_only and text and not text.isdigit():
+        if clear_misfits and digits_only and text and not text.isdigit():
             self.reference_edit.clear()                          # what was typed for another method does not fit this one
-        elif len(text) > longest:
+        elif clear_misfits and len(text) > longest:
             self.reference_edit.setText(text[:longest])
 
+    def _methods_changed(self) -> None:
+        """The person changed their payment methods from this row: it offers the new list (and so does the form)."""
+        self.refresh_managed_lists()
+        self.lists_changed.emit()
+
+    def refresh_managed_lists(self) -> None:
+        """The person's payment methods changed: offer the new list. The method shown stays, and so does what was typed in
+        the reference box; the box only asks for what the method now asks for."""
+        refill_combo(self.mode_combo, payment_mode_names())
+        self._on_mode_changed(self.mode_combo.currentText(), clear_misfits=False)
+
     def _has_reference(self) -> bool:
-        return self.mode_combo.currentText() in PAYMENT_REFERENCE_FIELDS
+        return self._reference_spec(self.mode_combo.currentText()) is not None
 
     def _on_remove(self, _checked: bool = False):
         self.remove_requested.emit(self)
@@ -14705,6 +16248,7 @@ class InvoiceFormFrame(QWidget):
     NOUN = "invoice"
     NOUN_TITLE = "Invoice"          # the name as it stands in a title or on a button: "New Invoice", "Save Invoice"
     NUMBER_NAME = "Invoice"         # ... and in front of "Number" in a message: "Invoice Number cannot contain ..."
+    TERMS_SET_DUE_DATE = True       # a payment term from the person's list that has a number of days sets the due date
 
     def __init__(self, parent, controller):
         super().__init__(parent)
@@ -14892,7 +16436,11 @@ class InvoiceFormFrame(QWidget):
         self.payment_terms_entry = QLineEdit()
         self.payment_terms_entry.setPlaceholderText("e.g. Due on Receipt, Net 15")
         advance_on_enter(self.payment_terms_entry)
-        lay.addWidget(self._labeled("Payment Terms", self.payment_terms_entry))
+        self.terms_field = ChoiceField(self.payment_terms_entry, KIND_TERMS, "Payment Terms")
+        self.terms_field.chosen.connect(self._on_terms_chosen)
+        terms_row = self._labeled("Payment Terms", self.terms_field)
+        terms_row.label.setBuddy(self.payment_terms_entry)
+        lay.addWidget(terms_row)
 
         self.po_entry = QLineEdit()
         self.po_entry.setMaxLength(60)
@@ -14956,7 +16504,9 @@ class InvoiceFormFrame(QWidget):
         format_as_decimal_on_blur(self.tax_rate_entry)
         self.tax_rate_entry.textChanged.connect(self._on_default_rate_changed)
         advance_on_enter(self.tax_rate_entry)
-        self._tax_rate_row = self._labeled("GST / Tax Rate (%)", self.tax_rate_entry)
+        self.rate_field = ChoiceField(self.tax_rate_entry, KIND_GST, "GST / Tax Rate (%)")
+        self._tax_rate_row = self._labeled("GST / Tax Rate (%)", self.rate_field)
+        self._tax_rate_row.label.setBuddy(self.tax_rate_entry)
         lay.addWidget(self._tax_rate_row)
 
         self.gst_type_combo = QComboBox()
@@ -15013,7 +16563,7 @@ class InvoiceFormFrame(QWidget):
         row.addWidget(right, 1)
         parent.addLayout(row)
 
-        self.gst_dependents = [self.tax_mode_combo, self.tax_rate_entry, self.gst_type_combo, self.place_combo,
+        self.gst_dependents = [self.tax_mode_combo, self.rate_field, self.tax_rate_entry, self.gst_type_combo, self.place_combo,
                                self.reverse_toggle]
 
     def _fill_template_combo(self):
@@ -15061,6 +16611,45 @@ class InvoiceFormFrame(QWidget):
     def _on_tax_mode_changed(self, _index: int = 0):
         self._apply_field_states()
         self._recalc_totals()
+
+    def _on_terms_chosen(self, name: str) -> None:
+        """A payment term was picked from the person's list. When the term has a number of days, the due date follows it
+        (an invoice only: a quotation's date is the day its offer ends, and a recurring invoice takes its due dates from the
+        terms when it makes each invoice)."""
+        days = MANAGED.days_for_terms(name)
+        if days is not None and self.TERMS_SET_DUE_DATE:
+            self._set_due_from_terms(days)
+
+    def _set_due_from_terms(self, days: int) -> None:
+        """Sets the due date to `days` days after the invoice date: with the matching choice of the Due Date list when it has
+        one (On receipt, 7 days ...), else as a date of its own that still follows the invoice date."""
+        index = self.due_combo.findData(days)
+        if index > 0:
+            self.due_combo.setCurrentIndex(index)
+            self._on_due_chosen(index)
+        else:
+            self.due_combo.setCurrentIndex(self.due_combo.findData(_DUE_CUSTOM))
+            self._set_due_active(True)
+            self._set_due_in(days)
+
+    def _manage_list(self, kind: str) -> None:
+        """Opens one of the person's lists (units, payment methods ...) in a window of its own; the pick-lists of every row
+        are filled again when the person changed it."""
+        if manage_list(self.controller, self.db_manager, kind):
+            self._refresh_row_lists()
+
+    def _manage_units(self) -> None:
+        self._manage_list(KIND_UNIT)
+
+    def _manage_methods(self) -> None:
+        self._manage_list(KIND_METHOD)
+
+    def _refresh_row_lists(self) -> None:
+        """The person changed a list: every item row and payment row offers the new lists (what is typed stays)."""
+        for item_row in self.item_rows:
+            item_row.refresh_managed_lists()
+        for payment_row in self.payment_rows:
+            payment_row.refresh_managed_lists()
 
     def _on_default_rate_changed(self, *_):
         """The invoice's (default) GST rate was edited: lines whose own rate was never chosen follow it."""
@@ -15213,6 +16802,10 @@ class InvoiceFormFrame(QWidget):
         self.add_item_btn = make_button("＋  Add Item  (Ctrl+Shift+A)", "secondary-outline", self._add_item_row_clicked,
                                         tooltip="Add a blank item row (Ctrl+Shift+A or Ctrl+Plus)")
         row.addWidget(self.add_item_btn)
+        self.units_btn = make_button("My Units…", "link", self._manage_units,
+                                     tooltip="Add your own units (Pair, Bundle, Hour ...), or change the list (Multi Manager)")
+        self.units_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        row.addWidget(self.units_btn)
         row.addStretch()
         lay.addLayout(row)
         parent.addWidget(card)
@@ -15230,6 +16823,7 @@ class InvoiceFormFrame(QWidget):
             self._on_item_title_edited(row, row.title_edit.text())          # offer the units its catalog item is sold in
         row.changed.connect(self._recalc_totals)
         row.remove_requested.connect(self._remove_item_row)
+        row.lists_changed.connect(self._refresh_row_lists)
         row.title_picked.connect(self._on_catalog_picked)
         row.title_edited.connect(self._on_item_title_edited)
         for last in (row.hsn_edit, row.gst_combo):                            # Enter in the last field starts the next row
@@ -15305,6 +16899,10 @@ class InvoiceFormFrame(QWidget):
         row = QHBoxLayout()
         self.add_payment_btn = make_button("＋  Add Payment", "secondary-outline", self._add_payment_row_clicked)
         row.addWidget(self.add_payment_btn)
+        self.methods_btn = make_button("My Payment Methods…", "link", self._manage_methods,
+                                       tooltip="Add your own payment methods, or change the list (Multi Manager)")
+        self.methods_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        row.addWidget(self.methods_btn)
         row.addStretch()
         lay.addLayout(row)
         parent.addWidget(card)
@@ -15312,11 +16910,12 @@ class InvoiceFormFrame(QWidget):
     def _add_payment_row_clicked(self):
         self._add_payment_row()
 
-    def _add_payment_row(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: str = "Cash",
+    def _add_payment_row(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: Optional[str] = None,
                          note: str = "", payment_id: Optional[int] = None, reference: str = "") -> _PaymentRow:
         row = _PaymentRow(amount, payment_date, mode, note, payment_id, reference=reference)
         row.changed.connect(self._recalc_totals)
         row.remove_requested.connect(self._remove_payment_row)
+        row.lists_changed.connect(self._refresh_row_lists)
         row.set_editable(not self.no_charge_toggle.isChecked())
         self.payments_layout.addWidget(row)
         self.payment_rows.append(row)
@@ -15362,9 +16961,19 @@ class InvoiceFormFrame(QWidget):
 
         left = QVBoxLayout()
         left.setSpacing(2)
-        left.addWidget(_caption("Note to the customer"))
+        notes_head = QHBoxLayout()
+        notes_head.addWidget(_caption("Note to the customer"))
+        notes_head.addStretch()
+        self.saved_notes_btn = make_button("Saved notes ▾", "link",
+                                           tooltip="Add one of your saved notes to this box, or change your saved notes "
+                                                   "(Multi Manager)")
+        self.saved_notes_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        notes_head.addWidget(self.saved_notes_btn)
+        left.addLayout(notes_head)
         self.customer_notes_text = self._text_box("e.g. Thank you for your business!")
+        self.customer_notes_text.setAccessibleName("Note to the customer")
         left.addWidget(self.customer_notes_text)
+        self._saved_notes_menu = SavedTextMenu(self.saved_notes_btn, KIND_NOTE, self.customer_notes_text)
         row.addLayout(left, 1)
 
         right = QVBoxLayout()
@@ -15372,6 +16981,11 @@ class InvoiceFormFrame(QWidget):
         head = QHBoxLayout()
         head.addWidget(_caption("Terms & Conditions"))
         head.addStretch()
+        self.saved_terms_btn = make_button("Saved terms ▾", "link",
+                                           tooltip="Add one of your saved terms to this box, or change your saved terms "
+                                                   "(Multi Manager)")
+        self.saved_terms_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        head.addWidget(self.saved_terms_btn)
         self.default_terms_btn = make_button("Use default terms", "link", self._use_default_terms,
                                              tooltip="Fill this box with the default terms from Settings > Invoice Design")
         self.default_terms_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -15380,6 +16994,7 @@ class InvoiceFormFrame(QWidget):
         self.terms_text = self._text_box("e.g. Payment within 15 days. Late fee 2% per month.")
         self.terms_text.setAccessibleName("Terms and conditions")
         right.addWidget(self.terms_text)
+        self._saved_terms_menu = SavedTextMenu(self.saved_terms_btn, KIND_CONDITIONS, self.terms_text)
         row.addLayout(right, 1)
         lay.addLayout(row)
         parent.addWidget(card)
@@ -15388,7 +17003,9 @@ class InvoiceFormFrame(QWidget):
         """A box that will not be printed is greyed out (its text is kept, in case the choice is changed back)."""
         choice = self.print_extras_combo.currentData() or "both"
         self.customer_notes_text.setEnabled(choice in ("both", "notes"))
+        self.saved_notes_btn.setEnabled(choice in ("both", "notes"))
         self.terms_text.setEnabled(choice in ("both", "terms"))
+        self.saved_terms_btn.setEnabled(choice in ("both", "terms"))
         self.default_terms_btn.setEnabled(choice in ("both", "terms"))
 
     def _use_default_terms(self):
@@ -16106,6 +17723,7 @@ class QuotationFormFrame(InvoiceFormFrame):
     NOUN = "quotation"
     NOUN_TITLE = "Quotation"
     NUMBER_NAME = "Quotation"
+    TERMS_SET_DUE_DATE = False                       # its date is the day the offer ends, not a due date
 
     def __init__(self, parent, controller):
         super().__init__(parent, controller)
@@ -16238,6 +17856,7 @@ class RecurringFormFrame(InvoiceFormFrame):
     NOUN = "recurring invoice"
     NOUN_TITLE = "Recurring Invoice"
     NUMBER_NAME = "Recurring"
+    TERMS_SET_DUE_DATE = False                       # each invoice it makes takes its due date from the terms
     SHOWN_DATES = 4                                  # how many of the coming dates are listed under the schedule
     DEFAULT_COUNT = 12                               # "After a number of invoices" starts at a year of months
 
@@ -16286,6 +17905,7 @@ class RecurringFormFrame(InvoiceFormFrame):
         self.repeat_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.repeat_combo.setMinimumContentsLength(10)
         self.repeat_combo.setToolTip("How often an invoice is made: every week, month, quarter or year.")
+        self.repeat_combo.setAccessibleName("Repeats")
         guard_wheel(self.repeat_combo)
         self.repeat_combo.currentIndexChanged.connect(self._schedule_changed)
         self._repeat_row = self._labeled("Repeats", self.repeat_combo)
@@ -16297,6 +17917,7 @@ class RecurringFormFrame(InvoiceFormFrame):
         self.end_combo.setMinimumContentsLength(10)
         self.end_combo.setToolTip("When the invoices stop: never (until you stop it), after a number of invoices, or after a "
                                   "last date.")
+        self.end_combo.setAccessibleName("Stops")
         guard_wheel(self.end_combo)
         self.end_combo.currentIndexChanged.connect(self._on_end_changed)
         self._end_row = self._labeled("Stops", self.end_combo)
@@ -16306,6 +17927,7 @@ class RecurringFormFrame(InvoiceFormFrame):
         self.end_count_spin.setValue(self.DEFAULT_COUNT)
         self.end_count_spin.setMaximumWidth(130)
         self.end_count_spin.setToolTip("How many invoices it makes in all. The ones it has already made count too.")
+        self.end_count_spin.setAccessibleName("Number of Invoices")
         guard_wheel(self.end_count_spin)
         advance_on_enter(self.end_count_spin)
         self.end_count_spin.valueChanged.connect(self._schedule_changed)
@@ -16313,6 +17935,7 @@ class RecurringFormFrame(InvoiceFormFrame):
 
         self.end_date_edit = make_date_edit()
         self.end_date_edit.setToolTip("No invoice is dated after this day.")
+        self.end_date_edit.setAccessibleName("Last Date")
         advance_on_enter(self.end_date_edit)
         self.end_date_edit.dateChanged.connect(self._on_end_date_edited)
         self._end_date_row = self._labeled("Last Date", self.end_date_edit)
@@ -17060,8 +18683,9 @@ class NavButton(QPushButton):
     screen readers read its name."""
     SIDE = 12                  # gap between the menu's edge and the button
     CELL = 48                  # the picture's square: also the button's width in the narrow menu
-    HEIGHT = 44
+    HEIGHT = 42
     HEIGHT_SHORT = 38          # in a window that is not tall every button is a little slimmer, so the whole menu still fits
+    HEIGHT_TIGHT = 34          # ... and in a window that is hardly tall at all, slimmer still
     LABEL_FROM = 118           # the name starts to appear when the menu is wider than this ...
     LABEL_SPAN = 80            # ... and is fully there this much wider
 
@@ -17073,6 +18697,7 @@ class NavButton(QPushButton):
         self.setProperty("role", "nav")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._short = False
+        self._tight = False
         self.setFixedHeight(self.HEIGHT)
         self.setAccessibleName(label)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -17139,19 +18764,22 @@ class NavButton(QPushButton):
     def label_alpha(self) -> float:
         return _clamp01((self._menu_width - self.LABEL_FROM) / float(self.LABEL_SPAN))
 
-    def set_short(self, short: bool) -> None:
-        """The slimmer button (a window that is not tall) or the usual one."""
-        short = bool(short)
-        if short != self._short:
-            self._short = short
-            self.setFixedHeight(self.HEIGHT_SHORT if short else self.HEIGHT)
+    def _height_now(self) -> int:
+        return self.HEIGHT_TIGHT if self._tight else (self.HEIGHT_SHORT if self._short else self.HEIGHT)
+
+    def set_short(self, short: bool, tight: bool = False) -> None:
+        """The slimmer button (a window that is not tall), the slimmest (a window that is hardly tall) or the usual one."""
+        short, tight = bool(short), bool(tight)
+        if (short, tight) != (self._short, self._tight):
+            self._short, self._tight = short, tight
+            self.setFixedHeight(self._height_now())
             self.updateGeometry()
 
     def sizeHint(self) -> QSize:
-        return QSize(SIDEBAR_WIDTH - 2 * self.SIDE, self.HEIGHT_SHORT if self._short else self.HEIGHT)
+        return QSize(SIDEBAR_WIDTH - 2 * self.SIDE, self._height_now())
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(self.CELL, self.HEIGHT_SHORT if self._short else self.HEIGHT)
+        return QSize(self.CELL, self._height_now())
 
     # ---- painting -------------------------------------------------------------------------------------------- #
     def paintEvent(self, _event):
@@ -17426,6 +19054,7 @@ class Sidebar(QFrame):
         ("quotes",   "Quotations", "QuotationsFrame", "Offers you send before an invoice, turned into invoices with one click"),
         ("clients",  "Clients",    "ClientsFrame",    "The people and businesses you bill"),
         ("items",    "Items",    "CatalogFrame",   "The things you sell, with their prices"),
+        ("manager",  "Multi Manager", "MultiManagerFrame", "Your own units, GST rates, payment terms, payment methods and saved notes"),
         ("reports",  "Reports",  "ReportsFrame",   "Your sales and GST for any week, month or year, ready for your accountant"),
     ]
     WIDTH = SIDEBAR_WIDTH
@@ -17441,6 +19070,7 @@ class Sidebar(QFrame):
         self._nav_btns: Dict[str, NavButton] = {}
         self._narrow = False                  # the window is narrow: the narrow strip, whatever was chosen
         self._short = False                   # the window is not tall: the slim header
+        self._tight = False                   # the window is hardly tall at all: the slimmest buttons too
         self._collapsed = False               # the person chose the narrow strip
         self._cur_w = self.WIDTH
         self._hints: Dict[NavButton, str] = {}
@@ -17461,6 +19091,10 @@ class Sidebar(QFrame):
     @property
     def short(self) -> bool:
         return self._short
+
+    @property
+    def tight(self) -> bool:
+        return self._tight
 
     @property
     def collapsed(self) -> bool:
@@ -17612,18 +19246,21 @@ class Sidebar(QFrame):
         self.set_collapsed(not self._collapsed)
         return True
 
-    def set_density(self, compact: bool, short: bool) -> None:
-        """The window's size decides two things: `compact` (too small for the full menu -> the narrow strip) and `short`
-        (not tall enough for the big logo -> the slim header). Does nothing when neither changed."""
-        compact, short = bool(compact), bool(short)
-        if (compact, short) == (self._narrow, self._short):
+    def set_density(self, compact: bool, short: bool, tight: bool = False) -> None:
+        """The window's size decides three things: `compact` (too small for the full menu -> the narrow strip), `short`
+        (not tall enough for the big logo -> the slim header and slimmer buttons) and `tight` (hardly tall at all -> the
+        slimmest buttons). Does nothing when none of them changed."""
+        compact, short, tight = bool(compact), bool(short), bool(tight)
+        if (compact, short, tight) == (self._narrow, self._short, self._tight):
             return
-        short_changed = short != self._short
-        self._narrow, self._short = compact, short
+        short_changed = (short, tight) != (self._short, self._tight)
+        header_changed = short != self._short
+        self._narrow, self._short, self._tight = compact, short, tight
         if short_changed:
-            self.header.set_short(short)
+            if header_changed:
+                self.header.set_short(short)
             for button in self._hints:
-                button.set_short(short)
+                button.set_short(short, tight)
             side = NavButton.SIDE
             for lay, full_v, short_v in self._margin_layouts:
                 top, bottom = short_v if short else full_v
@@ -17718,7 +19355,8 @@ class ShortcutManager:
     _PAGE_NAMES = {"DashboardFrame": "Invoices page", "ClientsFrame": "Clients page", "CatalogFrame": "Items page",
                    "InvoiceFormFrame": "Invoice form", "QuotationsFrame": "Quotations page",
                    "QuotationFormFrame": "Quotation form", "RecurringFrame": "Recurring Invoices page",
-                   "RecurringFormFrame": "Recurring invoice form", "ReportsFrame": "Reports page", "SettingsFrame": "Settings"}
+                   "RecurringFormFrame": "Recurring invoice form", "ReportsFrame": "Reports page", "SettingsFrame": "Settings",
+                   "MultiManagerFrame": "Multi Manager page"}
 
     def register_contextual(self, sequences, frame_class: Type, handler: Callable[[], None],
                             description: str, group: str, display: Optional[str] = None,
@@ -17784,9 +19422,11 @@ class InvoiceApp(QMainWindow):
     MIN_SIZE = (1080, 680)          # the smallest window the layout was designed for
     FLOOR_SIZE = (880, 540)         # the smallest it shrinks to on a screen that has no room for MIN_SIZE
     COMPACT_BELOW = 1080            # a window narrower than this shows the narrow (pictures only) menu
-    SHORT_BELOW = 770               # a window lower than this gets the slim menu header
-    LOW_BELOW = 600                 # ... and one lower than this has no room for the names either (with the slim header
-                                    # and slim buttons the full menu needs 586 px; the narrow one needs only 532)
+    SHORT_BELOW = 796               # a window lower than this gets the slim menu header (the full menu needs 788 px)
+    LOW_BELOW = 642                 # ... and one lower than this has no room for the names either (with the slim header
+                                    # and slim buttons the full menu needs 628 px; the narrow one needs only 574)
+    TIGHT_BELOW = 582               # ... and one lower than this gets the slimmest buttons, so the narrow menu (534 px
+                                    # with them) still fits the smallest window (FLOOR_SIZE)
 
     def __init__(self):
         super().__init__()
@@ -17937,7 +19577,7 @@ class InvoiceApp(QMainWindow):
         sidebar = getattr(self, "sidebar", None)
         if sidebar is not None:
             sidebar.set_density(self.width() < self.COMPACT_BELOW or self.height() < self.LOW_BELOW,
-                                self.height() < self.SHORT_BELOW)
+                                self.height() < self.SHORT_BELOW, self.height() < self.TIGHT_BELOW)
 
     def _on_screen_changed(self, screen) -> None:
         """The window was dragged to another monitor: fit the limits to its usable area and shrink the window into it if
@@ -18103,8 +19743,8 @@ class InvoiceApp(QMainWindow):
         column.addWidget(self.progress_panel)
 
         self.frames: Dict[Type, QWidget] = {}
-        for FrameClass, done in ((DashboardFrame, 0.45), (ClientsFrame, 0.52), (CatalogFrame, 0.58), (QuotationsFrame, 0.64),
-                                 (RecurringFrame, 0.69), (ReportsFrame, 0.72), (InvoiceFormFrame, 0.76),
+        for FrameClass, done in ((DashboardFrame, 0.45), (ClientsFrame, 0.52), (CatalogFrame, 0.56), (MultiManagerFrame, 0.60),
+                                 (QuotationsFrame, 0.64), (RecurringFrame, 0.69), (ReportsFrame, 0.72), (InvoiceFormFrame, 0.76),
                                  (QuotationFormFrame, 0.82), (RecurringFormFrame, 0.88)):
             frame = FrameClass(self.container, self)
             self.frames[FrameClass] = frame
@@ -18139,6 +19779,8 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+N", DashboardFrame,   self._sc_new_invoice,      "New Invoice", around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", ClientsFrame,     self._sc_new_client,       "New Client",  around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", CatalogFrame,     self._sc_new_catalog_item, "New Item",    around, display="Ctrl+N")
+        sc.register_contextual("Ctrl+N", MultiManagerFrame, self._sc_new_list_entry, "Add to the List on Screen", around,
+                               display="Ctrl+N")
         sc.register_contextual("Ctrl+N", QuotationsFrame,  self._sc_new_quotation,    "New Quotation", around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", QuotationFormFrame, self._sc_new_quotation,  "New Quotation", around, show_in_reference=False)
         sc.register_contextual("Ctrl+N", RecurringFrame, self._sc_new_recurring, "New Recurring Invoice", around, display="Ctrl+N")
@@ -18296,6 +19938,9 @@ class InvoiceApp(QMainWindow):
     def _sc_new_catalog_item(self):
         self.frames[CatalogFrame].new_catalog_item()
 
+    def _sc_new_list_entry(self):
+        self.frames[MultiManagerFrame].add_entry()
+
     def _sc_save_invoice(self):
         self.frames[InvoiceFormFrame].save()
 
@@ -18372,7 +20017,8 @@ class InvoiceApp(QMainWindow):
         self.container.setCurrentWidget(frame)
         # The invoice form belongs to the Invoices page in the menu (that button stays highlighted while it is open), the
         # quotation form to the Quotations page; the Recurring Invoices page and its form belong to Invoices again.
-        active = (frame_class.__name__ if frame_class in (DashboardFrame, ClientsFrame, CatalogFrame, QuotationsFrame, ReportsFrame) else
+        active = (frame_class.__name__ if frame_class in (DashboardFrame, ClientsFrame, CatalogFrame, MultiManagerFrame,
+                                                           QuotationsFrame, ReportsFrame) else
                   "QuotationsFrame" if frame_class is QuotationFormFrame else "DashboardFrame")
         self.sidebar.set_active(active)
         self._current_frame_class = frame_class
@@ -18386,6 +20032,7 @@ class InvoiceApp(QMainWindow):
             "DashboardFrame": DashboardFrame,
             "ClientsFrame": ClientsFrame,
             "CatalogFrame": CatalogFrame,
+            "MultiManagerFrame": MultiManagerFrame,
             "InvoiceFormFrame": InvoiceFormFrame,
             "QuotationsFrame": QuotationsFrame,
             "QuotationFormFrame": QuotationFormFrame,
