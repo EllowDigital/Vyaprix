@@ -6057,15 +6057,18 @@ class StatementGenerator(PDFGenerator):
         end_bg = t.total_bg or ("#FEF2F2" if closing > 0 else "#ECFDF5")
         end_label = ParagraphStyle("SumLabelEnd", parent=label_style, textColor=colors.HexColor(end_color))
         end_value = ParagraphStyle("SumValueEnd", parent=value_style, textColor=colors.HexColor(end_color))
-        figures = [("Opening Balance", s["opening"]), ("Invoiced", s["billed"]), ("Payments Received", s["received"]),
-                   ("Amount Due" if closing >= 0 else "Advance / Credit", abs(closing))]
-        cells = [[Paragraph(label, end_label if n == 3 else label_style),
-                  Paragraph(_paise_text(paise), end_value if n == 3 else value_style)]
+        figures = [("Opening Balance", s["opening"]), ("Invoiced", s["billed"]), ("Payments Received", s["received"])]
+        if s.get("credited"):                                   # credit notes get a figure of their own when there are any
+            figures.append(("Credit Notes", s["credited"]))
+        figures.append(("Amount Due" if closing >= 0 else "Advance / Credit", abs(closing)))
+        last = len(figures) - 1
+        cells = [[Paragraph(label, end_label if n == last else label_style),
+                  Paragraph(_paise_text(paise), end_value if n == last else value_style)]
                  for n, (label, paise) in enumerate(figures)]
         line = colors.HexColor(t.meta_border or "#E5E7EB")
         style: List[Tuple] = [("VALIGN",(0,0),(-1,-1),"TOP"), ("TOPPADDING",(0,0),(-1,-1),self._g(7)),
                               ("BOTTOMPADDING",(0,0),(-1,-1),self._g(7)), ("LEFTPADDING",(0,0),(-1,-1),9),
-                              ("RIGHTPADDING",(0,0),(-1,-1),6), ("LINEAFTER",(0,0),(2,0),0.6,line)]
+                              ("RIGHTPADDING",(0,0),(-1,-1),6), ("LINEAFTER",(0,0),(last - 1,0),0.6,line)]
         if t.meta_border:
             style.append(("BOX",(0,0),(-1,-1),1,line))
         if t.meta_bg:
@@ -6073,8 +6076,8 @@ class StatementGenerator(PDFGenerator):
         if t.meta_lines:
             style += [("LINEABOVE",(0,0),(-1,0),0.6,colors.HexColor(t.meta_lines)),
                       ("LINEBELOW",(0,-1),(-1,-1),0.6,colors.HexColor(t.meta_lines))]
-        style.append(("BACKGROUND",(3,0),(3,0),colors.HexColor(end_bg)))
-        return Table([cells], colWidths=[width / 4.0] * 4, style=TableStyle(style))
+        style.append(("BACKGROUND",(last,0),(last,0),colors.HexColor(end_bg)))
+        return Table([cells], colWidths=[width / len(figures)] * len(figures), style=TableStyle(style))
 
     def _build_activity(self, width: float) -> Table:
         """Every invoice and payment of the period, oldest first, between the opening and the closing balance."""
@@ -6091,20 +6094,25 @@ class StatementGenerator(PDFGenerator):
                     details.append(Paragraph(f"Due {self._day(e['due_date'])}", small))
                 lines.append((self._day(e["date"]), details, _paise_text(e["debit"]), "", _paise_text(e["balance"]), False))
             else:
-                title = "Payment received" + (f" ({safe_markup(e['mode'])})" if e["mode"] else "")
-                about = [f"For invoice {safe_markup(e['number'])}"]
-                if e["reference"]:
+                if e["kind"] == "credit_note":
+                    title = f"Credit note {safe_markup(e['reference'])}" if e["reference"] else "Credit note"
+                    about = [f"Against invoice {safe_markup(e['number'])}"]
+                else:
+                    title = "Payment received" + (f" ({safe_markup(e['mode'])})" if e["mode"] else "")
+                    about = [f"For invoice {safe_markup(e['number'])}"]
+                if e["reference"] and e["kind"] != "credit_note":
                     about.append(f"Ref: {safe_markup(e['reference'])}")
                 if e["note"]:
                     about.append(safe_markup(e["note"]))
                 details = [Paragraph(f"<b>{title}</b>", normal), Paragraph("  ·  ".join(about), small)]
                 lines.append((self._day(e["date"]), details, "", _paise_text(e["credit"]), _paise_text(e["balance"]), False))
-        lines.append(("", [Paragraph("<b>Closing balance</b>", normal)], _paise_text(s["billed"]), _paise_text(s["received"]),
-                      _paise_text(s["closing"]), True))
+        lines.append(("", [Paragraph("<b>Closing balance</b>", normal)], _paise_text(s["billed"]),
+                      _paise_text(s["received"] + s.get("credited", 0)), _paise_text(s["closing"]), True))
 
         date_w = max(2.2 * cm, max(self._text_width(line[0], 9) for line in lines) + 16)
+        paid_head = "PAID / CREDITED" if s.get("credited") else "PAID"
         money_w = [self._fit_column([line[i] for line in lines], head, 2.3 * cm)
-                   for i, head in ((2, "INVOICED"), (3, "PAID"), (4, "BALANCE"))]
+                   for i, head in ((2, "INVOICED"), (3, paid_head), (4, "BALANCE"))]
         fixed = date_w + sum(money_w)
         if width - fixed < 4.0 * cm:                      # enormous amounts: the figure columns give up some room
             scale = (width - 4.0 * cm) / fixed
@@ -6114,7 +6122,7 @@ class StatementGenerator(PDFGenerator):
 
         last = len(lines)
         rows: List[List[Any]] = [[Paragraph("<b>DATE</b>", hs), Paragraph("<b>DETAILS</b>", hs),
-                                  Paragraph("<b>INVOICED</b>", hsr), Paragraph("<b>PAID</b>", hsr),
+                                  Paragraph("<b>INVOICED</b>", hsr), Paragraph(f"<b>{paid_head}</b>", hsr),
                                   Paragraph("<b>BALANCE</b>", hsr)]]
         for n, (day, details, debit, credit, balance, bold) in enumerate(lines, start=1):
             def figure(text: str, colored: bool = False) -> Paragraph:
@@ -6136,14 +6144,15 @@ class StatementGenerator(PDFGenerator):
         head_right = ParagraphStyle("PHSR", parent=head, alignment=TA_RIGHT)
         cell = ParagraphStyle("UnpaidCell", parent=self.styles["NC"], fontSize=8.5, leading=10.5)
         cell_right = ParagraphStyle("UnpaidCellR", parent=cell, alignment=TA_RIGHT)
-        texts = [[_paise_text(i["total"]) for i in items], [_paise_text(i["paid"]) for i in items],
+        paid_head = "PAID / CREDITED" if any(i.get("credited") for i in items) else "PAID"
+        texts = [[_paise_text(i["total"]) for i in items], [_paise_text(i["paid"] + i.get("credited", 0)) for i in items],
                  [_paise_text(i["balance"]) for i in items]]
         money_w = [self._fit_column(col, heading, 2.3 * cm, 8.5) for col, heading in
-                   zip(texts, ("INVOICE TOTAL", "PAID", "BALANCE DUE"))]
+                   zip(texts, ("INVOICE TOTAL", paid_head, "BALANCE DUE"))]
         due_w, late_w = 2.5 * cm, 2.1 * cm
         widths = [max(width - due_w - late_w - sum(money_w), 3.0 * cm), due_w, *money_w, late_w]
         rows: List[List[Any]] = [[Paragraph("<b>INVOICE</b>", head), Paragraph("<b>DUE DATE</b>", head),
-                                  Paragraph("<b>INVOICE TOTAL</b>", head_right), Paragraph("<b>PAID</b>", head_right),
+                                  Paragraph("<b>INVOICE TOTAL</b>", head_right), Paragraph(f"<b>{paid_head}</b>", head_right),
                                   Paragraph("<b>BALANCE DUE</b>", head_right), Paragraph("<b>LATE BY</b>", head_right)]]
         for n, item in enumerate(items):
             late = (f"<font color='{self._RED}'>{_days_text(item['days_late'])}</font>" if item["days_late"] else "-")
@@ -6431,16 +6440,26 @@ def _report_invoice(row: Dict[str, Any]) -> Dict[str, Any]:
             "groups": groups, "lines": lines}
 
 
-def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _negated(value: Decimal) -> Decimal:
+    return Decimal(0) - value                    # (not -value: that would turn a zero into "-0.00")
+
+
+def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]], credit_rows: Optional[List[Dict[str, Any]]] = None,
+                       cancelled: int = 0) -> Dict[str, Any]:
     """The sales and GST report of one week, month or year, made from the invoices in `rows` (database rows, as dicts, dated in
-    that period; free invoices are counted but left out of every figure). Returns:
+    that period; free invoices are counted but left out of every figure) and the credit notes in `credit_rows` (dated in
+    it), which count as sales with a minus sign: they lower the taxable value, the tax and the totals, at the rate and
+    HSN / SAC code they were made at. `cancelled` is how many cancelled invoices fall in the period (they are in no figure).
+    Returns:
       period   -- the ReportPeriod, with its title ("November 2026") and key (what names the files: "2026-11")
       invoices -- one line for each invoice, oldest first: number, date, client, gstin, taxable, cgst, sgst, igst, tax,
-                  round_off, total
+                  round_off, total (a credit note is a line too, with kind "credit_note", the invoice it is against in
+                  "against" and every figure below zero)
       rates    -- what was charged at each GST rate, lowest first ("No GST" last): rate, label, taxable, cgst, sgst, igst, tax
       hsn      -- the same by HSN / SAC code, unit and rate: hsn, unit, rate, label, qty, taxable, cgst, sgst, igst, tax
-      totals   -- count, taxable, cgst, sgst, igst, tax, round_off, total
+      totals   -- count (invoices, not credit notes), credit_count, taxable, cgst, sgst, igst, tax, round_off, total
       free     -- how many free invoices were left out
+      cancelled -- how many cancelled invoices were left out
     Every amount is an exact Decimal with two places, and the three tables add up to the same totals."""
     start, end = period.start, period.end
     invoices: List[Dict[str, Any]] = []
@@ -6448,12 +6467,25 @@ def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]]) -> Dict
     by_rate: Dict[Optional[float], Dict[str, Any]] = {}
     by_code: Dict[Tuple[str, str, Optional[float]], Dict[str, Any]] = {}
     spelling = {unit.casefold(): unit for unit in unit_choices()}            # a unit is shown one way all through the report
-    ordered = sorted(rows, key=lambda r: (str(r.get("invoice_date") or ""), _number_key(r.get("invoice_number"))))
-    for row in ordered:
+    documents: List[Tuple[Dict[str, Any], Optional[str]]] = [(r, None) for r in rows]
+    for note in credit_rows or []:                          # a credit note is read as an invoice, then turned into minus
+        documents.append(({**note, "invoice_number": note.get("credit_note_number"), "invoice_date": note.get("credit_note_date"),
+                           "is_complimentary": 0}, str(note.get("invoice_number") or "")))
+    ordered = sorted(documents, key=lambda d: (str(d[0].get("invoice_date") or ""), _number_key(d[0].get("invoice_number"))))
+    for row, against in ordered:
         if row.get("is_complimentary"):
             free += 1
             continue
         invoice = _report_invoice(row)
+        if against is not None:
+            invoice.update(kind="credit_note", against=against)
+            for name in (*_REPORT_FIGURES, "tax", "round_off", "total"):
+                invoice[name] = _negated(invoice[name])
+            for part in (*invoice["groups"], *invoice["lines"]):
+                for name in _REPORT_FIGURES:
+                    part[name] = _negated(part[name])
+            for part in invoice["lines"]:
+                part["qty"] = _negated(part["qty"])
         for g in invoice.pop("groups"):
             line = by_rate.setdefault(g["rate"], _blank_figures(rate=g["rate"], label=gst_rate_text(g["rate"])))
             _add_figures(line, g)
@@ -6469,14 +6501,16 @@ def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]]) -> Dict
                                                     e["rate"] is None, e["rate"] or 0.0))
     for line in (*rates, *codes):
         line["tax"] = line["cgst"] + line["sgst"] + line["igst"]
-    totals = _blank_figures(count=len(invoices))
+    totals = _blank_figures(count=sum(1 for i in invoices if i.get("kind") != "credit_note"),
+                            credit_count=sum(1 for i in invoices if i.get("kind") == "credit_note"))
     for invoice in invoices:
         _add_figures(totals, invoice)
     totals["tax"] = totals["cgst"] + totals["sgst"] + totals["igst"]
     totals["round_off"] = sum((i["round_off"] for i in invoices), Decimal("0.00"))
     totals["total"] = sum((i["total"] for i in invoices), Decimal("0.00"))
     report = {"period": period, "kind": period.kind, "title": report_period_title(period), "key": report_period_key(period),
-              "start": start, "end": end, "invoices": invoices, "rates": rates, "hsn": codes, "totals": totals, "free": free}
+              "start": start, "end": end, "invoices": invoices, "rates": rates, "hsn": codes, "totals": totals, "free": free,
+              "cancelled": int(cancelled)}
     if problems := check_sales_report(report):
         logger.warning("The sales report for %s does not add up: %s", report["title"], "; ".join(problems))
     return report
@@ -6634,8 +6668,8 @@ class SalesReportGenerator(PDFGenerator):
         if t.meta_lines:
             style += [("LINEABOVE",(0,0),(-1,0),0.6,colors.HexColor(t.meta_lines)),
                       ("LINEBELOW",(0,-1),(-1,-1),0.6,colors.HexColor(t.meta_lines))]
-        style.append(("BACKGROUND",(3,0),(3,0),colors.HexColor(end_bg)))
-        return Table([cells], colWidths=[width / 4.0] * 4, style=TableStyle(style))
+        style.append(("BACKGROUND",(last,0),(last,0),colors.HexColor(end_bg)))
+        return Table([cells], colWidths=[width / len(figures)] * len(figures), style=TableStyle(style))
 
     def _column_widths(self, width: float, fits: List[float], floors: List[float], grow: List[float]) -> List[float]:
         """The width of every column of a table. `fits` is the room each needs: when the table is wider than that, the
@@ -10623,8 +10657,14 @@ class StatementDialog(_EditDialog):
             return
         statement = build_statement(*self._ledger(), start, end, self.today)
         invoices, payments, closing = statement["invoice_count"], statement["payment_count"], statement["closing"]
-        lines = [f"{invoices} invoice{'s' if invoices != 1 else ''} and {payments} payment{'s' if payments != 1 else ''} "
-                 f"in this period." if (invoices or payments) else "Nothing was billed or paid in this period.",
+        notes = statement.get("credit_note_count", 0)
+        if notes:
+            counted = (f"{invoices} invoice{'s' if invoices != 1 else ''}, {payments} payment{'s' if payments != 1 else ''} "
+                       f"and {notes} credit note{'s' if notes != 1 else ''} in this period.")
+        else:
+            counted = (f"{invoices} invoice{'s' if invoices != 1 else ''} and {payments} payment{'s' if payments != 1 else ''} "
+                       f"in this period.")
+        lines = [counted if (invoices or payments or notes) else "Nothing was billed or paid in this period.",
                  f"Amount due at the end: {_paise_text(closing)}" if closing > 0 else
                  f"Advance / credit at the end: {_paise_text(-closing)}" if closing < 0 else "Nothing is due at the end."]
         self.summary_lbl.setText("\n".join(lines))
