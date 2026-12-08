@@ -457,16 +457,19 @@ STATUS_BADGE: Dict[str, Dict[str, str]] = {
     "PARTIAL":       {"foreground": "#F59E0B", "background": ""},  # Orange/Amber
     "OVERPAID":      {"foreground": "#8B5CF6", "background": ""},  # Violet -- distinct from "Paid" green so an overpayment stands out
     "COMPLIMENTARY": {"foreground": "#3B82F6", "background": ""},  # Blue
+    "CANCELLED":     {"foreground": "#6B7280", "background": ""},  # Grey: the invoice no longer counts
+    "CREDITED":      {"foreground": "#0D9488", "background": ""},  # Teal: credit notes have cancelled out the whole amount
 }
 
 STATUS_DISPLAY_LABELS: Dict[str, str] = {
     "Due": "UNPAID", "Partial": "PARTIALLY PAID", "Paid": "PAID",
-    "Overpaid": "OVERPAID", "Complimentary": "COMPLIMENTARY",
+    "Overpaid": "OVERPAID", "Complimentary": "COMPLIMENTARY", "Cancelled": "CANCELLED", "Credited": "CREDITED",
 }
 
 #: ttkbootstrap "bootstyle" of the status badge  ->  theme tone (the Tk build's STATUS_BOOTSTYLE)
 STATUS_TONES: Dict[str, str] = {
     "Paid": "success", "Due": "danger", "Partial": "warning", "Overpaid": "info", "Complimentary": "info",
+    "Cancelled": "secondary", "Credited": "info",
 }
 
 
@@ -476,6 +479,8 @@ class InvoiceStatus(Enum):
     PARTIAL       = "Partial"
     OVERPAID      = "Overpaid"
     COMPLIMENTARY = "Complimentary"
+    CANCELLED     = "Cancelled"       # the invoice was withdrawn: its number stays, but it counts for nothing
+    CREDITED      = "Credited"        # credit notes have taken back the whole amount, and nothing was paid
 
 
 # ---- quotations ---------------------------------------------------------------------------------------------- #
@@ -1659,12 +1664,115 @@ def recurring_made_text(made: List[Mapping[str, Any]]) -> str:
     return f"{len(made)} invoices made from your recurring invoices: {listed}."
 
 
+# ---- number series ------------------------------------------------------------------------------------------- #
+# A series says how the numbers of one kind of document look: a few letters, perhaps the financial year, and a running
+# number with a fixed count of digits ("INV/26-27/0001"). Several series of invoices can live side by side (retail, events
+# ...); quotations and credit notes have their own. The next number of a series is worked out from the numbers already
+# in use, so there is no stored counter that could drift out of step (a deleted invoice, a restored backup, a number typed
+# by hand). The first series of a kind is its default: what recurring invoices, copies and invoices made from quotations use.
+GST_NUMBER_LIMIT: int = 16                      # GST: at most 16 characters (letters, digits, "-" and "/") in a document number
+SERIES_INVOICE, SERIES_QUOTATION, SERIES_CREDIT = "invoice", "quotation", "credit_note"
+#: (kind, what the Multi Manager tab calls its documents, the single noun used in sentences)
+SERIES_KINDS: Tuple[Tuple[str, str, str], ...] = (
+    (SERIES_INVOICE, "Invoices", "invoice"), (SERIES_QUOTATION, "Quotations", "quotation"),
+    (SERIES_CREDIT, "Credit notes", "credit note"))
+SERIES_SEPARATORS: Tuple[Tuple[str, str], ...] = (("-", "a dash  ( - )"), ("/", "a slash  ( / )"), ("", "nothing"))
+SERIES_MAX_DIGITS: int = 8
+#: the series every data file starts with: (kind, name, prefix, digits)
+SERIES_STANDARD: Tuple[Tuple[str, str, str, int], ...] = (
+    (SERIES_INVOICE, "Invoices", "INV", 3), (SERIES_QUOTATION, "Quotations", "QT", 3), (SERIES_CREDIT, "Credit notes", "CN", 3))
+
+
+def financial_year_text(day: datetime.date) -> str:
+    """The financial year (1 April to 31 March) a day falls in, the way it is written in a document number: "26-27"."""
+    first = day.year if day.month >= 4 else day.year - 1
+    return f"{first % 100:02d}-{(first + 1) % 100:02d}"
+
+
+def series_digits(series: Mapping[str, Any]) -> int:
+    try:
+        return max(1, min(SERIES_MAX_DIGITS, int(series.get("digits") or 3)))
+    except (TypeError, ValueError):
+        return 3
+
+
+def series_head(series: Mapping[str, Any], day: datetime.date) -> str:
+    """What every number of the series starts with on `day`: the letters and the financial year, each followed by the
+    separator ("INV/26-27/")."""
+    sep = str(series.get("separator") or "")
+    parts = [str(series.get("prefix") or "").strip()]
+    if series.get("with_year"):
+        parts.append(financial_year_text(day))
+    return "".join(part + sep for part in parts if part)
+
+
+def series_example(series: Mapping[str, Any], day: datetime.date, number: Optional[int] = None) -> str:
+    """A number of the series as it will look: the given running number, or the one the series starts at."""
+    n = number if number is not None else max(1, int(series.get("start_at") or 1))
+    return f"{series_head(series, day)}{n:0{series_digits(series)}d}"
+
+
+def series_matcher(series: Mapping[str, Any], day: datetime.date) -> Tuple[str, "re.Pattern[str]"]:
+    """(the fixed start of the numbers to look at, a pattern that reads the running number out of one of them) for the
+    numbers a series has already made. A series that starts again every financial year only looks at the year of `day`; one that
+    carries the year but does not start again looks at all years, so its running number goes on."""
+    raw_sep = str(series.get("separator") or "")
+    sep = re.escape(raw_sep)
+    prefix = str(series.get("prefix") or "").strip()
+    pieces, fixed = [], ""
+    if prefix:
+        pieces.append(re.escape(prefix) + sep)
+        fixed = prefix + raw_sep
+    if series.get("with_year"):
+        if series.get("restart"):
+            year = financial_year_text(day)
+            pieces.append(re.escape(year) + sep)
+            fixed += year + raw_sep
+        else:
+            pieces.append(r"\d{2}-\d{2}" + sep)
+    return fixed, re.compile("^" + "".join(pieces) + r"(\d+)$")
+
+
+def series_problem(series: Mapping[str, Any], day: Optional[datetime.date] = None) -> str:
+    """"" when a series is fine, else a plain sentence about what is wrong with it. A document number may only hold
+    letters, digits, "-" and "/" and may be at most GST_NUMBER_LIMIT characters long (that is the GST rule for an invoice
+    number; Vyaprix applies it to credit notes too, and a quotation is held to the same limit so it stays tidy)."""
+    prefix = str(series.get("prefix") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9/\-]*", prefix):
+        return "The letters in front can only be letters, digits, a dash or a slash (no spaces)."
+    if series.get("restart") and not series.get("with_year"):
+        return "To start again every financial year, the number must include the financial year."
+    return ""
+
+
+def series_length_warning(series: Mapping[str, Any], day: Optional[datetime.date] = None) -> str:
+    """A plain sentence when the numbers of a series are longer than GST allows (the longest the digits can reach is what
+    counts), else ""."""
+    day = day or datetime.date.today()
+    digits = series_digits(series)
+    longest = len(series_head(series, day)) + digits
+    if longest > GST_NUMBER_LIMIT:
+        return (f"These numbers have {longest} characters (for example {series_example(series, day)}). GST allows at most "
+                f"{GST_NUMBER_LIMIT} characters in an invoice number, so please use shorter letters or fewer digits.")
+    return ""
+
+
+def number_length_warning(number: str) -> str:
+    """A plain sentence when one document number is longer than GST allows, else ""."""
+    length = len(str(number or ""))
+    if length > GST_NUMBER_LIMIT:
+        return f"“{number}” has {length} characters. GST allows at most {GST_NUMBER_LIMIT} characters in an invoice number."
+    return ""
+
+
 # =============================================================================
 #  9. DATABASE LAYER
 # =============================================================================
-SCHEMA_VERSION: int = 2         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
+SCHEMA_VERSION: int = 3         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
                                 # migration step to DatabaseManager._init_db; a build never opens a file with a higher number.
-                                # 1 = first numbered layout; 2 = adds the Multi Manager lists (table list_entries)
+                                # 1 = first numbered layout; 2 = adds the Multi Manager lists (table list_entries);
+                                # 3 = adds number series, credit notes, cancelled invoices and the recycle bin
+RECYCLE_KEEP: int = 500         # how many deleted invoices and clients the recycle bin keeps (the newest ones)
 DB_BUSY_SECONDS: float = 10.0   # how long a save waits for another copy of Vyaprix that is saving at the very same moment
 AUTO_BACKUP_KEEP: int = 7       # how many daily automatic backups are kept
 
@@ -1899,6 +2007,11 @@ class DatabaseManager:
                     # --- payment reminders: the day the client was last reminded about this invoice, and how many times ---
                     "last_reminder":        "TEXT",                       # 'YYYY-MM-DD'; NULL = never reminded
                     "reminder_count":       "INTEGER DEFAULT 0",
+                    # --- cancelled invoices and credit notes ---
+                    "is_cancelled":         "INTEGER DEFAULT 0",          # 1 = withdrawn: the number stays, the amounts count for nothing
+                    "cancel_reason":        "TEXT DEFAULT ''",
+                    "cancelled_on":         "TEXT",                       # 'YYYY-MM-DD'
+                    "credit_total":         "REAL DEFAULT 0",             # what credit notes have taken off this invoice
                 }.items():
                     if col not in existing:
                         c.execute(f"ALTER TABLE invoices ADD COLUMN {col} {ctype}")
@@ -2045,6 +2158,80 @@ class DatabaseManager:
                 """)
                 c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_list_entries_name ON list_entries(kind, name COLLATE NOCASE)")
 
+                # --- number series: how the numbers of invoices, quotations and credit notes look (see series_head). The first
+                #     series of a kind is its default. `automatic` = 1 keeps the way Vyaprix always numbered: carry on from the
+                #     latest number.
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS number_series (
+                        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind      TEXT    NOT NULL,
+                        name      TEXT    NOT NULL,
+                        automatic INTEGER NOT NULL DEFAULT 0,
+                        prefix    TEXT    NOT NULL DEFAULT '',
+                        separator TEXT    NOT NULL DEFAULT '-',
+                        with_year INTEGER NOT NULL DEFAULT 0,
+                        digits    INTEGER NOT NULL DEFAULT 3,
+                        restart   INTEGER NOT NULL DEFAULT 0,
+                        start_at  INTEGER NOT NULL DEFAULT 1,
+                        position  INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
+                c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_number_series_name ON number_series(kind, name COLLATE NOCASE)")
+
+                # --- credit notes: a correction or a return made as a document of its own, so a finished invoice is never
+                #     edited. It is invoice-shaped (the items, tax settings and look), points at the invoice it corrects, and
+                #     takes its amount off that invoice (invoices.credit_total). Deleting the invoice deletes its credit notes.
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS credit_notes (
+                        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                        credit_note_number    TEXT UNIQUE NOT NULL,
+                        invoice_number        TEXT NOT NULL,
+                        credit_note_date      TEXT,
+                        reason                TEXT    DEFAULT '',
+                        bill_to               TEXT NOT NULL,
+                        client_contact        TEXT,
+                        client_gstin          TEXT,
+                        your_name             TEXT NOT NULL,
+                        your_contact          TEXT,
+                        items                 TEXT NOT NULL,
+                        tax_rate              REAL    DEFAULT 0,
+                        payment_terms         TEXT,
+                        is_gst_invoice        INTEGER DEFAULT 1,
+                        global_discount_value REAL    DEFAULT 0,
+                        global_discount_type  TEXT    DEFAULT 'amount',
+                        gst_type              TEXT    DEFAULT 'CGST/SGST',
+                        notes                 TEXT    DEFAULT '',
+                        tax_mode              TEXT    DEFAULT 'overall',
+                        round_off             INTEGER DEFAULT 0,
+                        place_of_supply       TEXT    DEFAULT '',
+                        po_number             TEXT    DEFAULT '',
+                        reverse_charge        INTEGER DEFAULT 0,
+                        customer_notes        TEXT    DEFAULT '',
+                        terms                 TEXT    DEFAULT '',
+                        pdf_template          TEXT    DEFAULT '',
+                        print_extras          TEXT    DEFAULT 'both',
+                        grand_total           REAL    DEFAULT 0,
+                        created_ts            REAL    DEFAULT 0,
+                        FOREIGN KEY (invoice_number) REFERENCES invoices(invoice_number)
+                            ON DELETE CASCADE ON UPDATE CASCADE
+                    )
+                """)
+                c.execute("CREATE INDEX IF NOT EXISTS idx_credit_notes_invoice ON credit_notes(invoice_number)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_credit_notes_date    ON credit_notes(credit_note_date)")
+
+                # --- recycle bin: what was deleted (an invoice with its payments and credit notes, or a client), kept as a
+                #     snapshot so it can be brought back. Only the newest RECYCLE_KEEP are kept.
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS recycle_bin (
+                        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind       TEXT NOT NULL,
+                        label      TEXT NOT NULL,
+                        detail     TEXT NOT NULL DEFAULT '',
+                        deleted_ts REAL NOT NULL,
+                        payload    TEXT NOT NULL
+                    )
+                """)
+
                 # --- indexes for search / sort / filter perf ----------------
                 # One per column DashboardFrame can sort by server-side
                 # (see DatabaseManager.get_invoices_page) or that get_next_
@@ -2063,6 +2250,7 @@ class DatabaseManager:
                     self._migrate_legacy_payments(c)
                 if found < 2:       # the Multi Manager lists are filled once; an entry the person removes later stays removed
                     self._seed_lists(c)
+                self._seed_number_series(c)         # (only a kind that has no series yet: a series cannot be deleted down to none)
                 self._backfill_financials(c)
                 c.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")       # in the same all-or-nothing step
         self.refresh_lists()
@@ -2287,9 +2475,18 @@ class DatabaseManager:
         if not row:
             return
         d = dict(row)
+        if d.get("is_cancelled"):
+            # a cancelled invoice counts for nothing: every figure that feeds a total is zero (as for a free invoice), so no
+            # sum, list or report that adds invoices up needs to know about cancelling
+            c.execute(
+                "UPDATE invoices SET grand_total=0, total_paid=0, balance_due=0, credit_total=0, status=? "
+                "WHERE invoice_number=?",
+                (InvoiceStatus.CANCELLED.value, invoice_number),
+            )
+            return
         if d.get("is_complimentary"):
             c.execute(
-                "UPDATE invoices SET grand_total=0, total_paid=0, balance_due=0, status=? "
+                "UPDATE invoices SET grand_total=0, total_paid=0, balance_due=0, credit_total=0, status=? "
                 "WHERE invoice_number=?",
                 (InvoiceStatus.COMPLIMENTARY.value, invoice_number),
             )
@@ -2300,7 +2497,15 @@ class DatabaseManager:
             (invoice_number,),
         ).fetchone()["s"]
         grand_total = totals["grand_total"]
-        status, balance, _credit = self.compute_payment_status(grand_total, total_paid)
+        # credit notes take their amount off what the customer has to pay; what the invoice came to stays as it was
+        credit = c.execute(
+            "SELECT COALESCE(SUM(grand_total),0) AS s FROM credit_notes WHERE invoice_number=?",
+            (invoice_number,),
+        ).fetchone()["s"]
+        credit = min(_round2(credit), _round2(grand_total))
+        status, balance, _credit = self.compute_payment_status(_round2(grand_total) - credit, total_paid)
+        if credit > 0 and status == InvoiceStatus.DUE.value and balance == 0:
+            status = InvoiceStatus.CREDITED.value                   # the whole amount was taken back and nothing was paid
         # balance_due is stored floored at zero (never negative) -- it
         # feeds a SUM() for the dashboard's "total balance due" stat, and
         # a negative value from one overpaid invoice would silently
@@ -2308,9 +2513,9 @@ class DatabaseManager:
         # owed. The overpayment itself (_credit) is a per-invoice figure,
         # computed on demand wherever it's shown rather than persisted.
         c.execute(
-            "UPDATE invoices SET grand_total=?, total_paid=?, balance_due=?, status=? "
+            "UPDATE invoices SET grand_total=?, total_paid=?, balance_due=?, credit_total=?, status=? "
             "WHERE invoice_number=?",
-            (grand_total, total_paid, balance, status, invoice_number),
+            (grand_total, total_paid, balance, float(credit), status, invoice_number),
         )
 
     def recompute_invoice_financials(self, invoice_number: str):
@@ -2374,14 +2579,15 @@ class DatabaseManager:
             return False, friendly_db_error(exc)
 
     def delete_client(self, client_id: int):
-        with closing(self._write_conn()) as c:
-            with c:
-                c.execute("DELETE FROM clients WHERE id=?", (client_id,))
+        self.delete_clients([client_id])
 
     def delete_clients(self, client_ids: List[int]):
+        """Deletes clients; each is kept in the recycle bin first, so it can be brought back."""
         with closing(self._write_conn()) as c:
             with c:
+                self._bin_clients(c, client_ids)
                 c.executemany("DELETE FROM clients WHERE id=?", [(i,) for i in client_ids])
+                self._bin_trim(c)
 
     # ------------------------------------------------------------------ #
     #  Catalog
@@ -2830,10 +3036,12 @@ class DatabaseManager:
         try:
             with closing(self._write_conn()) as c:
                 with c:
-                    row = c.execute("SELECT is_complimentary FROM invoices WHERE invoice_number=?",
+                    row = c.execute("SELECT is_complimentary, is_cancelled FROM invoices WHERE invoice_number=?",
                                     (invoice_number,)).fetchone()
                     if row is None:
                         return False, "This invoice no longer exists."
+                    if row["is_cancelled"]:
+                        return False, "This invoice was cancelled, so it cannot take a payment."
                     if row["is_complimentary"]:
                         return False, "This invoice is free of charge, so there is nothing to pay."
                     self._insert_payment(c, invoice_number, payment)
@@ -2906,7 +3114,7 @@ class DatabaseManager:
         saved on the Clients page lists under that spelling; otherwise the spelling used most often on invoices."""
         with closing(self._conn()) as c:
             rows = c.execute("SELECT bill_to FROM invoices WHERE COALESCE(is_complimentary, 0) = 0 "
-                             "AND TRIM(COALESCE(bill_to, '')) != ''").fetchall()
+                             "AND COALESCE(is_cancelled, 0) = 0 AND TRIM(COALESCE(bill_to, '')) != ''").fetchall()
             saved = {client_key(r["name"]): " ".join(str(r["name"]).split())
                      for r in c.execute("SELECT name FROM clients").fetchall()}
         typed: Dict[str, List[str]] = {}
@@ -2928,7 +3136,9 @@ class DatabaseManager:
 
     def get_client_ledger_rows(self, client_name: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """(invoices, payments) -- what a statement is made from: every invoice made out to this client (however the name
-        was typed) that is not free, oldest first, and every payment received on those invoices."""
+        was typed) that is not free and not cancelled, oldest first, and every payment received on those invoices. The
+        credit notes against those invoices come with the payments (each marked kind "credit_note"): like a payment, a
+        credit note lowers what the client owes."""
         key = client_key(client_name)
         with closing(self._conn()) as c:
             names = [r["bill_to"] for r in c.execute("SELECT DISTINCT bill_to FROM invoices").fetchall()
@@ -2939,7 +3149,7 @@ class DatabaseManager:
             invoices = [dict(r) for r in c.execute(
                 "SELECT invoice_number, bill_to, client_contact, client_gstin, invoice_date, due_date, grand_total, status "
                 f"FROM invoices WHERE bill_to IN ({marks}) AND COALESCE(is_complimentary, 0) = 0 "
-                "ORDER BY invoice_date, invoice_number", names).fetchall()]
+                "AND COALESCE(is_cancelled, 0) = 0 ORDER BY invoice_date, invoice_number", names).fetchall()]
             payments: List[Dict[str, Any]] = []
             numbers = [i["invoice_number"] for i in invoices]
             for start in range(0, len(numbers), 500):                    # SQLite takes only so many ? in one statement
@@ -2947,6 +3157,11 @@ class DatabaseManager:
                 payments += [dict(r) for r in c.execute(
                     f"SELECT invoice_number, amount, payment_date, mode, reference, note FROM payments "
                     f"WHERE invoice_number IN ({','.join('?' * len(chunk))}) ORDER BY payment_date, id", chunk).fetchall()]
+                payments += [{"kind": "credit_note", "invoice_number": r["invoice_number"], "amount": r["grand_total"],
+                              "payment_date": r["credit_note_date"], "mode": "Credit note", "reference": r["credit_note_number"],
+                              "note": r["reason"] or ""} for r in c.execute(
+                    f"SELECT invoice_number, grand_total, credit_note_date, credit_note_number, reason FROM credit_notes "
+                    f"WHERE invoice_number IN ({','.join('?' * len(chunk))}) ORDER BY credit_note_date, id", chunk).fetchall()]
         return invoices, payments
 
     def get_client_profile(self, client_name: str, invoices: Optional[List[Dict[str, Any]]] = None) -> Dict[str, str]:
@@ -2967,12 +3182,19 @@ class DatabaseManager:
         return profile
 
     def get_sales_report(self, period: "ReportPeriod") -> Dict[str, Any]:
-        """The sales and GST report of one week, month or year: every invoice dated in it (see build_sales_report)."""
+        """The sales and GST report of one week, month or year: every invoice dated in it (cancelled ones are left out)
+        and every credit note dated in it, which takes its amount off the sales (see build_sales_report)."""
+        first, last = period.start.strftime(DB_DATE_FORMAT), period.end.strftime(DB_DATE_FORMAT)
         with closing(self._conn()) as c:
             rows = [dict(r) for r in c.execute(
-                "SELECT * FROM invoices WHERE invoice_date >= ? AND invoice_date <= ?",
-                (period.start.strftime(DB_DATE_FORMAT), period.end.strftime(DB_DATE_FORMAT))).fetchall()]
-        return build_sales_report(period, rows)
+                "SELECT * FROM invoices WHERE invoice_date >= ? AND invoice_date <= ? AND COALESCE(is_cancelled, 0) = 0",
+                (first, last)).fetchall()]
+            credits = [dict(r) for r in c.execute(
+                "SELECT * FROM credit_notes WHERE credit_note_date >= ? AND credit_note_date <= ?", (first, last)).fetchall()]
+            cancelled = int(c.execute(
+                "SELECT COUNT(*) FROM invoices WHERE invoice_date >= ? AND invoice_date <= ? AND COALESCE(is_cancelled, 0) = 1",
+                (first, last)).fetchone()[0])
+        return build_sales_report(period, rows, credits, cancelled)
 
     def get_invoice_dates(self) -> Tuple[Optional[datetime.date], Optional[datetime.date]]:
         """(the date of the oldest invoice, the date of the newest) -- (None, None) while there is no invoice with a date."""
@@ -3122,8 +3344,10 @@ class DatabaseManager:
             ).fetchone():
                 return False, f"Invoice number '{nid}' already exists."
             existing = c.execute(
-                "SELECT created_ts FROM invoices WHERE invoice_number=?", (original_id,)
+                "SELECT created_ts, is_cancelled FROM invoices WHERE invoice_number=?", (original_id,)
             ).fetchone()
+            if existing and existing["is_cancelled"]:
+                return False, "This invoice was cancelled, so it cannot be changed. Bring it back first if it was cancelled by mistake."
             if existing and existing["created_ts"]:
                 data["created_ts"] = existing["created_ts"]
             qd = {**data, "original_id": original_id}
@@ -3152,9 +3376,12 @@ class DatabaseManager:
         return True, None
 
     def delete_invoice(self, inv_id: str) -> bool:
+        """Deletes an invoice (with its payments and credit notes). It goes to the recycle bin first, so it can be brought back."""
         with closing(self._write_conn()) as c:
             with c:
+                self._bin_invoices(c, [inv_id])
                 c.execute("DELETE FROM invoices WHERE invoice_number=?", (inv_id,))
+                self._bin_trim(c)
         return True
 
     def delete_invoices(self, inv_ids: List[str], chunk_size: int = 200,
@@ -3166,21 +3393,30 @@ class DatabaseManager:
         Dashboard refreshing in the background), and a caller can report
         incremental progress via progress_cb(deleted_so_far, total) --
         used by the bulk-delete progress dialog. Returns the number of
-        invoices actually deleted."""
+        invoices actually deleted. Up to RECYCLE_KEEP invoices at a time go to the recycle bin first (a bigger clear-out
+        is deleted for good: the bin would hold little else)."""
         total = len(inv_ids)
         deleted = 0
         for i in range(0, total, chunk_size):
             chunk = inv_ids[i:i + chunk_size]
             with closing(self._write_conn()) as c:
                 with c:
+                    if total <= RECYCLE_KEEP:
+                        self._bin_invoices(c, chunk)
                     c.executemany("DELETE FROM invoices WHERE invoice_number=?", [(x,) for x in chunk])
+                    if total <= RECYCLE_KEEP:
+                        self._bin_trim(c)
             deleted += len(chunk)
             if progress_cb:
                 progress_cb(deleted, total)
         return deleted
 
-    def get_next_invoice_number(self) -> str:
-        """Continue the numbering scheme of the most recently *created* invoice
+    def get_next_invoice_number(self, series_id: Optional[int] = None, day: Optional[datetime.date] = None) -> str:
+        """The number a new invoice starts with: the next number of the invoice series `series_id` (the default series when
+        none is given), worked out for an invoice dated `day` (today by default). A series that is set to "carry on from
+        my latest number" (the way Vyaprix always numbered, and how every data file starts) works like this:
+
+        Continue the numbering scheme of the most recently *created* invoice
         (by creation time, falling back to insertion order), NOT the highest
         numeric suffix anywhere in the table.
 
@@ -3194,6 +3430,9 @@ class DatabaseManager:
         back" the suggestion. Anchoring on recency instead means a single
         manually-typed correction immediately restores the right sequence.
         """
+        series = self._series_for(SERIES_INVOICE, series_id)
+        if series is not None and not series["automatic"]:
+            return self.next_series_number(series, day or datetime.date.today())
         with closing(self._conn()) as c:
             # (read one row at a time and stop at the first usable number: the newest invoice nearly always is one, so this
             #  never loads the whole table, however many invoices there are)
@@ -3207,9 +3446,13 @@ class DatabaseManager:
     # ------------------------------------------------------------------ #
     #  Quotations
     # ------------------------------------------------------------------ #
-    def get_next_quotation_number(self) -> str:
-        """The number a new quotation starts with: the one after the most recently made quotation ("QT-004" after
+    def get_next_quotation_number(self, series_id: Optional[int] = None, day: Optional[datetime.date] = None) -> str:
+        """The number a new quotation starts with: the next number of the quotation series (see get_next_invoice_number).
+        Set to "carry on from my latest number", it is the one after the most recently made quotation ("QT-004" after
         "QT-003"), or "QT-001" for the first."""
+        series = self._series_for(SERIES_QUOTATION, series_id)
+        if series is not None and not series["automatic"]:
+            return self.next_series_number(series, day or datetime.date.today())
         with closing(self._conn()) as c:
             for r in c.execute("SELECT quotation_number FROM quotations ORDER BY created_ts DESC, id DESC"):
                 if re.match(r"^(.*-)(\d+)$", r["quotation_number"]):
@@ -3587,6 +3830,414 @@ class DatabaseManager:
                            RECURRING_FINISHED if finished else RECURRING_ACTIVE, last_number, last_day, rec_id))
         return results
 
+    # ------------------------------------------------------------------ #
+    #  Number series
+    # ------------------------------------------------------------------ #
+    _SERIES_TABLES = {SERIES_INVOICE: ("invoices", "invoice_number"),
+                      SERIES_QUOTATION: ("quotations", "quotation_number"),
+                      SERIES_CREDIT: ("credit_notes", "credit_note_number")}
+
+    @staticmethod
+    def _seed_number_series(c: sqlite3.Connection) -> None:
+        """Gives every kind of document the one series Vyaprix has always numbered by ("carry on from the latest number"),
+        unless the kind already has a series."""
+        for kind, name, prefix, digits in SERIES_STANDARD:
+            if not c.execute("SELECT 1 FROM number_series WHERE kind=?", (kind,)).fetchone():
+                c.execute("INSERT INTO number_series (kind, name, automatic, prefix, separator, with_year, digits, restart, "
+                          "start_at, position) VALUES (?,?,?,?,?,?,?,?,?,?)", (kind, name, 1, prefix, "-", 0, digits, 0, 1, 0))
+
+    def get_series(self, kind: str) -> List[Dict[str, Any]]:
+        """The series of one kind of document, the default (first) one first."""
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT * FROM number_series WHERE kind=? ORDER BY position, id", (kind,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_series_by_id(self, series_id: int) -> Optional[Dict[str, Any]]:
+        with closing(self._conn()) as c:
+            row = c.execute("SELECT * FROM number_series WHERE id=?", (int(series_id),)).fetchone()
+        return dict(row) if row else None
+
+    def _series_for(self, kind: str, series_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """The series with this id, or -- when none is given, or it is gone -- the default series of the kind."""
+        with closing(self._conn()) as c:
+            row = None
+            if series_id is not None:
+                row = c.execute("SELECT * FROM number_series WHERE id=? AND kind=?", (int(series_id), kind)).fetchone()
+            if row is None:
+                row = c.execute("SELECT * FROM number_series WHERE kind=? ORDER BY position, id LIMIT 1", (kind,)).fetchone()
+        return dict(row) if row else None
+
+    def next_series_number(self, series: Mapping[str, Any], day: datetime.date) -> str:
+        """The next free number of a series for a document dated `day`: one more than the highest running number the series
+        has made so far (all years, or only the year of `day` when it starts again each financial year) -- never less than
+        the number it was told to start at, and never one that is already taken."""
+        table, column = self._SERIES_TABLES[str(series["kind"])]
+        fixed, pattern = series_matcher(series, day)
+        like = re.sub(r"([\\%_])", r"\\\1", fixed) + "%"
+        head, digits = series_head(series, day), series_digits(series)
+        highest = 0
+        with closing(self._conn()) as c:
+            for row in c.execute(f"SELECT {column} FROM {table} WHERE {column} LIKE ? ESCAPE '\\'", (like,)):
+                found = pattern.match(str(row[0] or ""))
+                if found:
+                    highest = max(highest, int(found.group(1)))
+            n = max(highest + 1, int(series.get("start_at") or 1))
+            number = f"{head}{n:0{digits}d}"
+            for _ in range(10000):
+                if not c.execute(f"SELECT 1 FROM {table} WHERE {column}=?", (number,)).fetchone():
+                    break
+                n += 1
+                number = f"{head}{n:0{digits}d}"
+        return number
+
+    @staticmethod
+    def _clean_series(fields: Mapping[str, Any], default: bool) -> Tuple[Dict[str, Any], str]:
+        """(the fields of a series as they are stored, "") or ({}, a plain sentence saying what is wrong)."""
+        name = " ".join(str(fields.get("name") or "").split())
+        if not name:
+            return {}, "Please give this series a name."
+        if len(name) > 40:
+            return {}, "The name of a series can be at most 40 letters long."
+        sep = fields.get("separator")
+        try:
+            start_at = max(1, min(999999999, int(fields.get("start_at") or 1)))
+        except (TypeError, ValueError):
+            return {}, "The number to start at must be a whole number."
+        clean = {"name": name, "automatic": int(bool(fields.get("automatic")) and default),
+                 "prefix": str(fields.get("prefix") or "").strip(), "separator": sep if sep in ("-", "/", "") else "-",
+                 "with_year": int(bool(fields.get("with_year"))), "digits": series_digits(fields),
+                 "restart": int(bool(fields.get("restart"))), "start_at": start_at}
+        if problem := series_problem(clean):
+            return {}, problem
+        return clean, ""
+
+    def add_series(self, kind: str, fields: Mapping[str, Any]) -> Tuple[Optional[int], Optional[str]]:
+        """Adds a series of invoices, quotations or credit notes after the others. Returns (its id, None) or (None, why not)."""
+        if kind not in self._SERIES_TABLES:
+            return None, "Unknown kind of document."
+        clean, problem = self._clean_series(fields, default=False)
+        if problem:
+            return None, problem
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    position = int(c.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM number_series WHERE kind=?",
+                                             (kind,)).fetchone()[0])
+                    cur = c.execute(
+                        "INSERT INTO number_series (kind, name, automatic, prefix, separator, with_year, digits, restart, "
+                        "start_at, position) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (kind, clean["name"], 0, clean["prefix"], clean["separator"], clean["with_year"], clean["digits"],
+                         clean["restart"], clean["start_at"], position))
+                    return int(cur.lastrowid), None
+        except sqlite3.IntegrityError:
+            return None, "You already have a series with that name."
+        except sqlite3.Error as exc:
+            return None, friendly_db_error(exc)
+
+    def update_series(self, series_id: int, fields: Mapping[str, Any]) -> Tuple[bool, Optional[str]]:
+        """Changes a series. Numbers already made are never touched; only the numbers made from now on follow the new look."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    row = c.execute("SELECT * FROM number_series WHERE id=?", (int(series_id),)).fetchone()
+                    if row is None:
+                        return False, "This series no longer exists."
+                    first = c.execute("SELECT id FROM number_series WHERE kind=? ORDER BY position, id LIMIT 1",
+                                      (row["kind"],)).fetchone()
+                    clean, problem = self._clean_series(fields, default=bool(first and first["id"] == row["id"]))
+                    if problem:
+                        return False, problem
+                    c.execute("UPDATE number_series SET name=:name, automatic=:automatic, prefix=:prefix, separator=:separator, "
+                              "with_year=:with_year, digits=:digits, restart=:restart, start_at=:start_at WHERE id=:id",
+                              {**clean, "id": int(series_id)})
+            return True, None
+        except sqlite3.IntegrityError:
+            return False, "You already have a series with that name."
+        except sqlite3.Error as exc:
+            return False, friendly_db_error(exc)
+
+    def delete_series(self, series_id: int) -> Optional[str]:
+        """Deletes a series (the numbers it made stay on their documents). None when done, else a plain sentence. The first
+        series of a kind is the one new documents are numbered by when none is picked, so it cannot be deleted."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    row = c.execute("SELECT * FROM number_series WHERE id=?", (int(series_id),)).fetchone()
+                    if row is None:
+                        return None
+                    first = c.execute("SELECT id FROM number_series WHERE kind=? ORDER BY position, id LIMIT 1",
+                                      (row["kind"],)).fetchone()
+                    if first and first["id"] == row["id"]:
+                        return ("This is your main series: new documents use it when you pick no other. It cannot be deleted, "
+                                "but you can change how its numbers look.")
+                    c.execute("DELETE FROM number_series WHERE id=?", (int(series_id),))
+            return None
+        except sqlite3.Error as exc:
+            return friendly_db_error(exc)
+
+    # ------------------------------------------------------------------ #
+    #  Credit notes and cancelled invoices
+    # ------------------------------------------------------------------ #
+    def get_next_credit_note_number(self, series_id: Optional[int] = None, day: Optional[datetime.date] = None) -> str:
+        """The number a new credit note starts with (see get_next_quotation_number): "CN-004" after "CN-003"."""
+        series = self._series_for(SERIES_CREDIT, series_id)
+        if series is not None and not series["automatic"]:
+            return self.next_series_number(series, day or datetime.date.today())
+        with closing(self._conn()) as c:
+            for r in c.execute("SELECT credit_note_number FROM credit_notes ORDER BY created_ts DESC, id DESC"):
+                if re.match(r"^(.*-)(\d+)$", r["credit_note_number"]):
+                    return bump_number(r["credit_note_number"])
+        return "CN-001"
+
+    def get_credit_note(self, number: str) -> Optional[Dict[str, Any]]:
+        with closing(self._conn()) as c:
+            row = c.execute("SELECT * FROM credit_notes WHERE credit_note_number=?", (number,)).fetchone()
+        return dict(row) if row else None
+
+    def get_credit_note_by_id(self, credit_id: int) -> Optional[Dict[str, Any]]:
+        with closing(self._conn()) as c:
+            row = c.execute("SELECT * FROM credit_notes WHERE id=?", (int(credit_id),)).fetchone()
+        return dict(row) if row else None
+
+    def get_credit_notes(self, search: str = "", invoice_number: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Credit notes, newest first; `search` looks in the number, the customer, the invoice and the reason."""
+        where, args = [], []
+        if search:
+            pattern = like_pattern(search)
+            where.append("(credit_note_number LIKE ? ESCAPE '\\' OR bill_to LIKE ? ESCAPE '\\' OR invoice_number LIKE ? ESCAPE '\\' "
+                         "OR reason LIKE ? ESCAPE '\\')")
+            args += [pattern] * 4
+        if invoice_number is not None:
+            where.append("invoice_number = ?")
+            args.append(invoice_number)
+        sql = ("SELECT * FROM credit_notes" + (" WHERE " + " AND ".join(where) if where else "") +
+               " ORDER BY credit_note_date DESC, created_ts DESC, id DESC")
+        with closing(self._conn()) as c:
+            return [dict(r) for r in c.execute(sql, args).fetchall()]
+
+    def get_credited_total(self, invoice_number: str, excluding: Optional[str] = None) -> float:
+        """What the credit notes of an invoice add up to (leaving out the credit note `excluding`, the one being changed)."""
+        with closing(self._conn()) as c:
+            row = c.execute("SELECT COALESCE(SUM(grand_total), 0) AS s FROM credit_notes WHERE invoice_number=? "
+                            "AND credit_note_number != ?", (invoice_number, excluding or "")).fetchone()
+        return float(row["s"])
+
+    def save_credit_note(self, data: Dict[str, Any], is_update: bool, original_id: Optional[str] = None,
+                         against: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+        """Saves a credit note against the invoice `against`. `data` is invoice-shaped (what the form collects:
+        invoice_number = the credit note's own number, invoice_date = its date, `reason`, and the columns in
+        QUOTE_SHARED_COLUMNS). One all-or-nothing step: the credit note is written and the invoice's balance and status are
+        brought up to date. Refused (with a plain sentence) when the invoice is gone, cancelled or free of charge, when the
+        credit note is for nothing, or when the credit notes of the invoice would come to more than the invoice itself."""
+        try:
+            number = str(data["invoice_number"])
+            against = str(against or data.get("against_invoice") or "")
+            totals = self.totals_for(data)
+            row = {col: data[col] for col in QUOTE_SHARED_COLUMNS if col in data}
+            row.update(credit_note_number=number, invoice_number=against, credit_note_date=data.get("invoice_date"),
+                       reason=" ".join(str(data.get("reason") or "").split()), grand_total=totals["grand_total"])
+            if totals["grand_total"] <= 0:
+                return False, "A credit note must be for more than zero. Please check the items and their prices."
+            with closing(self._write_conn()) as c:
+                with c:
+                    inv = c.execute("SELECT invoice_number, is_complimentary, is_cancelled, grand_total FROM invoices "
+                                    "WHERE invoice_number=?", (against,)).fetchone()
+                    if inv is None:
+                        return False, "The invoice for this credit note no longer exists."
+                    if inv["is_cancelled"]:
+                        return False, "This invoice was cancelled, so it cannot have a credit note."
+                    if inv["is_complimentary"]:
+                        return False, "This invoice is free of charge, so there is nothing to credit."
+                    before = c.execute("SELECT COALESCE(SUM(grand_total), 0) AS s FROM credit_notes WHERE invoice_number=? "
+                                       "AND credit_note_number != ?", (against, original_id or "")).fetchone()["s"]
+                    room = _round2(inv["grand_total"]) - _round2(before)
+                    if _round2(totals["grand_total"]) > room:
+                        return False, (f"The credit notes of invoice {against} would add up to more than the invoice itself. "
+                                       + (f"At most {fmt_money(room)} can still be credited." if room > 0 else
+                                          "Its whole amount has already been credited."))
+                    if is_update:
+                        old = c.execute("SELECT id, created_ts FROM credit_notes WHERE credit_note_number=?",
+                                        (original_id,)).fetchone()
+                        if old is None:
+                            return False, "This credit note no longer exists."
+                        if number != original_id and c.execute("SELECT 1 FROM credit_notes WHERE credit_note_number=?",
+                                                               (number,)).fetchone():
+                            return False, f"Credit note number '{number}' already exists."
+                        row["created_ts"] = old["created_ts"] or time.time()
+                        c.execute(f"UPDATE credit_notes SET {', '.join(f'{k}=:{k}' for k in row)} WHERE id=:_id",
+                                  {**row, "_id": old["id"]})
+                    else:
+                        if c.execute("SELECT 1 FROM credit_notes WHERE credit_note_number=?", (number,)).fetchone():
+                            return False, f"Credit note number '{number}' already exists."
+                        row["created_ts"] = time.time()
+                        c.execute(f"INSERT INTO credit_notes ({', '.join(row)}) VALUES (:{', :'.join(row)})", row)
+                    self._recompute_one(c, against)
+            return True, None
+        except sqlite3.Error as exc:
+            return False, friendly_db_error(exc)
+
+    def delete_credit_notes(self, credit_ids: List[int]) -> int:
+        """Deletes credit notes; the invoices they were against owe (or have been overpaid) as before they existed."""
+        deleted = 0
+        with closing(self._write_conn()) as c:
+            with c:
+                touched: List[str] = []
+                for credit_id in credit_ids:
+                    row = c.execute("SELECT invoice_number FROM credit_notes WHERE id=?", (int(credit_id),)).fetchone()
+                    if row is None:
+                        continue
+                    touched.append(row["invoice_number"])
+                    c.execute("DELETE FROM credit_notes WHERE id=?", (int(credit_id),))
+                    deleted += 1
+                for number in dict.fromkeys(touched):
+                    self._recompute_one(c, number)
+        return deleted
+
+    def cancel_invoice(self, number: str, reason: str, day: Optional[datetime.date] = None) -> Tuple[bool, str]:
+        """Cancels an invoice: its number stays (a gap in the numbers would look like a missing invoice) and it is printed with
+        a CANCELLED stamp, but it no longer counts in the totals, the overdue list, reminders, statements or the GST report.
+        Refused while payments are recorded on it or credit notes were made for it (a credit note is how money is given
+        back). Returns (True, "") or (False, a plain sentence)."""
+        reason = " ".join(str(reason or "").split())
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    row = c.execute("SELECT is_cancelled FROM invoices WHERE invoice_number=?", (number,)).fetchone()
+                    if row is None:
+                        return False, "This invoice no longer exists."
+                    if row["is_cancelled"]:
+                        return False, "This invoice is already cancelled."
+                    if c.execute("SELECT 1 FROM payments WHERE invoice_number=? AND amount > 0 LIMIT 1", (number,)).fetchone():
+                        return False, ("Payments are recorded on this invoice, so it cannot simply be cancelled. If the customer "
+                                       "is to get their money back, make a credit note for the amount instead.")
+                    if c.execute("SELECT 1 FROM credit_notes WHERE invoice_number=? LIMIT 1", (number,)).fetchone():
+                        return False, ("Credit notes were made for this invoice, so it cannot be cancelled. Delete them first "
+                                       "if they were made by mistake.")
+                    c.execute("UPDATE invoices SET is_cancelled=1, cancel_reason=?, cancelled_on=? WHERE invoice_number=?",
+                              (reason, (day or datetime.date.today()).strftime(DB_DATE_FORMAT), number))
+                    self._recompute_one(c, number)
+            return True, ""
+        except sqlite3.Error as exc:
+            return False, friendly_db_error(exc)
+
+    def restore_cancelled_invoice(self, number: str) -> Tuple[bool, str]:
+        """Brings a cancelled invoice back to life (it was cancelled by mistake): it counts again, as before."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    row = c.execute("SELECT is_cancelled FROM invoices WHERE invoice_number=?", (number,)).fetchone()
+                    if row is None:
+                        return False, "This invoice no longer exists."
+                    if not row["is_cancelled"]:
+                        return False, "This invoice is not cancelled."
+                    c.execute("UPDATE invoices SET is_cancelled=0, cancel_reason='', cancelled_on=NULL WHERE invoice_number=?",
+                              (number,))
+                    self._recompute_one(c, number)
+            return True, ""
+        except sqlite3.Error as exc:
+            return False, friendly_db_error(exc)
+
+    # ------------------------------------------------------------------ #
+    #  Recycle bin
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _bin_add(c: sqlite3.Connection, kind: str, label: str, detail: str, payload: Dict[str, Any]) -> None:
+        c.execute("INSERT INTO recycle_bin (kind, label, detail, deleted_ts, payload) VALUES (?,?,?,?,?)",
+                  (kind, label, detail, time.time(), json.dumps(payload)))
+
+    @staticmethod
+    def _bin_trim(c: sqlite3.Connection) -> None:
+        """Keeps only the newest RECYCLE_KEEP things in the bin."""
+        c.execute("DELETE FROM recycle_bin WHERE id NOT IN (SELECT id FROM recycle_bin ORDER BY id DESC LIMIT ?)", (RECYCLE_KEEP,))
+
+    def _bin_invoices(self, c: sqlite3.Connection, numbers: Iterable[str]) -> None:
+        """Inside the caller's transaction, before the invoices are deleted: puts each in the bin with its payments and
+        credit notes."""
+        for number in numbers:
+            row = c.execute("SELECT * FROM invoices WHERE invoice_number=?", (number,)).fetchone()
+            if row is None:
+                continue
+            payload = {"invoice": dict(row),
+                       "payments": [dict(r) for r in c.execute("SELECT * FROM payments WHERE invoice_number=? ORDER BY id", (number,))],
+                       "credit_notes": [dict(r) for r in c.execute("SELECT * FROM credit_notes WHERE invoice_number=? ORDER BY id",
+                                                                   (number,))]}
+            day = parse_date(row["invoice_date"], DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if row["invoice_date"] else ""
+            self._bin_add(c, "invoice", str(number), "  ·  ".join(p for p in (str(row["bill_to"] or ""), day) if p), payload)
+
+    def _bin_clients(self, c: sqlite3.Connection, client_ids: Iterable[int]) -> None:
+        for client_id in client_ids:
+            row = c.execute("SELECT * FROM clients WHERE id=?", (int(client_id),)).fetchone()
+            if row is not None:
+                self._bin_add(c, "client", str(row["name"]), str(row["contact"] or "").splitlines()[0] if row["contact"] else "",
+                              {"client": dict(row)})
+
+    def get_recycle_bin(self) -> List[Dict[str, Any]]:
+        """What is in the bin, the one deleted last first: id, kind ("invoice" or "client"), label, detail, deleted_ts."""
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT id, kind, label, detail, deleted_ts FROM recycle_bin ORDER BY id DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def restore_from_bin(self, bin_id: int) -> Tuple[bool, str]:
+        """Brings something back out of the bin, as it was (an invoice with its payments and credit notes, or a client).
+        Returns (True, what it was called) or (False, a plain sentence). One all-or-nothing step: refused, nothing changes
+        when its number or name has been taken since."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    entry = c.execute("SELECT * FROM recycle_bin WHERE id=?", (int(bin_id),)).fetchone()
+                    if entry is None:
+                        return False, "This is not in the recycle bin any more."
+                    payload = json.loads(entry["payload"])
+                    label = str(entry["label"])
+                    if entry["kind"] == "invoice":
+                        invoice = dict(payload["invoice"])
+                        if c.execute("SELECT 1 FROM invoices WHERE invoice_number=?", (invoice["invoice_number"],)).fetchone():
+                            return False, (f"Another invoice now has the number {label}, so this one cannot come back with the "
+                                           "same number. Change the number of the other invoice first.")
+                        for note in payload.get("credit_notes", []):
+                            if c.execute("SELECT 1 FROM credit_notes WHERE credit_note_number=?",
+                                         (note["credit_note_number"],)).fetchone():
+                                return False, (f"A credit note with the number {note['credit_note_number']} exists already, so "
+                                               f"invoice {label} cannot come back yet.")
+                        self._insert_row(c, "invoices", invoice)
+                        for payment in payload.get("payments", []):
+                            self._insert_row(c, "payments", {k: v for k, v in payment.items() if k != "id"})
+                        for note in payload.get("credit_notes", []):
+                            self._insert_row(c, "credit_notes", {k: v for k, v in note.items() if k != "id"})
+                        self._recompute_one(c, invoice["invoice_number"])
+                    elif entry["kind"] == "client":
+                        client = dict(payload["client"])
+                        if c.execute("SELECT 1 FROM clients WHERE name=?", (client["name"],)).fetchone():
+                            return False, f"A client named {label} exists already."
+                        self._insert_row(c, "clients", {k: v for k, v in client.items() if k != "id"})
+                    else:
+                        return False, "This cannot be brought back."
+                    c.execute("DELETE FROM recycle_bin WHERE id=?", (int(bin_id),))
+            return True, label
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Could not bring %r back from the recycle bin: %s", bin_id, exc, exc_info=True)
+            return False, "This could not be brought back. Please try again, or contact support if it keeps happening."
+
+    @staticmethod
+    def _insert_row(c: sqlite3.Connection, table: str, values: Mapping[str, Any]) -> None:
+        """Inserts a saved row, keeping only the columns this data file has (a snapshot may come from another layout)."""
+        have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+        data = {k: v for k, v in values.items() if k in have}
+        c.execute(f"INSERT INTO {table} ({', '.join(data)}) VALUES (:{', :'.join(data)})", data)
+
+    def delete_from_bin(self, bin_ids: List[int]) -> int:
+        """Deletes things in the bin for good."""
+        with closing(self._write_conn()) as c:
+            with c:
+                cur = c.executemany("DELETE FROM recycle_bin WHERE id=?", [(int(i),) for i in bin_ids])
+        return int(cur.rowcount)
+
+    def empty_recycle_bin(self) -> int:
+        with closing(self._write_conn()) as c:
+            with c:
+                cur = c.execute("DELETE FROM recycle_bin")
+        return int(cur.rowcount)
+
     def export_to_csv(self, file_path: str, invoice_ids: Optional[List[str]] = None) -> Tuple[bool, Optional[str]]:
         try:
             if invoice_ids:
@@ -3619,7 +4270,7 @@ class DatabaseManager:
                     COALESCE(SUM(CASE WHEN UPPER(status)='PAID'    THEN 1 ELSE 0 END), 0) AS paid,
                     COALESCE(SUM(CASE WHEN UPPER(status)='DUE'     THEN 1 ELSE 0 END), 0) AS due,
                     COALESCE(SUM(CASE WHEN UPPER(status)='PARTIAL' THEN 1 ELSE 0 END), 0) AS partial,
-                    COALESCE(SUM(CASE WHEN is_complimentary=0 THEN grand_total ELSE 0 END), 0) AS total_billed,
+                    COALESCE(SUM(CASE WHEN is_complimentary=0 THEN MAX(grand_total - COALESCE(credit_total, 0), 0) ELSE 0 END), 0) AS total_billed,
                     COALESCE(SUM(CASE WHEN is_complimentary=0 THEN total_paid  ELSE 0 END), 0) AS total_paid,
                     COALESCE(SUM(CASE WHEN is_complimentary=0 THEN balance_due ELSE 0 END), 0) AS balance_due
                 FROM invoices
@@ -4127,7 +4778,10 @@ WATERMARK_DEFAULT, WATERMARK_SHOW, WATERMARK_HIDE = "", "show", "hide"
 
 
 def watermark_enabled(config: Dict[str, Any], data: Optional[Dict[str, Any]] = None) -> bool:
-    """Does this invoice print with the status stamp? Its own choice (show / hide) wins, else the Settings switch."""
+    """Does this invoice print with the status stamp? Its own choice (show / hide) wins, else the Settings switch. A
+    cancelled invoice always carries its CANCELLED stamp: a copy without it could be taken for a valid invoice."""
+    if (data or {}).get("status") == InvoiceStatus.CANCELLED.value:
+        return True
     own = str((data or {}).get("pdf_watermark") or "").strip().lower()
     if own == WATERMARK_SHOW:
         return True
@@ -4953,8 +5607,10 @@ class PDFGenerator:
         InvoiceStatus.PARTIAL.value:       ("PARTIAL PAYMENT",  "#F59E0B", 100),
         InvoiceStatus.OVERPAID.value:      ("ADVANCE / CREDIT", "#8B5CF6", 100),
         InvoiceStatus.COMPLIMENTARY.value: ("COMPLIMENTARY",    "#3B82F6", 100),
+        InvoiceStatus.CANCELLED.value:     ("CANCELLED",        "#6B7280", 130),
+        InvoiceStatus.CREDITED.value:      ("CREDITED",         "#0D9488", 130),
     }
-    STAMP_ANGLE = 35                    # degrees, counter-clockwise
+    STAMP_ANGLE = 35                   # degrees, counter-clockwise
     STAMP_COS = 0.8192                  # cos(35 degrees)
     STAMP_WIDTH = 0.82                  # the share of the page width the slanted word may take up
     STAMP_ALPHA = 0.14                  # how strong it is: faint enough to read through, strong enough to see everywhere
@@ -5247,9 +5903,13 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
     `end`, or to today when the period has not ended yet), the advance paid is added up, and the unpaid amounts are sorted
     into age groups.
 
-    Returns: start, end, as_at, today, opening, billed, received, closing, entries, open_items, open_total, credit, ageing
-    [(heading, paise)], invoice_count and payment_count. An entry is a dict: date, kind ("invoice" or "payment"), number,
-    debit, credit, balance, due_date, mode, reference and note. Closing always equals open_total - credit."""
+    A credit note (a `payments` row with kind "credit_note": see DatabaseManager.get_client_ledger_rows) lowers the balance
+    like a payment does, and is counted apart as "credited".
+
+    Returns: start, end, as_at, today, opening, billed, received, credited, closing, entries, open_items, open_total, credit,
+    ageing [(heading, paise)], invoice_count, payment_count and credit_note_count. An entry is a dict: date, kind ("invoice",
+    "payment" or "credit_note"), number (of the invoice), debit, credit, balance, due_date, mode, reference and note.
+    Closing always equals open_total - credit."""
     today = today or datetime.date.today()
     as_at = min(end, today)
     unknown_day = datetime.date.min                      # a date that cannot be read counts as "long ago"
@@ -5261,7 +5921,7 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
         day = _db_date(inv.get("invoice_date")) or unknown_day
         total = _paise(inv.get("grand_total"))
         due = _db_date(inv.get("due_date"))
-        info[number] = {"number": number, "date": day, "due": due, "total": total, "paid": 0}
+        info[number] = {"number": number, "date": day, "due": due, "total": total, "paid": 0, "credited": 0}
         if day <= end:
             docs.append((day, 0, number, seq, {"kind": "invoice", "number": number, "debit": total, "credit": 0,
                                                "due_date": due, "mode": "", "reference": "", "note": ""}))
@@ -5271,12 +5931,13 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
         amount = _paise(pay.get("amount"))
         if day > end:
             continue
+        is_credit = pay.get("kind") == "credit_note"                 # a credit note lowers the balance like a payment does
         if number in info:
-            info[number]["paid"] += amount
+            info[number]["credited" if is_credit else "paid"] += amount
         else:
             unplaced += amount
-        docs.append((day, 1, number, seq, {"kind": "payment", "number": number, "debit": 0, "credit": amount,
-                                           "due_date": None, "mode": str(pay.get("mode") or "").strip(),
+        docs.append((day, 1, number, seq, {"kind": "credit_note" if is_credit else "payment", "number": number, "debit": 0,
+                                           "credit": amount, "due_date": None, "mode": str(pay.get("mode") or "").strip(),
                                            "reference": str(pay.get("reference") or "").strip(),
                                            "note": str(pay.get("note") or "").strip()}))
     docs.sort(key=lambda d: d[:4])
@@ -5289,15 +5950,16 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
         balance += entry["debit"] - entry["credit"]
         entries.append({**entry, "date": day, "balance": balance})
     billed = sum(e["debit"] for e in entries)
-    received = sum(e["credit"] for e in entries)
+    received = sum(e["credit"] for e in entries if e["kind"] == "payment")
+    credited = sum(e["credit"] for e in entries if e["kind"] == "credit_note")
 
     open_items: List[Dict[str, Any]] = []
     open_total, credit = 0, unplaced
     for item in info.values():
         if item["date"] > end:
-            credit += item["paid"]                       # paid before the date the invoice carries
+            credit += item["paid"] + item["credited"]    # paid before the date the invoice carries
             continue
-        owing = item["total"] - item["paid"]
+        owing = item["total"] - item["paid"] - item["credited"]
         if owing > 0:
             late = max(0, (as_at - item["due"]).days) if item["due"] else 0
             open_items.append({**item, "balance": owing, "days_late": late})
@@ -5308,10 +5970,11 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
     ageing = [(heading, sum(i["balance"] for i in open_items if low <= i["days_late"] <= high))
               for heading, low, high in STATEMENT_AGE_GROUPS]
     return {"start": start, "end": end, "as_at": as_at, "today": today, "opening": opening, "billed": billed,
-            "received": received, "closing": opening + billed - received, "entries": entries, "open_items": open_items,
-            "open_total": open_total, "credit": credit, "ageing": ageing,
+            "received": received, "credited": credited, "closing": opening + billed - received - credited,
+            "entries": entries, "open_items": open_items, "open_total": open_total, "credit": credit, "ageing": ageing,
             "invoice_count": sum(1 for e in entries if e["kind"] == "invoice"),
-            "payment_count": sum(1 for e in entries if e["kind"] == "payment")}
+            "payment_count": sum(1 for e in entries if e["kind"] == "payment"),
+            "credit_note_count": sum(1 for e in entries if e["kind"] == "credit_note")}
 
 
 class StatementGenerator(PDFGenerator):
