@@ -248,6 +248,7 @@ INVOICES_DIR: Path     = DATA_DIR / "invoices"
 BATCH_DIR: Path        = INVOICES_DIR / "_batches"
 STATEMENTS_DIR: Path   = DATA_DIR / "statements"
 QUOTATIONS_DIR: Path   = DATA_DIR / "quotations"
+CREDIT_NOTES_DIR: Path = DATA_DIR / "credit_notes"
 REPORTS_DIR: Path      = DATA_DIR / "reports"
 PRINT_BATCH_SIZE: int  = 100  # bulk print merges PDFs in groups of this size -- see DashboardFrame._bulk_print_work
 LOGS_DIR: Path         = DATA_DIR / "logs"
@@ -291,7 +292,7 @@ def _initialize_environment() -> None:
     from loading: a folder or file that cannot be made is recorded in STARTUP_PROBLEMS (and written to the log)."""
     directories_to_create = (
         DATA_DIR, ASSETS_DIR, DATA_FONTS_DIR,
-        INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, REPORTS_DIR, LOGS_DIR, BACKUPS_DIR
+        INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, CREDIT_NOTES_DIR, REPORTS_DIR, LOGS_DIR, BACKUPS_DIR
     )
     for directory in directories_to_create:
         try:
@@ -446,6 +447,9 @@ def payment_reference_problem(mode: str, reference: str) -> str:
 # Regex to safely sanitize invoice numbers before converting them to PDF filenames.
 # Prevents path traversal and Windows filesystem crashes. Unchanged.
 INVALID_FILENAME_CHARS: re.Pattern = re.compile(r'[\\/:*?"<>|]')
+#: what a document number may not hold. A slash is allowed (GST allows "-" and "/" in an invoice number, "INV/26-27/0001");
+#: the PDF file name is always made safe separately (safe_file_part), so the number itself is never used as a file name.
+NUMBER_FORBIDDEN_CHARS: re.Pattern = re.compile(r'[\\:*?"<>|]')
 
 # The Dashboard table colours each row's text from STATUS_BADGE (a hex foreground per status). The invoice
 # form's status badge takes a theme *tone* instead (STATUS_TONES below -- the Tk build's ttkbootstrap
@@ -1584,6 +1588,66 @@ def quote_as_invoice(quote: Any) -> Dict[str, Any]:
     return d
 
 
+def credit_as_invoice(credit: Any) -> Dict[str, Any]:
+    """A stored credit note as an invoice-shaped dict -- what the credit note form, the totals and the PDF engine all read:
+    credit_note_number -> invoice_number, credit_note_date -> invoice_date, and the invoice it is against moves to
+    against_invoice. Nothing is owed on it, so there is no due date, no payment, no free-of-charge flag and no status stamp."""
+    d = dict(credit)
+    against = d.get("invoice_number")
+    d.update(invoice_number=d.get("credit_note_number"), invoice_date=d.get("credit_note_date"), due_date=None,
+             is_complimentary=0, show_qr_code=0, pdf_watermark="", amount_paid=0.0, total_paid=0.0, payment_terms="",
+             against_invoice=against)
+    d["is_credit_note"] = True
+    return d
+
+
+#: What a credit note is usually for. The Reason box offers these; anything else can be typed.
+CREDIT_REASONS: Tuple[str, ...] = (
+    "Event cancelled or made smaller", "Service not delivered", "Items returned or not used", "Price corrected",
+    "Discount given afterwards", "Billing mistake",
+)
+
+
+def credit_room(invoice: Optional[Mapping[str, Any]]) -> float:
+    """How much of an invoice credit notes can still take back: what it came to, less the credit notes made so far."""
+    if not invoice:
+        return 0.0
+    return max(0.0, float(_round2(invoice.get("grand_total")) - _round2(invoice.get("credit_total"))))
+
+
+def credit_blocked_reason(invoice: Optional[Mapping[str, Any]]) -> str:
+    """Why a credit note cannot be made for this invoice -- a plain sentence, or "" when one can be made."""
+    if not invoice:
+        return "This invoice no longer exists."
+    number = invoice.get("invoice_number")
+    if invoice.get("is_cancelled"):
+        return f"Invoice {number} was cancelled, so it cannot have a credit note."
+    if invoice.get("is_complimentary"):
+        return f"Invoice {number} is free of charge, so there is nothing to credit."
+    if credit_room(invoice) <= 0:
+        return f"The whole amount of invoice {number} has already been credited."
+    return ""
+
+
+def credit_effect_text(invoice: Optional[Mapping[str, Any]]) -> str:
+    """What the credit notes mean for an invoice now (read from the invoice as the database holds it): the sentence that
+    follows "Credit note saved"."""
+    if not invoice:
+        return ""
+    number = invoice.get("invoice_number")
+    net = _round2(invoice.get("grand_total")) - _round2(invoice.get("credit_total"))
+    paid = _round2(invoice.get("total_paid"))
+    if net <= 0:
+        if paid > 0:
+            return f"Invoice {number} is now credited in full. The customer paid {fmt_money(paid)}, which is owed back to them."
+        return f"Invoice {number} is now credited in full: nothing is left to pay."
+    if paid > net:
+        return f"Invoice {number} is now overpaid by {fmt_money(paid - net)}, which is owed back to the customer."
+    if net - paid > 0:
+        return f"Invoice {number} now has {fmt_money(net - paid)} left to pay."
+    return f"Invoice {number} is now fully paid."
+
+
 def recurring_date(start: datetime.date, every: int, unit: str, n: int) -> datetime.date:
     """The date of the n-th invoice (0 is the first) of a recurring invoice that starts on `start` and repeats every `every`
     weeks, months or years. It is always worked out from `start`, so a schedule that starts on the 31st lands on the last day
@@ -1733,13 +1797,18 @@ def series_matcher(series: Mapping[str, Any], day: datetime.date) -> Tuple[str, 
     return fixed, re.compile("^" + "".join(pieces) + r"(\d+)$")
 
 
+SERIES_PREFIX_MAX: int = 10
+
+
 def series_problem(series: Mapping[str, Any], day: Optional[datetime.date] = None) -> str:
     """"" when a series is fine, else a plain sentence about what is wrong with it. A document number may only hold
-    letters, digits, "-" and "/" and may be at most GST_NUMBER_LIMIT characters long (that is the GST rule for an invoice
-    number; Vyaprix applies it to credit notes too, and a quotation is held to the same limit so it stays tidy)."""
+    letters, digits, "-" and "/" (the GST rule for an invoice number); how long the numbers get is only warned about (see
+    series_length_warning), never refused."""
     prefix = str(series.get("prefix") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9/\-]*", prefix):
         return "The letters in front can only be letters, digits, a dash or a slash (no spaces)."
+    if len(prefix) > SERIES_PREFIX_MAX:
+        return f"The letters in front can be at most {SERIES_PREFIX_MAX} characters long."
     if series.get("restart") and not series.get("with_year"):
         return "To start again every financial year, the number must include the financial year."
     return ""
@@ -3343,11 +3412,22 @@ class DatabaseManager:
                 "SELECT 1 FROM invoices WHERE invoice_number=?", (nid,)
             ).fetchone():
                 return False, f"Invoice number '{nid}' already exists."
-            existing = c.execute(
-                "SELECT created_ts, is_cancelled FROM invoices WHERE invoice_number=?", (original_id,)
-            ).fetchone()
+            existing = c.execute("SELECT * FROM invoices WHERE invoice_number=?", (original_id,)).fetchone()
             if existing and existing["is_cancelled"]:
                 return False, "This invoice was cancelled, so it cannot be changed. Bring it back first if it was cancelled by mistake."
+            if existing:
+                credited = _round2(c.execute("SELECT COALESCE(SUM(grand_total), 0) FROM credit_notes WHERE invoice_number=?",
+                                             (original_id,)).fetchone()[0])
+                if credited > 0:
+                    # credit notes are against what the invoice came to: it may not be made smaller than they are, or free
+                    if data.get("is_complimentary"):
+                        return False, ("Credit notes were made for this invoice, so it cannot be made free of charge. "
+                                       "Delete the credit notes first if they were made by mistake.")
+                    new_total = _round2(self.totals_for({**dict(existing), **data})["grand_total"])
+                    if new_total < credited:
+                        return False, (f"Credit notes worth {fmt_money(credited)} were made for this invoice, so its total cannot "
+                                       f"be less than that. Please keep the total at {fmt_money(credited)} or more, or change "
+                                       "the credit notes first.")
             if existing and existing["created_ts"]:
                 data["created_ts"] = existing["created_ts"]
             qd = {**data, "original_id": original_id}
@@ -3385,7 +3465,8 @@ class DatabaseManager:
         return True
 
     def delete_invoices(self, inv_ids: List[str], chunk_size: int = 200,
-                         progress_cb: Optional[Callable[[int, int], None]] = None) -> int:
+                         progress_cb: Optional[Callable[[int, int], None]] = None,
+                         to_bin: Optional[bool] = None) -> int:
         """Deletes the given invoices in fixed-size chunks, each its own
         short transaction, rather than one single executemany() covering
         everything at once. Two benefits at scale: any one write-lock is
@@ -3394,17 +3475,19 @@ class DatabaseManager:
         incremental progress via progress_cb(deleted_so_far, total) --
         used by the bulk-delete progress dialog. Returns the number of
         invoices actually deleted. Up to RECYCLE_KEEP invoices at a time go to the recycle bin first (a bigger clear-out
-        is deleted for good: the bin would hold little else)."""
+        is deleted for good: the bin would hold little else). `to_bin` says it outright -- a caller that deletes a big
+        clear-out in several calls (the progress dialog) decides once for all of it, not for each call."""
         total = len(inv_ids)
+        binned = (total <= RECYCLE_KEEP) if to_bin is None else bool(to_bin)
         deleted = 0
         for i in range(0, total, chunk_size):
             chunk = inv_ids[i:i + chunk_size]
             with closing(self._write_conn()) as c:
                 with c:
-                    if total <= RECYCLE_KEEP:
+                    if binned:
                         self._bin_invoices(c, chunk)
                     c.executemany("DELETE FROM invoices WHERE invoice_number=?", [(x,) for x in chunk])
-                    if total <= RECYCLE_KEEP:
+                    if binned:
                         self._bin_trim(c)
             deleted += len(chunk)
             if progress_cb:
@@ -3434,11 +3517,12 @@ class DatabaseManager:
         if series is not None and not series["automatic"]:
             return self.next_series_number(series, day or datetime.date.today())
         with closing(self._conn()) as c:
+            foreign = self._foreign_number_test(SERIES_INVOICE, c)
             # (read one row at a time and stop at the first usable number: the newest invoice nearly always is one, so this
             #  never loads the whole table, however many invoices there are)
             for r in c.execute("SELECT invoice_number FROM invoices ORDER BY created_ts DESC, rowid DESC"):
                 m = re.match(r"^(.*-)(\d+)$", r["invoice_number"])
-                if m:
+                if m and not foreign(r["invoice_number"]):
                     prefix, num_str = m.group(1), m.group(2)
                     return f"{prefix}{int(num_str) + 1:0{len(num_str)}d}"
         return "INV-001"
@@ -3454,8 +3538,9 @@ class DatabaseManager:
         if series is not None and not series["automatic"]:
             return self.next_series_number(series, day or datetime.date.today())
         with closing(self._conn()) as c:
+            foreign = self._foreign_number_test(SERIES_QUOTATION, c)
             for r in c.execute("SELECT quotation_number FROM quotations ORDER BY created_ts DESC, id DESC"):
-                if re.match(r"^(.*-)(\d+)$", r["quotation_number"]):
+                if re.match(r"^(.*-)(\d+)$", r["quotation_number"]) and not foreign(r["quotation_number"]):
                     return bump_number(r["quotation_number"])
         return "QT-001"
 
@@ -3867,6 +3952,48 @@ class DatabaseManager:
                 row = c.execute("SELECT * FROM number_series WHERE kind=? ORDER BY position, id LIMIT 1", (kind,)).fetchone()
         return dict(row) if row else None
 
+    def _foreign_number_test(self, kind: str, c: Optional[sqlite3.Connection] = None) -> Callable[[str], bool]:
+        """A test that says whether a document number belongs to one of the series of `kind` other than the main one. The
+        main series -- when it carries on from the latest number -- must not carry on from those: an invoice made in a
+        "Retail" series (RT-0007) is not the number the main series (INV-043) goes on from. With no other series (every data
+        file starts like that) nothing is foreign, so the way of numbering is exactly what it always was."""
+        if c is None:
+            with closing(self._conn()) as own:
+                return self._foreign_number_test(kind, own)
+        today = datetime.date.today()
+        rows = c.execute("SELECT * FROM number_series WHERE kind=? ORDER BY position, id", (kind,)).fetchall()
+        patterns = [series_matcher({**dict(r), "restart": 0}, today)[1] for r in rows[1:]]     # (any financial year)
+        if not patterns:
+            return lambda _number: False
+        return lambda number: any(p.match(str(number or "")) for p in patterns)
+
+    def _carry_on_head(self, c: sqlite3.Connection, kind: str) -> str:
+        """What the numbers of the main series start with when it carries on from the latest number ("INV-"): taken from the
+        newest document of the kind whose number is a start, a dash and digits and is not another series' number."""
+        table, column = self._SERIES_TABLES[kind]
+        foreign = self._foreign_number_test(kind, c)
+        for row in c.execute(f"SELECT {column} FROM {table} ORDER BY created_ts DESC, rowid DESC"):
+            number = str(row[0] or "")
+            if not foreign(number) and (found := re.match(r"^(.*-)(\d+)$", number)):
+                return found.group(1)
+        return {SERIES_INVOICE: "INV-", SERIES_QUOTATION: "QT-", SERIES_CREDIT: "CN-"}[kind]
+
+    def _series_clash(self, c: sqlite3.Connection, kind: str, clean: Mapping[str, Any], own_id: Optional[int] = None) -> str:
+        """A plain sentence when a series would number the same way as another series of its kind (their numbers could not
+        be told apart, and each would carry on from the other's), else ""."""
+        today = datetime.date.today()
+        head = self._carry_on_head(c, kind) if clean.get("automatic") else series_head(clean, today)
+        for row in c.execute("SELECT * FROM number_series WHERE kind=? ORDER BY position, id", (kind,)).fetchall():
+            if own_id is not None and int(row["id"]) == int(own_id):
+                continue
+            other = dict(row)
+            other_head = self._carry_on_head(c, kind) if other["automatic"] else series_head(other, today)
+            if other_head == head:
+                start = f"start with “{head}”" if head else "are plain numbers"
+                return (f"The numbers of “{other['name']}” already {start}, so the two series would get mixed up. "
+                        "Please use other letters for this one, or put the financial year in its numbers.")
+        return ""
+
     def next_series_number(self, series: Mapping[str, Any], day: datetime.date) -> str:
         """The next free number of a series for a document dated `day`: one more than the highest running number the series
         has made so far (all years, or only the year of `day` when it starts again each financial year) -- never less than
@@ -3921,6 +4048,10 @@ class DatabaseManager:
         try:
             with closing(self._write_conn()) as c:
                 with c:
+                    if c.execute("SELECT 1 FROM number_series WHERE kind=? AND name=? COLLATE NOCASE", (kind, clean["name"])).fetchone():
+                        return None, "You already have a series with that name."
+                    if clash := self._series_clash(c, kind, clean):
+                        return None, clash
                     position = int(c.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM number_series WHERE kind=?",
                                              (kind,)).fetchone()[0])
                     cur = c.execute(
@@ -3947,6 +4078,11 @@ class DatabaseManager:
                     clean, problem = self._clean_series(fields, default=bool(first and first["id"] == row["id"]))
                     if problem:
                         return False, problem
+                    if c.execute("SELECT 1 FROM number_series WHERE kind=? AND name=? COLLATE NOCASE AND id != ?",
+                                 (row["kind"], clean["name"], int(series_id))).fetchone():
+                        return False, "You already have a series with that name."
+                    if clash := self._series_clash(c, row["kind"], clean, int(series_id)):
+                        return False, clash
                     c.execute("UPDATE number_series SET name=:name, automatic=:automatic, prefix=:prefix, separator=:separator, "
                               "with_year=:with_year, digits=:digits, restart=:restart, start_at=:start_at WHERE id=:id",
                               {**clean, "id": int(series_id)})
@@ -3984,8 +4120,9 @@ class DatabaseManager:
         if series is not None and not series["automatic"]:
             return self.next_series_number(series, day or datetime.date.today())
         with closing(self._conn()) as c:
+            foreign = self._foreign_number_test(SERIES_CREDIT, c)
             for r in c.execute("SELECT credit_note_number FROM credit_notes ORDER BY created_ts DESC, id DESC"):
-                if re.match(r"^(.*-)(\d+)$", r["credit_note_number"]):
+                if re.match(r"^(.*-)(\d+)$", r["credit_note_number"]) and not foreign(r["credit_note_number"]):
                     return bump_number(r["credit_note_number"])
         return "CN-001"
 
@@ -4021,6 +4158,21 @@ class DatabaseManager:
             row = c.execute("SELECT COALESCE(SUM(grand_total), 0) AS s FROM credit_notes WHERE invoice_number=? "
                             "AND credit_note_number != ?", (invoice_number, excluding or "")).fetchone()
         return float(row["s"])
+
+    def get_creditable_invoices(self, search: str = "", limit: int = 200) -> List[Dict[str, Any]]:
+        """The invoices a credit note can still be made for (not cancelled, not free of charge, not credited in full), the
+        newest first. `search` looks in the number and the customer's name."""
+        where = ["COALESCE(is_cancelled, 0) = 0", "COALESCE(is_complimentary, 0) = 0",
+                 "grand_total - COALESCE(credit_total, 0) > 0.004"]
+        args: List[Any] = []
+        if search:
+            pattern = like_pattern(search)
+            where.append("(invoice_number LIKE ? ESCAPE '\\' OR bill_to LIKE ? ESCAPE '\\')")
+            args += [pattern, pattern]
+        sql = ("SELECT * FROM invoices WHERE " + " AND ".join(where) +
+               " ORDER BY invoice_date DESC, created_ts DESC, invoice_number DESC LIMIT ?")
+        with closing(self._conn()) as c:
+            return [dict(r) for r in c.execute(sql, args + [int(limit)]).fetchall()]
 
     def save_credit_note(self, data: Dict[str, Any], is_update: bool, original_id: Optional[str] = None,
                          against: Optional[str] = None) -> Tuple[bool, Optional[str]]:
@@ -4170,6 +4322,26 @@ class DatabaseManager:
             if row is not None:
                 self._bin_add(c, "client", str(row["name"]), str(row["contact"] or "").splitlines()[0] if row["contact"] else "",
                               {"client": dict(row)})
+
+    def bin_mark(self) -> int:
+        """A marker for the bin as it is now: whatever is put in it after this marker is what came next (see bin_since)."""
+        with closing(self._conn()) as c:
+            return int(c.execute("SELECT COALESCE(MAX(id), 0) AS m FROM recycle_bin").fetchone()["m"])
+
+    def bin_since(self, mark: int) -> List[int]:
+        """The ids of what was put in the bin after `mark` (from bin_mark), the oldest first."""
+        with closing(self._conn()) as c:
+            return [int(r["id"]) for r in c.execute("SELECT id FROM recycle_bin WHERE id > ? ORDER BY id", (int(mark),))]
+
+    def restore_many_from_bin(self, bin_ids: Iterable[int]) -> Tuple[List[str], List[str]]:
+        """Brings each of these back (one all-or-nothing step each). Returns (what came back, a sentence for each that could
+        not)."""
+        back: List[str] = []
+        problems: List[str] = []
+        for bin_id in bin_ids:
+            ok, text = self.restore_from_bin(bin_id)
+            (back if ok else problems).append(text)
+        return back, problems
 
     def get_recycle_bin(self) -> List[Dict[str, Any]]:
         """What is in the bin, the one deleted last first: id, kind ("invoice" or "client"), label, detail, deleted_ts."""
@@ -6668,7 +6840,7 @@ class SalesReportGenerator(PDFGenerator):
         if t.meta_lines:
             style += [("LINEABOVE",(0,0),(-1,0),0.6,colors.HexColor(t.meta_lines)),
                       ("LINEBELOW",(0,-1),(-1,-1),0.6,colors.HexColor(t.meta_lines))]
-        style.append(("BACKGROUND",(last,0),(last,0),colors.HexColor(end_bg)))
+        style.append(("BACKGROUND",(3,0),(3,0),colors.HexColor(end_bg)))
         return Table([cells], colWidths=[width / len(figures)] * len(figures), style=TableStyle(style))
 
     def _column_widths(self, width: float, fits: List[float], floors: List[float], grow: List[float]) -> List[float]:
@@ -6791,6 +6963,7 @@ class QuotationGenerator(PDFGenerator):
 
     FILE_PREFIX  = "Quotation"
     CLIENT_LABEL = "PREPARED FOR"
+    TOTAL_LABEL  = "Quotation Total"           # the last line of the totals box
 
     def __init__(self, data: Dict[str, Any], config: Dict[str, Any], out_dir: Optional[Path] = None):
         super().__init__(data, config, payments=[], out_dir=out_dir or QUOTATIONS_DIR)
@@ -6834,10 +7007,10 @@ class QuotationGenerator(PDFGenerator):
         t = self.tpl
         total_row = len(rows)
         if t.total_bg:
-            rows.append([Paragraph(f"<font color='{t.total_fg}'><b>Quotation Total</b></font>", right),
+            rows.append([Paragraph(f"<font color='{t.total_fg}'><b>{self.TOTAL_LABEL}</b></font>", right),
                          Paragraph(f"<font color='{t.total_fg}'><b>{fmt_money(totals['grand_total'])}</b></font>", right)])
         else:
-            rows.append([Paragraph("<b>Quotation Total</b>", right), Paragraph(f"<b>{fmt_money(totals['grand_total'])}</b>", right)])
+            rows.append([Paragraph(f"<b>{self.TOTAL_LABEL}</b>", right), Paragraph(f"<b>{fmt_money(totals['grand_total'])}</b>", right)])
         style: List[Tuple] = [
             ("ALIGN",(0,0),(-1,-1),"RIGHT"), ("LEFTPADDING",(0,0),(-1,-1),10),
             ("TOPPADDING",(0,0),(-1,-1),self._g(3)), ("BOTTOMPADDING",(0,0),(-1,-1),self._g(3)),
@@ -6873,6 +7046,84 @@ def make_quotation_pdf(db: "DatabaseManager", number: str, config: Optional[Dict
     return path, {"is_quotation": True, "invoice_number": number, "bill_to": quote.get("bill_to") or "",
                   "client_contact": quote.get("client_contact") or "", "your_name": quote.get("your_name") or "",
                   "valid_until": quote.get("valid_until") or ""}
+
+
+class CreditNoteGenerator(QuotationGenerator):
+    """Draws a credit note as an A4 PDF: the invoice page -- the letterhead, the customer, the items, the GST and the totals,
+    in the template and brand colour chosen for it -- with the title CREDIT NOTE, the invoice it belongs to and why it was
+    made, and a "Credit Total" in place of the amounts paid and owed. There is no PAID / BALANCE DUE stamp, and no bank or
+    UPI details: a credit note asks for no money.
+
+    `data` is invoice-shaped (see credit_as_invoice): invoice_number is the credit note's number, invoice_date its date;
+    against_invoice, against_date and reason say what it belongs to."""
+
+    FILE_PREFIX  = "Credit-Note"
+    CLIENT_LABEL = "CREDIT TO"
+    TOTAL_LABEL  = "Credit Total"
+
+    def __init__(self, data: Dict[str, Any], config: Dict[str, Any], out_dir: Optional[Path] = None):
+        super().__init__(data, config, out_dir or CREDIT_NOTES_DIR)
+
+    def _document_title(self) -> str:
+        return "CREDIT NOTE"
+
+    def _continued_text(self) -> str:
+        return f"Credit note {self.data.get('invoice_number') or ''}  ·  continued"
+
+    def _document_info(self) -> Tuple[str, str]:
+        number = str(self.data.get("invoice_number") or "")
+        return f"Credit note {number}", f"Credit note {number} for {self.data.get('bill_to') or ''}".strip()
+
+    def _invoice_needs_payment(self) -> bool:
+        return False
+
+    def _meta_cells(self) -> List[Tuple[str, str]]:
+        d = self.data
+        cells = [("Credit Note #", safe_markup(d.get("invoice_number"))),
+                 ("Credit Note Date", parse_date(d.get("invoice_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)),
+                 ("Against Invoice", safe_markup(d.get("against_invoice") or "-"))]
+        if d.get("against_date"):
+            cells.append(("Invoice Date", parse_date(d.get("against_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)))
+        if po := str(d.get("po_number") or "").strip():
+            cells.append(("PO / Ref #", safe_markup(po)))
+        if self.is_gst and (place := str(d.get("place_of_supply") or "").strip()):
+            cells.append(("Place of Supply", safe_markup(place)))
+        if self.is_gst and d.get("reverse_charge"):
+            cells.append(("Reverse Charge", "Yes"))
+        return cells
+
+    def _build_summary(self, width: float) -> List[Any]:
+        """The totals, then what the credit note is for: the invoice it reduces and the reason."""
+        parts = list(PDFGenerator._build_summary(self, width))
+        d = self.data
+        lines: List[str] = []
+        if against := str(d.get("against_invoice") or "").strip():
+            when = parse_date(d.get("against_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if d.get("against_date") else ""
+            lines.append(f"This credit note reduces invoice {safe_markup(against)}" +
+                         (f" dated {when}" if when and when != "N/A" else "") + ".")
+        if reason := str(d.get("reason") or "").strip():
+            lines.append(f"<b>Reason:</b> {safe_markup(reason)}")
+        for line in lines:
+            parts += [Spacer(1, self._g(0.25 * cm)), Paragraph(line, self.styles["Small"])]
+        return parts
+
+
+def make_credit_note_pdf(db: "DatabaseManager", number: str, config: Optional[Dict[str, Any]] = None,
+                         out_dir: Optional[Path] = None) -> Tuple[Path, Dict[str, Any]]:
+    """Makes the PDF of the credit note `number`. Returns (the PDF's path, what the preview window's Share button needs)."""
+    credit = db.get_credit_note(number)
+    if credit is None:
+        raise ValueError(f"Credit note {number} no longer exists.")
+    config = config or load_config()
+    folder = out_dir or CREDIT_NOTES_DIR
+    folder.mkdir(parents=True, exist_ok=True)               # (the folder may have been deleted since Vyaprix started)
+    data = credit_as_invoice(credit)
+    original = db.get_invoice_by_id(credit.get("invoice_number") or "")
+    data["against_date"] = original["invoice_date"] if original else None
+    path = CreditNoteGenerator(data, config, folder).generate()
+    return path, {"is_credit_note": True, "invoice_number": number, "against_invoice": credit.get("invoice_number") or "",
+                  "bill_to": credit.get("bill_to") or "", "client_contact": credit.get("client_contact") or "",
+                  "your_name": credit.get("your_name") or ""}
 
 
 def merge_pdfs(paths: List[Path], out_path: Path) -> Path:
@@ -7803,8 +8054,10 @@ def draw_icon(painter: QPainter, name: str, rect: QRectF, color: QColor, stroke:
 class Toast(QFrame):
     """A small message that slides up from the bottom of the window, stays a few seconds and goes away by itself. It is
     for good news that needs no answer ("Invoice saved", "Copied"), so nobody has to click OK after every save. Only one
-    is shown at a time: a new one replaces the old. Clicking it closes it."""
+    is shown at a time: a new one replaces the old. Clicking it closes it. A message may carry one button ("Undo"): it stays
+    a little longer then, and clicking the button does what it offers."""
     SHOW_MS = 3200
+    ACTION_MS = 7000                        # a message with a button stays longer, so there is time to press it
     FADE_MS = 200
     MAX_WIDTH = 560
     BOTTOM_GAP = 76                         # kept clear of the buttons along the bottom of a page
@@ -7813,10 +8066,13 @@ class Toast(QFrame):
     history: List[str] = []                 # what was shown in this session, newest last (the tests read it)
     _current: Optional["Toast"] = None
 
-    def __init__(self, window: QWidget, text: str, kind: str = "success", ms: Optional[int] = None):
+    def __init__(self, window: QWidget, text: str, kind: str = "success", ms: Optional[int] = None,
+                 action: Optional[Tuple[str, Callable[[], None]]] = None):
         super().__init__(window)
         self._window = window
         self._text = " ".join(str(text).split())
+        self._action: Optional[Tuple[str, Callable[[], None]]] = (
+            (str(action[0]), action[1]) if action and len(action) == 2 and action[0] and callable(action[1]) else None)
         self._kind = kind if kind in self.TONES else "info"
         self._alpha = 1.0
         self._lift = 0.0
@@ -7826,14 +8082,17 @@ class Toast(QFrame):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAccessibleName(self._text)
         self.setToolTip("")
+        if self._action is not None:
+            self.setAccessibleDescription(f"Click {self._action[0]} to take this back.")
         font = QFont(self.font())
         font.setPixelSize(13)
         font.setWeight(QFont.Weight.DemiBold)
         self.setFont(font)
         metrics = QFontMetrics(font)
+        self._action_w = (metrics.horizontalAdvance(self._action[0]) + 36) if self._action is not None else 0
         limit = max(220, min(self.MAX_WIDTH, window.width() - 64))
-        self._shown_text = metrics.elidedText(self._text, Qt.TextElideMode.ElideRight, limit - 72)
-        self.setFixedSize(min(limit, metrics.horizontalAdvance(self._shown_text) + 72), 46)
+        self._shown_text = metrics.elidedText(self._text, Qt.TextElideMode.ElideRight, limit - 72 - self._action_w)
+        self.setFixedSize(min(limit, metrics.horizontalAdvance(self._shown_text) + 72 + self._action_w), 46)
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(self.FADE_MS)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -7850,13 +8109,14 @@ class Toast(QFrame):
             self._anim.setStartValue(0.0)
             self._anim.setEndValue(1.0)
             self._anim.start()
-        self._timer.start(ms if ms is not None else self.SHOW_MS)
+        self._timer.start(ms if ms is not None else (self.ACTION_MS if self._action is not None else self.SHOW_MS))
 
     # ---- showing --------------------------------------------------------------------------------------------- #
     @classmethod
     def show_message(cls, window: Optional[QWidget], text: str, kind: str = "success",
-                     ms: Optional[int] = None) -> Optional["Toast"]:
-        """Shows `text` over `window`. Without a window (nothing on screen to show it on) it is only recorded."""
+                     ms: Optional[int] = None, action: Optional[Tuple[str, Callable[[], None]]] = None) -> Optional["Toast"]:
+        """Shows `text` over `window` (with a button when `action` = (its label, what it does) is given). Without a window
+        (nothing on screen to show it on) it is only recorded."""
         cls.history.append(str(text))
         del cls.history[:-40]
         previous, cls._current = cls._current, None
@@ -7867,9 +8127,33 @@ class Toast(QFrame):
                 pass                    # the window it was on has been closed, and Qt removed the message with it
         if window is None:
             return None
-        toast = cls(window, text, kind, ms)
+        toast = cls(window, text, kind, ms, action)
         cls._current = toast
         return toast
+
+    @classmethod
+    def run_current_action(cls) -> bool:
+        """Presses the button on the message that is showing (Ctrl+Z on the lists). False when there is no such button."""
+        toast = cls._current
+        try:
+            return bool(toast is not None and toast.run_action())
+        except RuntimeError:                # the message has just been removed
+            return False
+
+    def has_action(self) -> bool:
+        return self._action is not None and not self._closing
+
+    def run_action(self) -> bool:
+        """Does what the button offers -- once -- and takes the message away. False when there is no button (any more)."""
+        action, self._action = self._action, None
+        if action is None or self._closing:
+            return False
+        self.dismiss()
+        try:
+            action[1]()
+        except Exception:                   # the button is a courtesy: whatever went wrong, the work itself is safe
+            logger.warning("The %r button of a message failed", action[0], exc_info=True)
+        return True
 
     def _place(self) -> None:
         window = self._window
@@ -7919,7 +8203,10 @@ class Toast(QFrame):
         self.update()
 
     def mousePressEvent(self, event):
-        self.dismiss()
+        if self._action is not None and event.position().x() >= self.width() - self._action_w:
+            self.run_action()
+        else:
+            self.dismiss()
         event.accept()
 
     # ---- painting -------------------------------------------------------------------------------------------- #
@@ -7943,17 +8230,29 @@ class Toast(QFrame):
         draw_icon(painter, icon, QRectF(16.5, (self.height() - 17) / 2, 17, 17), QColor("#FFFFFF"), 2.3)
         painter.setPen(QColor(text))
         painter.setFont(self.font())
-        painter.drawText(QRectF(46, 0, self.width() - 58, self.height()),
+        painter.drawText(QRectF(46, 0, self.width() - 58 - self._action_w, self.height()),
                          int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), self._shown_text)
+        if self._action is not None:                                        # the button: a thin line, then its name
+            edge = self.width() - self._action_w
+            painter.setPen(QPen(_with_alpha(text, 0.28), 1))
+            painter.drawLine(QPointF(edge, 11), QPointF(edge, self.height() - 11))
+            bold = QFont(self.font())
+            bold.setWeight(QFont.Weight.Bold)
+            painter.setFont(bold)
+            painter.setPen(QColor("#1D4ED8" if dark_theme else "#93C5FD"))
+            painter.drawText(QRectF(edge, 0, self._action_w - 6, self.height()), int(Qt.AlignmentFlag.AlignCenter),
+                             self._action[0])
 
 
-def notify(widget: Optional[QWidget], text: str, kind: str = "success") -> None:
-    """Tells the person something good (or neutral) happened, without a box to close. Shown over the main window; when
-    there is no window to show it on, an ordinary message box is used so the message is never lost."""
+def notify(widget: Optional[QWidget], text: str, kind: str = "success",
+           action: Optional[Tuple[str, Callable[[], None]]] = None) -> None:
+    """Tells the person something good (or neutral) happened, without a box to close. Shown over the main window (with a
+    button such as "Undo" when `action` is given); when there is no window to show it on, an ordinary message box is used so
+    the message is never lost."""
     try:
         window = widget.window() if widget is not None else None
         if isinstance(window, (QMainWindow, QDialog)):
-            Toast.show_message(window, text, kind)
+            Toast.show_message(window, text, kind, action=action)
         else:
             Toast.show_message(None, text, kind)
             Messagebox.show_info(APP_NAME, text, parent=widget)
@@ -9145,7 +9444,7 @@ class PDFViewer(QDialog):
         "quotation" or "report" (the sales and GST report)."""
         info = self.invoice_data or {}
         return ("statement" if info.get("is_statement") else "quotation" if info.get("is_quotation") else
-                "report" if info.get("is_report") else "invoice")
+                "credit note" if info.get("is_credit_note") else "report" if info.get("is_report") else "invoice")
 
     # ------------------------------------------------------------------ #
     #  Opening the document
@@ -9550,9 +9849,10 @@ class ShareDialog(QDialog):
         self.invoice_data = dict(invoice_data) if invoice_data else {}
         self.kind = ("statement" if self.invoice_data.get("is_statement") else
                      "quotation" if self.invoice_data.get("is_quotation") else
+                     "credit note" if self.invoice_data.get("is_credit_note") else
                      "report" if self.invoice_data.get("is_report") else "invoice")           # what is being sent
 
-        self.setWindowTitle(f"Share {self.kind.capitalize()}")
+        self.setWindowTitle(f"Share {self.kind.title()}")
         self.setModal(True)
         self._build()
         self._prefill_data()
@@ -9564,7 +9864,7 @@ class ShareDialog(QDialog):
         lay.setSpacing(0)
         lay.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)         # Tk: 420x340, not resizable
 
-        lay.addWidget(make_label(f"📤 Share {self.kind.capitalize()}", "h2"))
+        lay.addWidget(make_label(f"📤 Share {self.kind.title()}", "h2"))
         lay.addSpacing(15)
 
         lay.addWidget(make_label("WhatsApp number (with country code):", "caption"))
@@ -9632,6 +9932,8 @@ class ShareDialog(QDialog):
                    f"for {self.invoice_data.get('statement_period', '')}.{self._amount_due_sentence()} Thank you.")
         elif self.kind == "quotation":
             msg = f"Hello! Please find attached our quotation {inv_num}.{self._valid_until_sentence()} Thank you."
+        elif self.kind == "credit note":
+            msg = f"Hello! Please find attached credit note {inv_num}{self._against_sentence()}. Thank you."
         elif self.kind == "report":
             msg = (f"Hello! Please find attached the sales and GST report of {self.invoice_data.get('your_name') or 'us'} "
                    f"for {self.invoice_data.get('report_period', '')}. Thank you.")
@@ -9661,6 +9963,9 @@ class ShareDialog(QDialog):
         elif self.kind == "quotation":
             subject = f"Quotation {inv_num} from {self.invoice_data.get('your_name') or 'us'}"
             body = f"Hello,\n\nPlease find attached our quotation {inv_num}.{self._valid_until_sentence()}\n\nThank you!"
+        elif self.kind == "credit note":
+            subject = f"Credit note {inv_num} from {self.invoice_data.get('your_name') or 'us'}"
+            body = f"Hello,\n\nPlease find attached credit note {inv_num}{self._against_sentence()}.\n\nThank you!"
         elif self.kind == "report":
             period = self.invoice_data.get("report_period", "")
             subject = f"Sales and GST report for {period} from {self.invoice_data.get('your_name') or 'us'}"
@@ -9671,6 +9976,11 @@ class ShareDialog(QDialog):
         """" The amount due is ₹1,234.00." for a statement that shows money owed; nothing when nothing is owed."""
         due = int(safe_float(self.invoice_data.get("amount_due")))
         return f" The amount due is {_paise_text(due)}." if due > 0 else ""
+
+    def _against_sentence(self) -> str:
+        """" against invoice INV-001" for a credit note; nothing when it names no invoice."""
+        against = str(self.invoice_data.get("against_invoice") or "").strip()
+        return f" against invoice {against}" if against else ""
 
     def _valid_until_sentence(self) -> str:
         """" It is valid until 26 Dec 2026." for a quotation that has an end date; nothing otherwise."""
@@ -10054,6 +10364,200 @@ class NoteDialog(_EditDialog):
         self.db_manager.update_notes(self.invoice_number, note)
         self.on_saved()
         self.accept()
+
+
+class CancelInvoiceDialog(_EditDialog):
+    """Cancel an invoice: says what cancelling does and asks why. When it closes, `confirmed` says whether the person went
+    ahead and `reason` holds what they gave as the reason (it is kept with the invoice)."""
+    REASONS = ("Made by mistake", "Wrong customer", "Wrong amount: a new invoice will replace it", "The event was cancelled")
+
+    def __init__(self, parent, invoice: Dict[str, Any]):
+        number = str(invoice.get("invoice_number") or "")
+        super().__init__(parent, f"Cancel Invoice  —  {number}", f"Cancel invoice {number}?", width=500)
+        self.confirmed = False
+        self.reason = ""
+        who = str(invoice.get("bill_to") or "").strip()
+        self._root.insertWidget(1, make_label(
+            f"The invoice{' for ' + who if who else ''} keeps its number, so there is no gap in your numbers, and it is printed "
+            "with a CANCELLED stamp. It no longer counts in your totals, reminders, statements or GST report. "
+            "You can bring it back later.", "muted", wrap=True))
+        self.reason_combo = QComboBox()
+        self.reason_combo.setEditable(True)
+        self.reason_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.reason_combo.addItems(list(self.REASONS))
+        self.reason_combo.setCurrentIndex(-1)
+        self.reason_combo.lineEdit().setPlaceholderText("Why is it cancelled? (optional)")
+        self.reason_combo.lineEdit().setMaxLength(120)
+        self.reason_combo.setAccessibleName("Reason for cancelling")
+        guard_wheel(self.reason_combo)
+        self._add_field("Reason (optional)", self.reason_combo)
+        self._add_buttons("🚫  Cancel Invoice", self._confirm)
+        self.cancel_btn.setText("Keep the Invoice")
+        self.reason_combo.setFocus()
+
+    def _confirm(self) -> None:
+        self.reason = " ".join(self.reason_combo.currentText().split())
+        self.confirmed = True
+        self.accept()
+
+
+class RecycleBinDialog(QDialog):
+    """The Recycle Bin: the invoices and clients that were deleted lately, the newest first. Bring them back exactly as they
+    were (an invoice comes back with its payments and credit notes), delete some for good, or empty the bin. Only the
+    newest RECYCLE_KEEP are kept. After it closes, `changed` says whether something came back (the page behind it then
+    shows it)."""
+
+    def __init__(self, parent, db_manager: "DatabaseManager"):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.changed = False
+        self.setWindowTitle("Recycle Bin")
+        self.setModal(True)
+        self.setMinimumSize(660, 430)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 20, 20, 20)
+        root.setSpacing(0)
+        root.addWidget(make_label("Recycle Bin", "h2"))
+        root.addSpacing(4)
+        root.addWidget(make_label(
+            "Invoices and clients you delete wait here, so a mistake can be put right. Select what you want and press Bring "
+            f"Back: it returns just as it was. Only the newest {RECYCLE_KEEP} are kept.", "muted", wrap=True))
+        root.addSpacing(12)
+
+        left = Qt.AlignmentFlag.AlignLeft
+        self._columns = ((84, left), (150, left), (0, left), (170, left))
+        self.table = KeyTable(0, len(self._columns))
+        self.table.setAccessibleName("Deleted invoices and clients")
+        self.table.setHorizontalHeaderLabels(["What", "Number or Name", "Details", "Deleted"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        header = self.table.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setSectionsClickable(False)
+        for index, (width, _align) in enumerate(self._columns):
+            header.setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch if index == 2 else QHeaderView.ResizeMode.Interactive)
+            if width:
+                self.table.setColumnWidth(index, width)
+        self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.itemDoubleClicked.connect(lambda _item: self._bring_back())
+        self.table.enter_pressed.connect(self._bring_back)
+        self.table.delete_pressed.connect(self._delete_for_good)
+        self.empty_state = EmptyState(self.table)
+        root.addWidget(self.table, 1)
+        root.addSpacing(6)
+        self.status_lbl = make_label("", "small", wrap=True)
+        root.addWidget(self.status_lbl)
+        root.addSpacing(10)
+
+        root.addWidget(hline())
+        root.addSpacing(10)
+        buttons = QHBoxLayout()
+        self.empty_btn = make_button("🗑  Empty the Bin", "danger-outline", self._empty,
+                                     tooltip="Delete everything in the Recycle Bin for good")
+        self.delete_btn = make_button("🗑  Delete for Good", "danger-outline", self._delete_for_good,
+                                      tooltip="Delete the selected things for good (Delete key)")
+        self.back_btn = make_button("↩  Bring Back", "success", self._bring_back,
+                                    tooltip="Put the selected things back where they were")
+        self.back_btn.setDefault(True)
+        self.close_btn = make_button("Close", "secondary-outline", self.accept)
+        self.close_btn.setAutoDefault(False)
+        for button in (self.empty_btn, self.delete_btn):
+            button.setAutoDefault(False)
+        buttons.addWidget(self.empty_btn)
+        buttons.addStretch()
+        buttons.addWidget(self.delete_btn)
+        buttons.addSpacing(8)
+        buttons.addWidget(self.back_btn)
+        buttons.addSpacing(8)
+        buttons.addWidget(self.close_btn)
+        root.addLayout(buttons)
+        self._fill()
+
+    # ---- what is in the bin ---------------------------------------------------------------------------------------- #
+    @staticmethod
+    def _when(stamp: Any) -> str:
+        try:
+            return datetime.datetime.fromtimestamp(float(stamp)).strftime(f"{DISPLAY_DATE_FORMAT}, %I:%M %p")
+        except (TypeError, ValueError, OverflowError, OSError):
+            return ""
+
+    def _fill(self) -> None:
+        entries = self.db_manager.get_recycle_bin()
+        t = self.table
+        t.setUpdatesEnabled(False)
+        t.blockSignals(True)
+        t.clearSelection()
+        t.setRowCount(len(entries))
+        for r, entry in enumerate(entries):
+            kind = "Invoice" if entry.get("kind") == "invoice" else "Client"
+            for c, text in enumerate((kind, str(entry.get("label") or ""), str(entry.get("detail") or ""),
+                                      self._when(entry.get("deleted_ts")))):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(self._columns[c][1] | Qt.AlignmentFlag.AlignVCenter)
+                if c == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, int(entry["id"]))
+                elif c <= 2:
+                    item.setToolTip(text)
+                t.setItem(r, c, item)
+        t.blockSignals(False)
+        t.setUpdatesEnabled(True)
+        self._on_select()
+        self.empty_state.show_message("" if entries else "The Recycle Bin is empty.\nInvoices and clients you delete wait here.")
+        self.empty_btn.setEnabled(bool(entries))
+
+    def _selected_ids(self) -> List[int]:
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        return [int(self.table.item(r, 0).data(Qt.ItemDataRole.UserRole)) for r in rows]
+
+    def _on_select(self) -> None:
+        some = bool(self._selected_ids())
+        self.back_btn.setEnabled(some)
+        self.delete_btn.setEnabled(some)
+
+    def _say(self, text: str, tone: str = "muted") -> None:
+        self.status_lbl.setText(text)
+        _retone(self.status_lbl, tone)
+
+    # ---- what can be done -------------------------------------------------------------------------------------------- #
+    def _bring_back(self) -> None:
+        ids = self._selected_ids()
+        if not ids:
+            return
+        back, problems = self.db_manager.restore_many_from_bin(ids)
+        if back:
+            self.changed = True
+        self._fill()
+        text = ("Brought back: " + ", ".join(back) + ". ") if back else ""
+        if problems:
+            self._say(text + " ".join(problems), "danger")
+        else:
+            self._say(text.strip(), "success")
+
+    def _delete_for_good(self) -> None:
+        ids = self._selected_ids()
+        if not ids:
+            return
+        many = len(ids) != 1
+        if not Messagebox.okcancel("Delete for Good?", (f"These {len(ids)} things" if many else "This") +
+                                   " will be deleted for good.\nThis cannot be undone.", parent=self):
+            return
+        count = self.db_manager.delete_from_bin(ids)
+        self._fill()
+        self._say(f"{count} deleted for good.")
+
+    def _empty(self) -> None:
+        if not Messagebox.okcancel("Empty the Recycle Bin?", "Everything in the Recycle Bin will be deleted for good.\n"
+                                   "This cannot be undone.", parent=self):
+            return
+        count = self.db_manager.empty_recycle_bin()
+        self._fill()
+        self._say(f"{count} deleted for good.")
 
 
 class RecordPaymentDialog(_EditDialog):
@@ -11194,6 +11698,15 @@ class HelpDialog(QDialog):
          "to get a PDF you can print or send, or Save as Spreadsheet to give your accountant a file that opens in Excel. Free "
          "invoices are not counted. Double-click an invoice in the list to open it.",
          "Open Reports", "reports"),
+        ("Put a mistake right: credit notes, cancelling and the Recycle Bin",
+         "A finished invoice should not be changed. If it was too high, or the customer sends something back or the event "
+         "gets smaller, right-click the invoice and choose Issue Credit Note (or open Credit Notes from the Invoices page). "
+         "The credit note starts as a copy of the invoice: keep the lines you are taking back, change a quantity or a price "
+         "when only part is, and save. The invoice then owes less, and your statements and GST report follow. If an invoice "
+         "was made by mistake and nothing was paid, right-click it and choose Cancel Invoice: it keeps its number and is "
+         "printed with a CANCELLED stamp, but no longer counts. Deleted invoices and clients wait in the Recycle Bin, where "
+         "you can bring them back; press Undo on the message that appears, or Ctrl+Z, right after deleting.",
+         "Open Credit Notes", "credit_notes"),
         ("Print, save or send an invoice",
          "Select an invoice in the list and press View Invoice. From there you can print it, save a copy, or send it by "
          "WhatsApp or email. In the invoice form you can also choose whether the terms, the notes, both or neither are "
@@ -11285,6 +11798,7 @@ class HelpDialog(QDialog):
             "recurring": lambda: app.show_frame_by_name("RecurringFormFrame"),
             "reports": lambda: app.show_frame_by_name("ReportsFrame"),
             "manager": lambda: app.show_frame_by_name("MultiManagerFrame"),
+            "credit_notes": lambda: app.show_frame_by_name("CreditNotesFrame"),
         }
         handler = actions.get(action)
         if handler is not None:
@@ -13533,6 +14047,134 @@ class QuotationsFrame(_ManagerFrame):
                 return
 
 
+# -----------------------------------------------------------------------------
+#  Credit notes (what was taken back from invoices)
+# -----------------------------------------------------------------------------
+class CreditNotesFrame(_ManagerFrame):
+    """The Credit Notes page: every credit note with its customer, date, the invoice it is against, the amount and the
+    reason. A credit note takes back part or all of an invoice -- for a return, a correction, an event that got smaller -- so a
+    finished invoice never has to be edited: the invoice owes less (or the customer is owed money back) and the statements and
+    the GST report follow. It is reached from the Invoices page."""
+
+    TITLE = "Credit Notes"
+    SUBTITLE = "Take back part or all of an invoice without changing it: for a return, a correction, or an event that got smaller."
+    ADD_TEXT = "＋  New Credit Note  (Ctrl+N)"
+    ADD_TIP = "Make a credit note for an invoice (Ctrl+N)"
+    SEARCH_TIP = "Search your credit notes by number, customer, invoice or reason (Ctrl+F)"
+    HINT_NONE = "Click a credit note to change it or print it"
+    EMPTY_NONE = ("You have not made any credit notes yet.\nWhen an invoice was too high, or money has to go back to a customer, "
+                  "click “New Credit Note” instead of changing the invoice.")
+    COL_DEFS = [
+        ("number",  "Credit Note #",   120, Qt.AlignmentFlag.AlignLeft),
+        ("client",  "Customer",        220, Qt.AlignmentFlag.AlignLeft),
+        ("date",    "Date",            104, Qt.AlignmentFlag.AlignLeft),
+        ("invoice", "Against Invoice", 120, Qt.AlignmentFlag.AlignLeft),
+        ("amount",  "Amount",          112, Qt.AlignmentFlag.AlignRight),
+        ("reason",  "Reason",          170, Qt.AlignmentFlag.AlignLeft),
+    ]
+
+    def __init__(self, parent, controller):
+        self._rows: Dict[int, Dict[str, Any]] = {}          # the credit notes on screen, by row id
+        super().__init__(parent, controller)
+
+    def _build(self):
+        super()._build()
+        # the way back to the Invoices page, beside the "New" button
+        head = self.layout().itemAt(0).layout()
+        self.back_btn = make_button("←  Back to Invoices", "secondary-outline", lambda: self.controller.show_frame(DashboardFrame),
+                                    tooltip="Return to your invoices", min_height=38)
+        at = head.indexOf(self.add_btn)
+        head.insertWidget(at, self.back_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.insertSpacing(at + 1, 8)
+
+        # a button of this page, before Edit
+        self.view_btn = make_button("📄  View / Print", "secondary", self._view_pdf,
+                                    tooltip="See this credit note as a PDF to print, save or send")
+        row = self._actions_row
+        before = row.indexOf(self.edit_btn)
+        row.insertWidget(before, self.view_btn)
+        row.insertSpacing(before + 1, 8)
+        self.view_btn.setEnabled(False)
+
+        self._ctx.clear()
+        self._edit_action = self._ctx.addAction("✏️  Edit", self._edit_selected)
+        self._view_action = self._ctx.addAction("📄  View / Print", self._view_pdf)
+        self._ctx.addSeparator()
+        self._ctx.addAction("🗑️  Delete", self._delete_selected)
+
+    # ---- what the page shows ------------------------------------------------------------------------------------ #
+    def _fetch(self, search: str) -> List[Dict]:
+        records = self.db_manager.get_credit_notes(search)
+        self._rows = {int(c["id"]): c for c in records}
+        return records
+
+    def _cells(self, credit: Dict) -> List[str]:
+        return [credit["credit_note_number"], credit["bill_to"],
+                parse_date(credit.get("credit_note_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT),
+                credit["invoice_number"], fmt_money(credit.get("grand_total")), str(credit.get("reason") or "")]
+
+    def _populate(self):
+        super()._populate()
+        t = self.table
+        for r in range(t.rowCount()):
+            credit = self._rows.get(int(t.item(r, 0).data(Qt.ItemDataRole.UserRole)))
+            if credit is None:
+                continue
+            t.item(r, 1).setToolTip(credit["bill_to"])
+            if credit.get("reason"):
+                t.item(r, 5).setToolTip(str(credit["reason"]))
+
+    def show_all(self) -> None:
+        """Back to the whole list -- no search -- so that a credit note that has just been saved can be seen. (The list is
+        redrawn when the page is shown.)"""
+        self.search_entry.blockSignals(True)
+        self.search_entry.clear()
+        self.search_entry.blockSignals(False)
+
+    def _on_select(self):
+        super()._on_select()
+        if not hasattr(self, "view_btn"):
+            return
+        one = len(self._selected_ids()) == 1
+        self.view_btn.setEnabled(one)
+        self._edit_action.setEnabled(one)
+        self._view_action.setEnabled(one)
+
+    # ---- the page's actions ------------------------------------------------------------------------------------- #
+    def _get_by_id(self, rec_id: int) -> Optional[Dict]:
+        return self.db_manager.get_credit_note_by_id(rec_id)
+
+    def _open_editor(self, credit: Optional[Dict]):
+        if credit is None:
+            self.controller.start_credit_note()
+        else:
+            self.controller.show_frame(CreditNoteFormFrame, credit["credit_note_number"])
+
+    def _delete_ids(self, ids):
+        count = self.db_manager.delete_credit_notes(ids)
+        notify(self.controller, f"{count} credit note{'s were' if count != 1 else ' was'} deleted.")
+
+    def _delete_prompt(self, n):
+        msg = (f"Delete these {n} credit notes?" if n > 1 else "Delete this credit note?") + \
+            "\nThe invoices they were made for owe the amount again, as before. This cannot be undone."
+        return ("Delete Credit Notes" if n > 1 else "Delete Credit Note"), msg
+
+    def new_credit_note(self):
+        """Ctrl+N on this page: start a new credit note, exactly like the "＋ New Credit Note" button."""
+        self._open_editor(None)
+
+    def _view_pdf(self):
+        if credit := self._selected_record():
+            self.controller.open_credit_note_pdf(credit["credit_note_number"])
+
+    def select_number(self, number: str) -> None:
+        """Selects the line of credit note `number` (after the list was redrawn)."""
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, 0).text() == number:
+                self.table.select_only_row(r)
+                return
+
+
 class RecurringFrame(_ManagerFrame):
     """The Recurring Invoices page: every standing order that makes an invoice again and again (rent, a retainer, a
     subscription), with its customer, how often it repeats, the date of its next invoice, the amount and its state. Set one
@@ -14249,17 +14891,437 @@ class ManagedListPanel(QWidget):
         self.table.setFocus()
 
 
+class SeriesDialog(_EditDialog):
+    """Adds or changes one number series: how the numbers of invoices, quotations or credit notes look. A live example shows
+    the result as the boxes are filled, and a plain warning appears when the numbers would be longer than GST allows."""
+
+    def __init__(self, parent, db_manager: "DatabaseManager", kind: str = SERIES_INVOICE,
+                 series: Optional[Dict[str, Any]] = None, main: bool = False, next_number: str = "",
+                 on_saved: Optional[Callable[[int], None]] = None):
+        adding = series is None
+        super().__init__(parent, "Add a Number Series" if adding else "Change a Number Series",
+                         "Add a number series" if adding else f"Change “{series['name']}”", width=540)
+        self.db_manager = db_manager
+        self.series = series
+        self.main = main
+        self.next_number = next_number
+        self.on_saved = on_saved
+
+        self.kind_combo = QComboBox()
+        for key, plural, _noun in SERIES_KINDS:
+            self.kind_combo.addItem(plural, key)
+        self.kind_combo.setCurrentIndex(max(0, self.kind_combo.findData(series["kind"] if series else kind)))
+        self.kind_combo.setEnabled(adding)
+        guard_wheel(self.kind_combo)
+        self.kind_combo.currentIndexChanged.connect(self._refresh_example)
+        self._add_field("Numbers for", self.kind_combo, space_after=3)
+        self._add_help("Invoices, quotations and credit notes each have their own series.")
+
+        self.name_entry = PlaceholderEntry(placeholder="e.g. Event invoices")
+        self.name_entry.setMaxLength(40)
+        self._add_field("Name *", self.name_entry, space_after=3)
+        self._add_help("Only you see this name. You choose it when you make a new document.")
+
+        self.carry_toggle = ToggleSwitch("Carry on from my latest number")
+        self.carry_toggle.setToolTip("Vyaprix reads the number of your latest document and adds one, the way it always has "
+                                     "(INV-009 is followed by INV-010).")
+        self.carry_toggle.toggled.connect(self._on_carry_changed)
+        self.carry_help = make_label("Vyaprix reads your latest number and adds one, as it always has: INV-009 is followed by "
+                                     "INV-010. Turn this off to choose how the numbers look.", "small", wrap=True)
+        if main:
+            self._root.addWidget(self.carry_toggle)
+            self._root.addSpacing(3)
+            self._root.addWidget(self.carry_help)
+            self._root.addSpacing(12)
+
+        self.look = QWidget()
+        look = QVBoxLayout(self.look)
+        look.setContentsMargins(0, 0, 0, 0)
+        look.setSpacing(0)
+        self._look_layout = look
+
+        self.prefix_entry = PlaceholderEntry(placeholder="e.g. INV")
+        self.prefix_entry.setMaxLength(SERIES_PREFIX_MAX)
+        self.prefix_entry.textChanged.connect(self._refresh_example)
+        self.sep_combo = QComboBox()
+        for sep, label in SERIES_SEPARATORS:
+            self.sep_combo.addItem(label, sep)
+        guard_wheel(self.sep_combo)
+        self.sep_combo.currentIndexChanged.connect(self._refresh_example)
+        self._add_look_pair(("Letters in front", self.prefix_entry), ("Written between the parts with", self.sep_combo),
+                            "Letters, digits, a dash or a slash. Leave the letters empty for none.")
+
+        self.year_toggle = ToggleSwitch("Include the financial year, for example 26-27")
+        self.year_toggle.toggled.connect(self._on_year_changed)
+        self.year_toggle.setToolTip("The financial year runs from 1 April to 31 March: 26-27 is April 2026 to March 2027.")
+        look.addWidget(self.year_toggle)
+        look.addSpacing(4)
+        self.restart_toggle = ToggleSwitch("Start again at 1 every financial year")
+        self.restart_toggle.toggled.connect(self._refresh_example)
+        self.restart_toggle.setToolTip("On 1 April the numbers start again at the first number, with the new year in front.")
+        look.addWidget(self.restart_toggle)
+        look.addSpacing(12)
+
+        self.digits_spin = QSpinBox()
+        self.digits_spin.setRange(1, SERIES_MAX_DIGITS)
+        self.digits_spin.setValue(4)
+        self.digits_spin.setAccessibleName("Digits in the number")
+        guard_wheel(self.digits_spin)
+        self.digits_spin.valueChanged.connect(self._refresh_example)
+        self.start_spin = QSpinBox()
+        self.start_spin.setRange(1, 999999999)
+        self.start_spin.setValue(1)
+        self.start_spin.setAccessibleName("First number")
+        guard_wheel(self.start_spin)
+        self.start_spin.valueChanged.connect(self._refresh_example)
+        self._add_look_pair(("Digits in the number", self.digits_spin), ("First number", self.start_spin),
+                            "4 digits make 0001, 0002 and so on. The series begins at the first number.", last=True)
+        self._root.addWidget(self.look)
+
+        self.example_lbl = make_label("", "h3")
+        self.example_lbl.setAccessibleName("What the numbers look like")
+        self._root.addWidget(self.example_lbl)
+        self._root.addSpacing(3)
+        self.warn_lbl = make_label("", None, "danger", wrap=True)
+        self._root.addWidget(self.warn_lbl)
+        self._root.addSpacing(3)
+        self._add_help("Numbers you have already made are never changed. Only the numbers made from now on follow this.")
+
+        if series is not None:
+            self._load(series)
+        self._on_year_changed()
+        self._on_carry_changed()
+        self._add_buttons("💾 Save", self._save)
+        self.name_entry.setFocus()
+        self.name_entry.selectAll()
+
+    # ---- layout helpers -------------------------------------------------------------------------------------------- #
+    def _add_help(self, text: str) -> None:
+        self._root.addWidget(make_label(text, "small", wrap=True))
+        self._root.addSpacing(12)
+
+    def _add_look_pair(self, left: Tuple[str, QWidget], right: Tuple[str, QWidget], help_text: str, last: bool = False) -> None:
+        """Two boxes side by side, each under its caption, and one line of help under both."""
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        for label, widget in (left, right):
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            caption = make_label(label, "h3")
+            column.addWidget(caption)
+            column.addWidget(widget)
+            caption.setBuddy(widget)
+            if not widget.accessibleName():
+                widget.setAccessibleName(accessible_caption(label))
+            row.addLayout(column, 1)
+        self._look_layout.addLayout(row)
+        self._look_layout.addSpacing(3)
+        self._look_layout.addWidget(make_label(help_text, "small", wrap=True))
+        self._look_layout.addSpacing(8 if last else 12)
+
+    # ---- what the boxes hold --------------------------------------------------------------------------------------- #
+    def _load(self, series: Dict[str, Any]) -> None:
+        self.name_entry.setText(str(series.get("name") or ""))
+        self.carry_toggle.setChecked(bool(series.get("automatic")) and self.main)
+        self.prefix_entry.setText(str(series.get("prefix") or ""))
+        self.sep_combo.setCurrentIndex(max(0, self.sep_combo.findData(series.get("separator") if series.get("separator") in ("-", "/", "") else "-")))
+        self.year_toggle.setChecked(bool(series.get("with_year")))
+        self.restart_toggle.setChecked(bool(series.get("restart")))
+        self.digits_spin.setValue(series_digits(series))
+        self.start_spin.setValue(max(1, int(series.get("start_at") or 1)))
+
+    def _fields(self) -> Dict[str, Any]:
+        return {"name": self.name_entry.text(), "automatic": self.main and self.carry_toggle.isChecked(),
+                "prefix": self.prefix_entry.text().strip(), "separator": self.sep_combo.currentData(),
+                "with_year": self.year_toggle.isChecked(), "digits": self.digits_spin.value(),
+                "restart": self.year_toggle.isChecked() and self.restart_toggle.isChecked(),
+                "start_at": self.start_spin.value()}
+
+    def _kind(self) -> str:
+        return str(self.kind_combo.currentData() or SERIES_INVOICE)
+
+    # ---- height ---------------------------------------------------------------------------------------------------- #
+    def _fit_height(self) -> None:
+        """The window is as tall as its lines of words need at its width (words that wrap take more lines, and the warning
+        comes and goes), so nothing is ever cut off."""
+        layout = self.layout()
+        if layout is None:
+            return
+        layout.activate()
+        need = layout.totalHeightForWidth(max(self.width(), self.minimumWidth()))
+        if need > 0:
+            self.setMinimumHeight(need)
+            if self.height() != need:
+                self.resize(self.width(), need)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._fit_height()
+        QTimer.singleShot(0, self._fit_height)
+
+    # ---- reacting to changes --------------------------------------------------------------------------------------- #
+    def _on_year_changed(self, *_args) -> None:
+        with_year = self.year_toggle.isChecked()
+        self.restart_toggle.setEnabled(with_year and not self._carrying())
+        if not with_year:
+            self.restart_toggle.setChecked(False)
+        self._refresh_example()
+
+    def _carrying(self) -> bool:
+        return self.main and self.carry_toggle.isChecked()
+
+    def _on_carry_changed(self, *_args) -> None:
+        carrying = self._carrying()
+        self.look.setEnabled(not carrying)
+        self.restart_toggle.setEnabled(self.year_toggle.isChecked() and not carrying)
+        self._refresh_example()
+
+    def _refresh_example(self, *_args) -> None:
+        if self._carrying():
+            text = f"Next number:  {self.next_number}" if self.next_number else "The next number follows your latest one."
+            self.example_lbl.setText(text)
+            self.warn_lbl.setText("")
+            self.warn_lbl.setVisible(False)
+            return
+        fields = self._fields()
+        today = datetime.date.today()
+        self.example_lbl.setText(f"Numbers will look like:  {series_example(fields, today)}")
+        warning = series_length_warning(fields, today) if self._kind() != SERIES_QUOTATION else ""
+        self.warn_lbl.setText(warning)
+        self.warn_lbl.setVisible(bool(warning))
+        if self.isVisible():
+            QTimer.singleShot(0, self._fit_height)
+
+    # ---- saving ---------------------------------------------------------------------------------------------------- #
+    def _save(self) -> None:
+        fields = self._fields()
+        if not self._carrying() and self._kind() != SERIES_QUOTATION and (warning := series_length_warning(fields)):
+            if not Messagebox.okcancel("Longer Than GST Allows", warning + "\n\nSave it anyway?", parent=self):
+                return
+        if self.series is None:
+            saved_id, error = self.db_manager.add_series(self._kind(), fields)
+        else:
+            _ok, error = self.db_manager.update_series(int(self.series["id"]), fields)
+            saved_id = int(self.series["id"])
+        if error:
+            Messagebox.show_error("Could Not Save", error, parent=self)
+            self.name_entry.setFocus()
+            return
+        if self.on_saved is not None and saved_id is not None:
+            self.on_saved(int(saved_id))
+        self.accept()
+
+
+class NumberSeriesPanel(QWidget):
+    """The "Number series" part of Multi Manager: every series of invoices, quotations and credit notes with the number it
+    will give next, and the buttons that add, change and remove them. (It plays the part of a ManagedListPanel.)"""
+    changed = Signal()
+
+    TITLE = "Number series"
+    SECTION = "Number series"
+    INTRO = ("Choose how the numbers of your invoices, quotations and credit notes look, for example INV/26-27/0001. "
+             "Add more than one series when you want separate numbering, such as one for events and one for shop bills.")
+    NOTE = ("The first series of each kind is the main one: it is used when you pick no other. Numbers you have already made "
+            "are never changed. GST allows at most 16 characters in an invoice number.")
+
+    def __init__(self, parent: Optional[QWidget], db_manager: "DatabaseManager", window: Optional[QWidget] = None,
+                 show_heading: bool = True):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self._window = window if window is not None else self
+        self._rows: List[Tuple[Dict[str, Any], bool]] = []          # (the series, is it the main one of its kind)
+        self._build(show_heading)
+
+    def _build(self, show_heading: bool) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        words = QVBoxLayout()
+        words.setSpacing(3)
+        if show_heading:
+            words.addWidget(make_label(self.TITLE, "h2"))
+        intro = WrapLabel(self.INTRO)
+        set_role(intro, "muted")
+        words.addWidget(intro)
+        head.addLayout(words, 1)
+        self.add_btn = make_button("＋  Add a Series", "primary", self.add_entry, tooltip="Add a number series", min_height=36)
+        head.addWidget(self.add_btn, 0, Qt.AlignmentFlag.AlignTop)
+        outer.addLayout(head)
+        note = WrapLabel(self.NOTE)
+        set_role(note, "small")
+        outer.addSpacing(4)
+        outer.addWidget(note)
+        outer.addSpacing(12)
+
+        self.table = KeyTable(0, 3)
+        self.table.setAccessibleName(self.TITLE)
+        self.table.setHorizontalHeaderLabels(["Name", "Used for", "Next number"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header = self.table.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setSectionsClickable(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((1, 130), (2, 190)):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col, width)
+        self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.itemDoubleClicked.connect(lambda _item: self.edit_selected())
+        self.table.delete_pressed.connect(self.remove_selected)
+        self.table.enter_pressed.connect(self.edit_selected)
+        self.table.customContextMenuRequested.connect(self._show_ctx_menu)
+        self.table.setToolTip("Click a series to change or remove it. Double-click a series to change it.")
+        self.empty_state = EmptyState(self.table)
+        outer.addWidget(self.table, 1)
+
+        self._ctx = QMenu(self)
+        self._ctx.addAction("✏️  Change", self.edit_selected)
+        self._ctx.addSeparator()
+        self._ctx.addAction("🗑️  Remove", self.remove_selected)
+
+        act = QHBoxLayout()
+        act.setContentsMargins(0, 10, 0, 0)
+        act.setSpacing(8)
+        act.addStretch(1)
+        self.edit_btn = make_button("✏  Change", "secondary", self.edit_selected)
+        self.del_btn = make_button("🗑  Remove", "danger-outline", self.remove_selected)
+        for button in (self.edit_btn, self.del_btn):
+            button.setEnabled(False)
+            act.addWidget(button)
+        outer.addLayout(act)
+
+    # ---- data ------------------------------------------------------------------------------------------------------ #
+    def _next_text(self, kind: str, series: Dict[str, Any]) -> str:
+        today = datetime.date.today()
+        try:
+            if kind == SERIES_QUOTATION:
+                return self.db_manager.get_next_quotation_number(series["id"], today)
+            if kind == SERIES_CREDIT:
+                return self.db_manager.get_next_credit_note_number(series["id"], today)
+            return self.db_manager.get_next_invoice_number(series["id"], today)
+        except Exception:                                   # (a number is only an example here: never stop the page for it)
+            logger.warning("Could not work out the next number of a series", exc_info=True)
+            return "—"
+
+    def reload(self, select_id: Optional[int] = None) -> None:
+        keep = select_id if select_id is not None else self._selected_id()
+        self._rows = []
+        for kind, plural, _noun in SERIES_KINDS:
+            for index, series in enumerate(self.db_manager.get_series(kind)):
+                self._rows.append((series, index == 0))
+        table = self.table
+        table.setUpdatesEnabled(False)
+        table.blockSignals(True)
+        table.clearSelection()
+        table.setRowCount(len(self._rows))
+        chosen = -1
+        kind_names = {kind: plural for kind, plural, _noun in SERIES_KINDS}
+        for row, (series, is_main) in enumerate(self._rows):
+            name = str(series["name"]) + ("   (main)" if is_main else "")
+            cells = [name, kind_names.get(series["kind"], ""), self._next_text(series["kind"], series)]
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, int(series["id"]))
+                table.setItem(row, col, item)
+            if int(series["id"]) == keep:
+                chosen = row
+        if chosen >= 0:
+            table.select_only_row(chosen)
+            table.scrollToItem(table.item(chosen, 0))
+        table.blockSignals(False)
+        table.setUpdatesEnabled(True)
+        self._on_select()
+        self.empty_state.show_message("" if self._rows else "No number series found.\nClick “Add a Series” to add the first one.")
+
+    def _selected_id(self) -> Optional[int]:
+        row = self.table.currentRow() if self.table.selectedIndexes() else -1
+        item = self.table.item(row, 0) if row >= 0 else None
+        return int(item.data(Qt.ItemDataRole.UserRole)) if item is not None else None
+
+    def selected(self) -> Optional[Tuple[Dict[str, Any], bool]]:
+        wanted = self._selected_id()
+        return next(((s, m) for s, m in self._rows if int(s["id"]) == wanted), None)
+
+    def _on_select(self) -> None:
+        chosen = self.selected()
+        self.edit_btn.setEnabled(chosen is not None)
+        self.del_btn.setEnabled(chosen is not None and not chosen[1])
+        self.del_btn.setToolTip("The main series of a kind cannot be removed." if chosen is not None and chosen[1] else "")
+
+    def _after_change(self, select_id: Optional[int] = None) -> None:
+        self.reload(select_id)
+        self.changed.emit()
+
+    def _show_ctx_menu(self, pos: QPoint) -> None:
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        self.table.select_only_row(item.row())
+        self._ctx.actions()[-1].setEnabled(self.del_btn.isEnabled())
+        self._ctx.exec(self.table.viewport().mapToGlobal(pos))
+
+    # ---- what the buttons do -------------------------------------------------------------------------------------- #
+    def add_entry(self) -> None:
+        chosen = self.selected()
+        kind = str(chosen[0]["kind"]) if chosen is not None else SERIES_INVOICE
+        run_dialog(SeriesDialog(self._window, self.db_manager, kind=kind, on_saved=self._after_change))
+
+    def edit_selected(self) -> None:
+        chosen = self.selected()
+        if chosen is None:
+            return
+        series, is_main = chosen
+        run_dialog(SeriesDialog(self._window, self.db_manager, series=series, main=is_main,
+                                next_number=self._next_text(series["kind"], series), on_saved=self._after_change))
+
+    def remove_selected(self) -> None:
+        chosen = self.selected()
+        if chosen is None:
+            return
+        series, is_main = chosen
+        if is_main:
+            Messagebox.show_error("Could Not Remove", "This is your main series: it is used when you pick no other. It cannot be "
+                                  "removed, but you can change how its numbers look.", parent=self._window)
+            return
+        if not Messagebox.okcancel(f"Remove “{series['name']}”?",
+                                   "The numbers it has already made stay on your documents. You will no longer be offered this "
+                                   "series when you make a new one.\n\nYou can add it again at any time.", parent=self._window):
+            return
+        error = self.db_manager.delete_series(int(series["id"]))
+        if error:
+            Messagebox.show_error("Could Not Remove", error, parent=self._window)
+            return
+        self._after_change()
+        notify(self._window, f"{series['name']} removed from your number series.", "info")
+
+    def focus_table(self) -> None:
+        self.table.setFocus()
+
+
 class MultiManagerFrame(QWidget):
     """The Multi Manager page: a list of sections on the left (units, GST rates, payment terms, payment methods, saved notes,
     saved terms) and the chosen section on the right."""
     TITLE = "Multi Manager"
-    SUBTITLE = "Your units, GST rates, payment terms, payment methods and saved texts, ready on every invoice."
+    SUBTITLE = "Your units, GST rates, payment terms, payment methods, saved texts and number series, ready on every invoice."
+    NUMBERS = "numbers"                 # the section of the number series (after the lists)
 
     def __init__(self, parent, controller):
         super().__init__(parent)
         self.controller = controller
         self.db_manager = controller.db_manager
         self.panels: Dict[str, ManagedListPanel] = {}
+        self.series_panel: Optional[NumberSeriesPanel] = None
         self._build()
 
     def _build(self) -> None:
@@ -14300,30 +15362,40 @@ class MultiManagerFrame(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, spec.kind)
             item.setSizeHint(QSize(0, 40))
             self.nav.addItem(item)
+        self.series_panel = NumberSeriesPanel(self.stack, self.db_manager, window=self.controller)
+        self.stack.addWidget(self.series_panel)
+        item = QListWidgetItem(NumberSeriesPanel.SECTION)
+        item.setData(Qt.ItemDataRole.UserRole, self.NUMBERS)
+        item.setSizeHint(QSize(0, 40))
+        self.nav.addItem(item)
         body.addWidget(self.stack, 1)
         outer.addLayout(body, 1)
         self.nav.currentRowChanged.connect(self._on_row)
         self.nav.setCurrentRow(0)
         # the list of sections is exactly as tall as its entries, so the card hugs them
-        self.nav.setFixedHeight(len(LIST_SPECS) * 42 + 6)
+        self.nav.setFixedHeight((len(LIST_SPECS) + 1) * 42 + 6)
 
     # ---- showing --------------------------------------------------------------------------------------------------- #
     def on_show(self, *args) -> None:
         self.db_manager.refresh_lists()                 # what another copy of Vyaprix changed meanwhile
         self.current_panel().reload()
 
-    def current_panel(self) -> ManagedListPanel:
-        return self.panels[LIST_KINDS[max(0, self.nav.currentRow())]]
+    def current_panel(self) -> QWidget:
+        """The section on screen: one of the lists (a ManagedListPanel) or the number series (a NumberSeriesPanel)."""
+        row = max(0, self.nav.currentRow())
+        return self.panels[LIST_KINDS[row]] if row < len(LIST_KINDS) else self.series_panel
 
     def _on_row(self, row: int) -> None:
         if 0 <= row < self.stack.count():
             self.stack.setCurrentIndex(row)
-            self.panels[LIST_KINDS[row]].reload()
+            self.current_panel().reload()
 
     def show_section(self, kind: str) -> None:
-        """Chooses one of the lists (by its kind)."""
+        """Chooses one of the lists (by its kind), or the number series (NUMBERS)."""
         if kind in LIST_KINDS:
             self.nav.setCurrentRow(LIST_KINDS.index(kind))
+        elif kind == self.NUMBERS:
+            self.nav.setCurrentRow(len(LIST_KINDS))
 
     def add_entry(self) -> None:
         """Ctrl+N: add to the list on screen."""
@@ -15124,8 +16196,131 @@ class ReportsFrame(QWidget):
         Messagebox.show_info("Spreadsheet saved", f"The report for {report['title']} was saved to:\n{path}", parent=self.controller)
 
 
+class InvoicePickerDialog(QDialog):
+    """"Which invoice is this credit note for?": a searchable list of the invoices a credit note can still be made for (not
+    cancelled, not free of charge, not credited in full). After it closes, `chosen` holds the invoice number that was picked
+    (None when the person cancelled)."""
+    LIMIT = 200
+
+    def __init__(self, parent, db_manager: "DatabaseManager"):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.chosen: Optional[str] = None
+        self.setWindowTitle("Choose the Invoice")
+        self.setModal(True)
+        self.setMinimumSize(700, 440)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 20, 20, 20)
+        root.setSpacing(0)
+        root.addWidget(make_label("Which invoice is this credit note for?", "h2"))
+        root.addSpacing(4)
+        root.addWidget(make_label("A credit note takes back part or all of an invoice, so the invoice itself never has to be "
+                                  "changed. Pick the invoice and press Continue.", "muted", wrap=True))
+        root.addSpacing(12)
+
+        self.search_entry = QLineEdit()
+        self.search_entry.setClearButtonEnabled(True)
+        self.search_entry.setPlaceholderText("Search by invoice number or customer…")
+        self.search_entry.setAccessibleName("Search invoices")
+        self._debounce = Debouncer(self, 200, self._fill)
+        self.search_entry.textChanged.connect(lambda _text: self._debounce())
+        root.addWidget(self.search_entry)
+        root.addSpacing(8)
+
+        left, right = Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignRight
+        self._columns = ((110, left), (0, left), (100, left), (115, right), (160, right))
+        self.table = KeyTable(0, len(self._columns))
+        self.table.setAccessibleName("Invoices a credit note can be made for")
+        self.table.setHorizontalHeaderLabels(["Invoice #", "Customer", "Date", "Amount", "Can Still Be Credited"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        header = self.table.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setSectionsClickable(False)
+        for index, (width, _align) in enumerate(self._columns):
+            header.setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch if index == 1 else QHeaderView.ResizeMode.Interactive)
+            if width:
+                self.table.setColumnWidth(index, width)
+        self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.itemDoubleClicked.connect(lambda _item: self._accept())
+        self.table.enter_pressed.connect(self._accept)
+        self.empty_state = EmptyState(self.table)
+        root.addWidget(self.table, 1)
+        root.addSpacing(6)
+        self.more_lbl = make_label("", "small", wrap=True)
+        root.addWidget(self.more_lbl)
+        root.addSpacing(10)
+
+        root.addWidget(hline())
+        root.addSpacing(10)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.ok_btn = make_button("Continue  ➜", "success", self._accept, tooltip="Make a credit note for the selected invoice")
+        self.ok_btn.setDefault(True)
+        self.cancel_btn = make_button("✕ Cancel", "secondary-outline", self.reject)
+        self.cancel_btn.setAutoDefault(False)
+        buttons.addWidget(self.ok_btn)
+        buttons.addSpacing(8)
+        buttons.addWidget(self.cancel_btn)
+        root.addLayout(buttons)
+        self._fill()
+        self.search_entry.setFocus()
+
+    def _fill(self) -> None:
+        search = self.search_entry.text().strip()
+        rows = self.db_manager.get_creditable_invoices(search, self.LIMIT + 1)
+        more = len(rows) > self.LIMIT
+        rows = rows[:self.LIMIT]
+        t = self.table
+        t.setUpdatesEnabled(False)
+        t.blockSignals(True)
+        t.clearSelection()
+        t.setRowCount(len(rows))
+        for r, inv in enumerate(rows):
+            cells = [str(inv["invoice_number"]), str(inv["bill_to"]),
+                     parse_date(inv.get("invoice_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT),
+                     fmt_money(inv.get("grand_total")), fmt_money(credit_room(inv))]
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(self._columns[c][1] | Qt.AlignmentFlag.AlignVCenter)
+                if c <= 1:
+                    item.setToolTip(text)
+                t.setItem(r, c, item)
+        t.blockSignals(False)
+        t.setUpdatesEnabled(True)
+        if rows:
+            t.select_only_row(0)                      # so that Enter alone carries on
+        self._on_select()
+        self.more_lbl.setText(f"Only the newest {self.LIMIT} invoices are shown. Type a number or a name to find an older one."
+                              if more else "")
+        self.more_lbl.setVisible(more)
+        self.empty_state.show_message(
+            "" if rows else (f"No invoice matches “{search}”.\nCheck the spelling, or clear the search box." if search else
+                             "There is no invoice a credit note can be made for.\nCancelled and free invoices, and invoices "
+                             "that are already credited in full, are not listed."))
+
+    def _selected_number(self) -> Optional[str]:
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        return self.table.item(rows[0], 0).text() if len(rows) == 1 else None
+
+    def _on_select(self) -> None:
+        self.ok_btn.setEnabled(self._selected_number() is not None)
+
+    def _accept(self) -> None:
+        number = self._selected_number()
+        if number:
+            self.chosen = number
+            self.accept()
+
+
 class DashboardFrame(QWidget):
-    STATUS_FILTERS = ["All", "Due", "Overdue", "Partial", "Paid", "Overpaid", "Complimentary"]
+    STATUS_FILTERS = ["All", "Due", "Overdue", "Partial", "Paid", "Overpaid", "Complimentary", "Cancelled"]
     #: what each filter button shows when the mouse rests on it
     FILTER_TIPS = {
         "All": "Show every invoice",
@@ -15135,6 +16330,7 @@ class DashboardFrame(QWidget):
         "Paid": "Invoices that are fully paid",
         "Overpaid": "Invoices where more than the total was paid",
         "Complimentary": "Invoices given free of charge",
+        "Cancelled": "Invoices that were cancelled: they keep their number but no longer count in your totals",
     }
     SORT_ASC  = " ▲"
     SORT_DESC = " ▼"
@@ -15173,6 +16369,8 @@ class DashboardFrame(QWidget):
         self._total_pages   = 1
         self._bulk_op_running = False  # guards against overlapping bulk operations -- see _start_bulk_op()
         self._scroll_top_pending = False  # set when the result set changes (search/filter/sort/page): next populate starts at the top
+        self._bulk_binned = True          # the invoices being deleted by the running bulk delete go to the Recycle Bin
+        self._bulk_result: Dict[str, Any] = {}   # how the last bulk delete ended
         self._build()
         self._debounce_search = Debouncer(self, 200, self._populate)
 
@@ -15210,7 +16408,13 @@ class DashboardFrame(QWidget):
                                          lambda: self.controller.show_frame(RecurringFrame),
                                          tooltip="Invoices that Vyaprix makes for you again and again: rent, a retainer, a "
                                                  "subscription (Ctrl+Shift+R)", min_height=38)
+        self.credit_notes_btn = make_button("🧾  Credit Notes", "secondary-outline",
+                                            lambda: self.controller.show_frame(CreditNotesFrame),
+                                            tooltip="Take back part or all of an invoice without changing it: a return, a "
+                                                    "correction, an event that got smaller (Ctrl+Shift+C)", min_height=38)
         row.addWidget(self.recurring_btn)
+        row.addSpacing(8)
+        row.addWidget(self.credit_notes_btn)
         row.addSpacing(8)
         row.addWidget(refresh_btn)
         row.addSpacing(8)
@@ -15381,14 +16585,18 @@ class DashboardFrame(QWidget):
         # Context menus
         self._ctx_single = QMenu(self)
         self._ctx_single.addAction("📄  View Invoice",    self._act_view_pdf)
-        self._ctx_single.addAction("✏️  Edit",            self._act_edit)
-        self._ctx_single.addAction("💵  Record Payment",  self._act_record_payment)
+        self._edit_action = self._ctx_single.addAction("✏️  Edit",            self._act_edit)
+        self._pay_action = self._ctx_single.addAction("💵  Record Payment",  self._act_record_payment)
         self._remind_action = self._ctx_single.addAction("🔔  Send Payment Reminder", self._act_remind)
         self._ctx_single.setToolTipsVisible(True)
         self._ctx_single.addAction("📄  Customer Statement", self._act_statement)
         self._ctx_single.addAction("📋  Make a Copy",     self._act_duplicate)
         self._ctx_single.addAction("🔁  Repeat This Invoice", self._act_repeat)
         self._ctx_single.addAction("🗒  Add or Edit Note", self._act_edit_note)
+        self._ctx_single.addSeparator()
+        self._credit_action = self._ctx_single.addAction("🧾  Issue Credit Note…", self._act_credit_note)
+        self._cancel_action = self._ctx_single.addAction("🚫  Cancel Invoice…", self._act_cancel)
+        self._uncancel_action = self._ctx_single.addAction("↩  Bring Back Invoice", self._act_uncancel)
         self._ctx_single.addSeparator()
         self._ctx_single.addAction("🗑️  Delete",          self._act_delete)
 
@@ -15459,6 +16667,10 @@ class DashboardFrame(QWidget):
         row.addWidget(self.page_info_lbl)
         row.addStretch()
 
+        self.bin_btn = make_button("🗑  Recycle Bin", "secondary-outline", self._open_recycle_bin,
+                                   tooltip="Invoices and clients you deleted wait here, so you can bring them back")
+        row.addWidget(self.bin_btn)
+        row.addSpacing(16)
         row.addWidget(make_label("Invoices per page:", "small"))
         row.addSpacing(6)
         self.page_size_combo = QComboBox()
@@ -15573,11 +16785,16 @@ class DashboardFrame(QWidget):
             self.hint_lbl.setText(f"{n} invoices selected")
         else:
             self._show_single_actions(enabled=(n == 1))
-            if n == 1:                      # a free invoice has nothing to pay
-                free = bool((self._row_index.get(ids[0]) or {}).get("is_complimentary"))
-                self.pay_btn.setEnabled(not free)
-                self.pay_btn.setToolTip("This invoice is free of charge, so there is nothing to pay." if free
+            if n == 1:                      # a free invoice has nothing to pay; a cancelled one can be neither paid nor changed
+                row = self._row_index.get(ids[0]) or {}
+                free, gone = bool(row.get("is_complimentary")), bool(row.get("is_cancelled"))
+                self.pay_btn.setEnabled(not free and not gone)
+                self.pay_btn.setToolTip("This invoice was cancelled, so it cannot take a payment." if gone else
+                                        "This invoice is free of charge, so there is nothing to pay." if free
                                         else "Write down a payment you received for this invoice")
+                self.edit_btn.setEnabled(not gone)
+                self.edit_btn.setToolTip("This invoice was cancelled, so it cannot be changed. Right-click it and choose "
+                                         "Bring Back Invoice first." if gone else "Open this invoice to change it")
             self.hint_lbl.setText(
                 "Double-click to open  •  Right-click for more options  •  Hold Ctrl or Shift to pick several" if n
                 else "Click an invoice to see what you can do with it"
@@ -15641,6 +16858,10 @@ class DashboardFrame(QWidget):
                 total_txt  = "No Charge" if is_comp else fmt_money(row.get("grand_total"))
                 paid_txt   = "-"         if is_comp else fmt_money(row.get("total_paid"))
                 bal_txt    = "-"         if is_comp else fmt_money(row.get("balance_due"))
+                is_gone    = bool(row.get("is_cancelled"))
+                if is_gone:                # a cancelled invoice shows what it came to (struck through): nothing is paid or owed
+                    total_txt = "No Charge" if is_comp else fmt_money(DatabaseManager.totals_for(row)["grand_total"])
+                    paid_txt = bal_txt = "-"
                 note_text  = (row.get("notes") or "").strip()
                 note_icon  = "📝" if note_text else ""
                 due_txt, due_tip, is_late = self._due_cell(row, is_comp, today)
@@ -15665,6 +16886,16 @@ class DashboardFrame(QWidget):
                             late_font = it.font()
                             late_font.setBold(True)
                             it.setFont(late_font)
+                    if c == 3:                 # what the status means, when the mouse rests on it
+                        if tip := self._status_tip(row):
+                            it.setToolTip(tip)
+                    elif c in (4, 6) and not is_gone:
+                        if tip := self._credit_tip(row):
+                            it.setToolTip(tip)
+                    if is_gone and c == 4:     # the amount of a cancelled invoice is struck through
+                        gone_font = it.font()
+                        gone_font.setStrikeOut(True)
+                        it.setFont(gone_font)
                     t.setItem(r, c, it)
                 self._row_index[row["invoice_number"]] = row
 
@@ -15720,6 +16951,32 @@ class DashboardFrame(QWidget):
         """True for an invoice that still has money to pay and is past its due date (the test the Due On column uses)."""
         return bool(row) and cls._due_cell(row, bool(row.get("is_complimentary")), datetime.date.today())[2]
 
+    @staticmethod
+    def _status_tip(row: Dict[str, Any]) -> str:
+        """What the status of a cancelled invoice means (and when and why it was cancelled); empty for any other."""
+        if not row.get("is_cancelled"):
+            return ""
+        day = parse_date(row.get("cancelled_on"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if row.get("cancelled_on") else ""
+        why = str(row.get("cancel_reason") or "").strip()
+        return ("Cancelled" + (f" on {day}" if day else "") + (f": {why}" if why else "") +
+                ".\nIt keeps its number but no longer counts in your totals.\nRight-click it to bring it back.")
+
+    @staticmethod
+    def _credit_tip(row: Dict[str, Any]) -> str:
+        """For an invoice that credit notes were made for: what it came to, what was credited and what that leaves."""
+        credit = safe_float(row.get("credit_total"))
+        if credit <= 0 or row.get("is_complimentary"):
+            return ""
+        grand, paid = safe_float(row.get("grand_total")), safe_float(row.get("total_paid"))
+        net = grand - credit
+        lines = [f"Invoice amount: {fmt_money(grand)}", f"Credit notes: −{fmt_money(credit)}",
+                 f"Now comes to: {fmt_money(net)}"]
+        if paid > net + 0.004:
+            lines.append(f"Owed back to the customer: {fmt_money(paid - net)}")
+        elif net - paid > 0.004:
+            lines.append(f"Still to pay: {fmt_money(net - paid)}")
+        return "\n".join(lines)
+
     def _update_pagination_controls(self, total: int, start: int, shown: int):
         if total == 0:
             self.page_info_lbl.setText("No invoices found")
@@ -15759,6 +17016,11 @@ class DashboardFrame(QWidget):
 
     def _act_edit(self):
         if inv_id := self._selected_id():
+            if (self._row_index.get(inv_id) or {}).get("is_cancelled"):
+                Messagebox.show_info("Invoice Cancelled", f"Invoice {inv_id} was cancelled, so it cannot be changed.\n\n"
+                                     "If it should count again, right-click it and choose Bring Back Invoice.",
+                                     parent=self.controller)
+                return
             self.controller.show_frame(InvoiceFormFrame, inv_id)
 
     def _act_edit_note(self):
@@ -15779,11 +17041,16 @@ class DashboardFrame(QWidget):
         if len(ids) > 1:
             self._act_bulk_delete()
             return
-        if Messagebox.okcancel("Delete this invoice?", f"Invoice #{ids[0]} will be deleted for good.\nThis cannot be undone.",
-                               parent=self.controller):
+        number = ids[0]
+        text = f"Invoice #{number} will be moved to the Recycle Bin, where you can bring it back."
+        if not (self._row_index.get(number) or {}).get("is_cancelled"):
+            text += ("\n\nIf you have already sent it to your customer, cancel it instead (right-click the invoice): "
+                     "it then keeps its number on record.")
+        if Messagebox.okcancel("Delete this invoice?", text, parent=self.controller):
+            mark = self.db_manager.bin_mark()
             self.db_manager.delete_invoices(ids)
             self.on_show()
-            notify(self.controller, f"Invoice {ids[0]} was deleted.")
+            self._offer_undo(mark, f"Invoice {number} was deleted. It is in the Recycle Bin.", f"Invoice {number} was deleted.")
 
     def _act_duplicate(self):
         if not (inv_id := self._selected_id()):
@@ -15793,7 +17060,8 @@ class DashboardFrame(QWidget):
             return
 
         new_data = {k: row[k] for k in row.keys() if k not in
-                    ("grand_total", "total_paid", "balance_due", "created_ts", "last_reminder", "reminder_count")}
+                    ("grand_total", "total_paid", "balance_due", "created_ts", "last_reminder", "reminder_count",
+                     "is_cancelled", "cancel_reason", "cancelled_on", "credit_total")}     # a copy is never cancelled or credited
         new_data["invoice_number"] = self.db_manager.get_next_invoice_number()
         new_data["invoice_date"]   = datetime.date.today().strftime(DB_DATE_FORMAT)
         new_data["status"]         = InvoiceStatus.DUE.value
@@ -15826,6 +17094,10 @@ class DashboardFrame(QWidget):
             self.on_show()
             return
         row = dict(row)
+        if row.get("is_cancelled"):
+            Messagebox.show_info("Invoice Cancelled", "This invoice was cancelled, so it cannot take a payment.",
+                                 parent=self.controller)
+            return
         if row.get("is_complimentary"):
             Messagebox.show_info("Nothing to pay", "This invoice is free of charge, so there is no payment to record.",
                                  parent=self.controller)
@@ -15866,6 +17138,87 @@ class DashboardFrame(QWidget):
         number = self._selected_id()
         if number:
             self.controller.show_frame(RecurringFormFrame, None, number)
+
+    def _act_credit_note(self):
+        """Right-click an invoice > Issue Credit Note: the credit note form, filled in as a copy of this invoice."""
+        if number := self._selected_id():
+            self.controller.start_credit_note(number)
+
+    @staticmethod
+    def _cancel_blocker(row: Dict[str, Any]) -> str:
+        """Why this invoice cannot be cancelled -- a plain sentence -- or \"\" when it can be."""
+        number = row.get("invoice_number")
+        if row.get("is_cancelled"):
+            return f"Invoice {number} is already cancelled."
+        if safe_float(row.get("total_paid")) > 0:
+            return (f"Payments are recorded on invoice {number}, so it cannot simply be cancelled.\n\n"
+                    "If the customer is to get their money back, make a credit note for the amount instead.")
+        if safe_float(row.get("credit_total")) > 0:
+            return (f"Credit notes were made for invoice {number}, so it cannot be cancelled.\n\n"
+                    "Delete them first if they were made by mistake.")
+        return ""
+
+    def _act_cancel(self):
+        """Right-click an invoice > Cancel Invoice: it keeps its number and is printed CANCELLED, but no longer counts."""
+        number = self._selected_id()
+        if not number:
+            return
+        found = self.db_manager.get_invoice_by_id(number)
+        if found is None:
+            Messagebox.show_error("Invoice not found", f"Invoice #{number} no longer exists.", parent=self.controller)
+            self.on_show()
+            return
+        row = dict(found)
+        if problem := self._cancel_blocker(row):
+            Messagebox.show_info("Invoice Cannot Be Cancelled", problem, parent=self.controller)
+            return
+        dialog = CancelInvoiceDialog(self.controller, row)
+        run_dialog(dialog)
+        if not dialog.confirmed:
+            return
+        ok, problem = self.db_manager.cancel_invoice(number, dialog.reason)
+        self.on_show()
+        if not ok:
+            Messagebox.show_info("Invoice Not Cancelled", problem, parent=self.controller)
+            return
+        notify(self.controller, f"Invoice {number} was cancelled.", action=("Undo", lambda n=number: self._bring_back(n)))
+
+    def _act_uncancel(self):
+        """Right-click a cancelled invoice > Bring Back Invoice."""
+        if number := self._selected_id():
+            self._bring_back(number)
+
+    def _bring_back(self, number: str) -> None:
+        """Makes a cancelled invoice count again."""
+        ok, problem = self.db_manager.restore_cancelled_invoice(number)
+        self.on_show()
+        if ok:
+            notify(self.controller, f"Invoice {number} is back: it counts again.")
+        else:
+            Messagebox.show_info("Invoice Not Brought Back", problem, parent=self.controller)
+
+    def _offer_undo(self, mark: int, binned_text: str, gone_text: str) -> None:
+        """After a delete: says what happened, with an Undo button that brings it back out of the Recycle Bin when it went
+        there (`mark` is DatabaseManager.bin_mark() from before the delete)."""
+        bin_ids = self.db_manager.bin_since(mark)
+        if bin_ids:
+            notify(self.controller, binned_text, action=("Undo", lambda ids=bin_ids: self._undo_delete(ids)))
+        else:
+            notify(self.controller, gone_text)
+
+    def _undo_delete(self, bin_ids: List[int]) -> None:
+        back, problems = self.db_manager.restore_many_from_bin(bin_ids)
+        self.on_show()
+        if back:
+            notify(self.controller, f"Invoice {back[0]} is back." if len(back) == 1 else f"{len(back)} invoices are back.")
+        if problems:
+            Messagebox.show_info("Not Everything Came Back", "\n\n".join(problems), parent=self.controller)
+
+    def _open_recycle_bin(self):
+        dialog = RecycleBinDialog(self.controller, self.db_manager)
+        run_dialog(dialog)
+        if dialog.changed:
+            self.on_show()
 
     def _act_open_reminders(self):
         """The "Send Reminders" bar: the list of every client who is overdue, to remind one after another."""
@@ -15909,13 +17262,23 @@ class DashboardFrame(QWidget):
         ids = self._selected_ids()
         if not ids:
             return
-        if not Messagebox.okcancel(f"Delete {len(ids)} invoices?",
-                                   f"These {len(ids)} invoices will be deleted for good.\nThis cannot be undone.",
-                                   parent=self.controller):
+        self._bulk_binned = len(ids) <= RECYCLE_KEEP
+        text = (f"These {len(ids)} invoices will be moved to the Recycle Bin, where you can bring them back."
+                if self._bulk_binned else
+                f"These {len(ids)} invoices will be deleted for good.\nThere are too many for the Recycle Bin, which keeps "
+                f"the newest {RECYCLE_KEEP}. This cannot be undone.")
+        if not Messagebox.okcancel(f"Delete {len(ids)} invoices?", text, parent=self.controller):
             return
+        mark = self.db_manager.bin_mark()
+        self._bulk_result = {}
         self._start_bulk_op()
         self._run_bulk_dialog(f"Deleting {len(ids)} invoices", ids,
                               self._bulk_delete_work, self._on_bulk_delete_done)
+        done = int(self._bulk_result.get("success", 0))
+        if done:                    # (the progress window is closed now: the message can be read, and its Undo pressed)
+            plural = "s" if done != 1 else ""
+            self._offer_undo(mark, f"{done} invoice{plural} deleted. {'They are' if done != 1 else 'It is'} in the Recycle Bin.",
+                             f"{done} invoice{plural} deleted for good.")
 
     def _bulk_delete_work(self, ids: List[str], report, is_aborted) -> dict:
         CHUNK = 200
@@ -15927,7 +17290,7 @@ class DashboardFrame(QWidget):
             chunk = ids[i:i + CHUNK]
             done = min(i + len(chunk), total)
             try:
-                self.db_manager.delete_invoices(chunk, chunk_size=CHUNK)
+                self.db_manager.delete_invoices(chunk, chunk_size=CHUNK, to_bin=self._bulk_binned)
                 success += len(chunk)
                 report(done, total, f"Deleting invoices… ({done} of {total})",
                        log_line=f"Deleted {len(chunk)} invoices", success_delta=len(chunk))
@@ -15940,6 +17303,7 @@ class DashboardFrame(QWidget):
         return {"success": success, "failed": failed, "aborted": aborted, "result": None}
 
     def _on_bulk_delete_done(self, result: dict):
+        self._bulk_result = dict(result)
         try:
             self.on_show()       # refresh the list/stats first...
         finally:
@@ -16124,6 +17488,14 @@ class DashboardFrame(QWidget):
             self._remind_action.setEnabled(late)         # only an invoice that is past its due date can be reminded
             self._remind_action.setToolTip("Remind this client about everything of theirs that is overdue" if late
                                            else "This invoice is not overdue, so there is nothing to remind about")
+            row = self._row_index.get(self._selected_id() or "") or {}
+            gone = bool(row.get("is_cancelled"))
+            for action, text in ((self._edit_action, "This invoice was cancelled, so it cannot be changed"),
+                                 (self._pay_action, "This invoice was cancelled, so it cannot take a payment")):
+                action.setEnabled(not gone)
+                action.setToolTip(text if gone else "")
+            self._cancel_action.setVisible(not gone)
+            self._uncancel_action.setVisible(gone)
             self._ctx_single.exec(global_pos)
 
     def _export_csv(self):
@@ -16955,12 +18327,15 @@ class InvoiceFormFrame(QWidget):
     NOUN_TITLE = "Invoice"          # the name as it stands in a title or on a button: "New Invoice", "Save Invoice"
     NUMBER_NAME = "Invoice"         # ... and in front of "Number" in a message: "Invoice Number cannot contain ..."
     TERMS_SET_DUE_DATE = True       # a payment term from the person's list that has a number of days sets the due date
+    SERIES_KIND: Optional[str] = SERIES_INVOICE     # the kind of number series its numbers come from (None: it has none)
+    GST_NUMBER_RULE = True          # a number longer than GST allows is warned about (an invoice, a credit note: not an offer)
 
     def __init__(self, parent, controller):
         super().__init__(parent)
         self.controller  = controller
         self.db_manager  = controller.db_manager
         self.editing_id: Optional[str] = None
+        self._number_suggested = False   # the number in the box is one Vyaprix suggested (not one that was typed)
         self.item_rows:    List[_ItemRow] = []
         self.payment_rows: List[_PaymentRow] = []
         self._catalog_cache: List[Dict] = []
@@ -17108,11 +18483,28 @@ class InvoiceFormFrame(QWidget):
         left, lay = self._card("Invoice Details")
         self._details_title = lay.itemAt(0).widget()
         lay.setSpacing(8)
+        self.series_combo = QComboBox()
+        self.series_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.series_combo.setMinimumContentsLength(10)
+        self.series_combo.setAccessibleName("Number series")
+        self.series_combo.setToolTip("Which of your number series this number comes from. You can add and change series in "
+                                     "Multi Manager.")
+        guard_wheel(self.series_combo)
+        self.series_combo.activated.connect(self._on_series_chosen)
+        self._series_row = self._labeled("Number Series", self.series_combo)
+        self._series_row.setVisible(False)                 # only when there is more than one series to choose from
+        lay.addWidget(self._series_row)
+
         self.invoice_number_entry = QLineEdit()
         self.invoice_number_entry.setPlaceholderText("INV-001")
         advance_on_enter(self.invoice_number_entry)
+        self.invoice_number_entry.textEdited.connect(self._on_number_typed)
+        self.invoice_number_entry.textChanged.connect(self._update_number_hint)
         self._number_row = self._labeled("Invoice Number *", self.invoice_number_entry)
         lay.addWidget(self._number_row)
+        self.number_hint = make_label("", "small", "danger", wrap=True)
+        self.number_hint.setVisible(False)
+        lay.addWidget(self.number_hint)
 
         self.invoice_date_edit = make_date_edit()
         self.invoice_date_edit.dateChanged.connect(self._on_invoice_date_changed)
@@ -17144,9 +18536,9 @@ class InvoiceFormFrame(QWidget):
         advance_on_enter(self.payment_terms_entry)
         self.terms_field = ChoiceField(self.payment_terms_entry, KIND_TERMS, "Payment Terms")
         self.terms_field.chosen.connect(self._on_terms_chosen)
-        terms_row = self._labeled("Payment Terms", self.terms_field)
-        terms_row.label.setBuddy(self.payment_terms_entry)
-        lay.addWidget(terms_row)
+        self._terms_row = self._labeled("Payment Terms", self.terms_field)
+        self._terms_row.label.setBuddy(self.payment_terms_entry)
+        lay.addWidget(self._terms_row)
 
         self.po_entry = QLineEdit()
         self.po_entry.setMaxLength(60)
@@ -17177,6 +18569,7 @@ class InvoiceFormFrame(QWidget):
         lay.addSpacing(4)
         self.no_charge_toggle = ToggleSwitch("Free of charge (complimentary) - nothing to pay")
         self.no_charge_toggle.clicked.connect(self._toggle_no_charge)
+        self.no_charge_toggle.toggled.connect(self._update_number_hint)
         lay.addWidget(self.no_charge_toggle)
         self.show_qr_toggle = ToggleSwitch("Print a UPI QR code for easy payment")
         self.show_qr_toggle.setChecked(True)
@@ -17192,6 +18585,7 @@ class InvoiceFormFrame(QWidget):
         self.gst_toggle = ToggleSwitch("This is a GST Invoice")
         self.gst_toggle.setChecked(True)
         self.gst_toggle.clicked.connect(self._on_gst_toggle)          # toggling GST immediately recalculates the totals
+        self.gst_toggle.toggled.connect(self._update_number_hint)
         lay.addWidget(self.gst_toggle)
 
         self.tax_mode_combo = QComboBox()
@@ -17419,9 +18813,12 @@ class InvoiceFormFrame(QWidget):
             self.due_combo.setCurrentIndex(self.due_combo.findData(_DUE_CUSTOM))
 
     def _on_invoice_date_changed(self, _date=None):
-        """A due date set as "n days after the invoice date" keeps that distance when the invoice date moves."""
+        """A due date set as "n days after the invoice date" keeps that distance when the invoice date moves. A number that
+        was suggested follows the date too (a series that starts again each financial year numbers by the date)."""
         if self._due_days is not None and self._due_on() and not self._loading:
             self._set_due_in(self._due_days)
+        if not self._loading:
+            self._suggest_number()
 
     def _on_due_chosen(self, index: int):
         days = self.due_combo.itemData(index)
@@ -17806,7 +19203,7 @@ class InvoiceFormFrame(QWidget):
         chain: List[QWidget] = [
             self.top_back_btn, self.client_edit, self.client_contact_text, self.client_gstin_entry,
             self.your_name_entry, self.your_contact_text,
-            self.invoice_number_entry, self.invoice_date_edit, self.due_combo, self.due_date_edit,
+            self.series_combo, self.invoice_number_entry, self.invoice_date_edit, self.due_combo, self.due_date_edit,
             self.payment_terms_entry, self.po_entry, self.template_combo, self.watermark_combo,
             self.no_charge_toggle, self.show_qr_toggle, self.reverse_toggle,
             self.gst_toggle, self.tax_mode_combo, self.tax_rate_entry, self.gst_type_combo, self.place_combo,
@@ -18085,7 +19482,56 @@ class InvoiceFormFrame(QWidget):
 
     def _next_number(self) -> str:
         """The number a new document starts with."""
-        return self.db_manager.get_next_invoice_number()
+        return self.db_manager.get_next_invoice_number(self._series_id(), self._form_day())
+
+    # ---- the number: its series, and what GST allows ------------------------------------------------------------ #
+    def _form_day(self) -> "datetime.date":
+        """The date on the form (a series that starts again each financial year numbers by it)."""
+        return date_edit_value(self.invoice_date_edit)
+
+    def _series_id(self) -> Optional[int]:
+        """The series picked in the form, or None when there is nothing to pick (the main series is then used)."""
+        data = self.series_combo.currentData()
+        return int(data) if data is not None and self.series_combo.count() > 1 and not self._series_row.isHidden() else None
+
+    def _refresh_series(self) -> None:
+        """Offers the series of this kind of document when the person has more than one (for a new document only); the one
+        that was picked stays picked."""
+        kind = self.SERIES_KIND
+        series = self.db_manager.get_series(kind) if kind else []
+        chosen = self.series_combo.currentData()
+        self.series_combo.blockSignals(True)
+        self.series_combo.clear()
+        for entry in series:
+            self.series_combo.addItem(str(entry["name"]), int(entry["id"]))
+        self.series_combo.setCurrentIndex(max(0, self.series_combo.findData(chosen)))
+        self.series_combo.blockSignals(False)
+        self._series_row.setVisible(len(series) > 1 and self.editing_id is None)
+
+    def _on_series_chosen(self, _index: int = 0) -> None:
+        """A series was picked: the number box takes the next number of that series."""
+        self._number_suggested = True
+        self._suggest_number()
+
+    def _on_number_typed(self, _text: str = "") -> None:
+        self._number_suggested = False                 # what the person typed is theirs: a new date never replaces it
+
+    def _suggest_number(self) -> None:
+        """Puts the next number of the series into the number box -- only for a new document, and only while the box still
+        holds a number that was suggested."""
+        if self.editing_id is not None or not self._number_suggested or self._loading:
+            return
+        number = self._next_number()
+        if number != self.invoice_number_entry.text():
+            self.invoice_number_entry.setText(number)
+
+    def _update_number_hint(self, *_args) -> None:
+        """A red line under the number when it is longer than GST allows (an invoice or credit note that charges GST)."""
+        text = ""
+        if self.GST_NUMBER_RULE and self.gst_toggle.isChecked() and not self.no_charge_toggle.isChecked():
+            text = number_length_warning(self.invoice_number_entry.text().strip())
+        self.number_hint.setText(text)
+        self.number_hint.setVisible(bool(text))
 
     def _prepare_new(self):
         """A blank new document: the next number, today's date, and the business details, terms and payment terms
@@ -18094,8 +19540,10 @@ class InvoiceFormFrame(QWidget):
         self.editing_id = None
         self.title_lbl.setText(f"New {Noun}")
         self.save_btn.setText(f"💾  Save {Noun}  (Ctrl+S)")
-        self.invoice_number_entry.setText(self._next_number())
+        self._refresh_series()
         set_date_edit_from_db(self.invoice_date_edit, None)
+        self.invoice_number_entry.setText(self._next_number())
+        self._number_suggested = True
         self.payment_terms_entry.setText(CONFIG.get("payment_details", {}).get("payment_terms", ""))
         self.your_name_entry.setText(compose_your_name(CONFIG))
         self.your_contact_text.setPlainText(compose_your_contact(CONFIG))
@@ -18127,6 +19575,8 @@ class InvoiceFormFrame(QWidget):
         self.your_name_entry.clear()
         self.your_contact_text.clear()
         self.invoice_number_entry.clear()
+        self._number_suggested = False
+        self._series_row.setVisible(False)
         set_date_edit_from_db(self.invoice_date_edit, None)
         self.payment_terms_entry.clear()
         self.notes_text.clear()
@@ -18252,11 +19702,11 @@ class InvoiceFormFrame(QWidget):
         your_name = self.your_name_entry.text().strip()
         if not inv_num or not bill_to or not your_name:
             return self._error("Please Check", f"{Noun} Number, Client Name, and Your Name are all required.")
-        if INVALID_FILENAME_CHARS.search(inv_num):
+        if NUMBER_FORBIDDEN_CHARS.search(inv_num):
             return self._error(
                 "Please Check",
-                f'{Noun} Number cannot contain any of:  \\  /  :  * ?  "  <  >  |\n'
-                "(these characters break the PDF file that gets generated from it).",
+                f'{Noun} Number cannot contain any of:  \\  :  * ?  "  <  >  |\n'
+                'Letters, digits, a dash ( - ) and a slash ( / ) are fine.',
             )
         if inv_num != self.editing_id and self._number_in_use(inv_num):
             return self._error(
@@ -18278,6 +19728,12 @@ class InvoiceFormFrame(QWidget):
         inv_date = date_edit_db(self.invoice_date_edit)
 
         no_charge = self.no_charge_toggle.isChecked()
+        if (self.GST_NUMBER_RULE and not no_charge and self.gst_toggle.isChecked() and inv_num != self.editing_id
+                and (long_number := number_length_warning(inv_num))):
+            if not Messagebox.okcancel("Number Is Longer Than GST Allows", long_number + "\n\nSave it anyway?",
+                                       parent=self.controller):
+                self.invoice_number_entry.setFocus()
+                return
         tax_rate  = 0.0
         if not no_charge and self.gst_toggle.isChecked():
             tax_rate = safe_float(self.tax_rate_entry.text())
@@ -18430,6 +19886,8 @@ class QuotationFormFrame(InvoiceFormFrame):
     NOUN_TITLE = "Quotation"
     NUMBER_NAME = "Quotation"
     TERMS_SET_DUE_DATE = False                       # its date is the day the offer ends, not a due date
+    SERIES_KIND = SERIES_QUOTATION
+    GST_NUMBER_RULE = False                          # an offer is not a tax invoice: GST has no limit for its number
 
     def __init__(self, parent, controller):
         super().__init__(parent, controller)
@@ -18476,7 +19934,7 @@ class QuotationFormFrame(InvoiceFormFrame):
 
     # ---- where a quotation comes from and goes to ------------------------------------------------------------- #
     def _next_number(self) -> str:
-        return self.db_manager.get_next_quotation_number()
+        return self.db_manager.get_next_quotation_number(self._series_id(), self._form_day())
 
     def _reset(self):
         super()._reset()
@@ -18563,6 +20021,8 @@ class RecurringFormFrame(InvoiceFormFrame):
     NOUN_TITLE = "Recurring Invoice"
     NUMBER_NAME = "Recurring"
     TERMS_SET_DUE_DATE = False                       # each invoice it makes takes its due date from the terms
+    SERIES_KIND = None                               # its own name (REC-001) is not a document number
+    GST_NUMBER_RULE = False
     SHOWN_DATES = 4                                  # how many of the coming dates are listed under the schedule
     DEFAULT_COUNT = 12                               # "After a number of invoices" starts at a year of months
 
@@ -18920,6 +20380,243 @@ class RecurringFormFrame(InvoiceFormFrame):
         status = self._rec_status or ""
         self._set_badge(status.upper(), RECURRING_TONES.get(status, "secondary"))
         self._refresh_schedule()
+
+
+class CreditNoteFormFrame(InvoiceFormFrame):
+    """The credit note form: the invoice form -- the same customer, items, GST and discount -- for a document that takes back
+    part or all of an invoice. A new one starts as a copy of that invoice: leave the lines that are being credited (change
+    their quantities or prices when only part is) and remove the rest. It has a reason instead of a due date, no payments and no
+    QR code, and it saves into the Credit Notes page's list (see CreditNotesFrame), where it takes its amount off what the
+    customer owes. The invoice itself is never changed. Only what differs from the invoice form is here."""
+
+    NOUN = "credit note"
+    NOUN_TITLE = "Credit Note"
+    NUMBER_NAME = "Credit Note"
+    TERMS_SET_DUE_DATE = False                       # nothing falls due on a credit note
+    SERIES_KIND = SERIES_CREDIT
+    GST_NUMBER_RULE = True                           # a credit note is a tax document too: its number has the same 16-character limit
+
+    def __init__(self, parent, controller):
+        super().__init__(parent, controller)
+        self._against: str = ""                      # the number of the invoice this credit note is for
+        self._room: float = 0.0                      # how much of it can still be credited (this credit note not counted)
+        self._copy_from: Optional[str] = None        # the invoice a new credit note starts as a copy of
+        self._make_it_a_credit_note_form()
+
+    def _make_it_a_credit_note_form(self) -> None:
+        """Gives the invoice form its credit note wording, takes away what a credit note does not have, and adds the invoice
+        it is for, the reason, and how much can still be credited."""
+        back_tip = "Return to the credit notes (Esc). Unsaved changes will ask first."
+        for button in (self.top_back_btn, self.back_btn):
+            button.setText("←  Back to Credit Notes  (Esc)")
+            button.setToolTip(back_tip)
+        self.title_lbl.setText("New Credit Note")
+        self.save_btn.setText("💾  Save Credit Note  (Ctrl+S)")
+        self.save_btn.setToolTip("Save this credit note (Ctrl+S)")
+        self._details_title.setText("Credit Note Details")
+        self._number_row.label.setText("Credit Note Number *")
+        self.invoice_number_entry.setPlaceholderText("CN-001")
+        self._date_row.label.setText("Credit Note Date *")
+        # nothing is due, paid or printed as a QR code on a credit note
+        for widget in (self._due_row, self._due_date_row, self._terms_row, self._watermark_row, self.no_charge_toggle,
+                       self.show_qr_toggle, self._payments_card):
+            widget.setVisible(False)
+        self._look_row.label.setText("Credit Note Look")
+        self.template_combo.setToolTip("The look this credit note is printed in.\n\"Default\" is the look you chose in "
+                                       "Settings > Invoice Design.")
+        self.gst_toggle.setText("GST applies to this credit note")
+        self.tax_mode_combo.setItemText(0, "One rate for the whole credit note")
+        self._print_hint.setText("Choose what is printed on the credit note, under the totals. A box you leave empty prints nothing.")
+        self._print_caption.setText("Print on the credit note")
+        self.print_extras_combo.setToolTip("Print the note, the terms, both, or neither on this credit note. "
+                                           "Whatever you leave out is only hidden, not deleted.")
+        self._notes_hint.setText("Visible only inside Vyaprix — never printed on the credit note PDF.")
+        self.row_grand_total.set(label="Credit Total:")
+
+        # which invoice it is for, why, and how much can still be credited -- under the date
+        card = self._date_row.parentWidget().layout()
+        at = card.indexOf(self._date_row) + 1
+        self._against_value = make_label("", "h3")
+        self._against_value.setAccessibleName("The invoice this credit note is for")
+        self._against_row = self._labeled("Against Invoice", self._against_value)
+        card.insertWidget(at, self._against_row)
+        self.reason_combo = QComboBox()
+        self.reason_combo.setEditable(True)
+        self.reason_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.reason_combo.addItems(list(CREDIT_REASONS))
+        self.reason_combo.setCurrentIndex(-1)
+        self.reason_combo.lineEdit().setPlaceholderText("Why is this credit note made? (optional)")
+        self.reason_combo.lineEdit().setMaxLength(120)
+        self.reason_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.reason_combo.setMinimumContentsLength(12)
+        self.reason_combo.setAccessibleName("Reason for the credit note")
+        self.reason_combo.setToolTip("Printed on the credit note. Pick one of the usual reasons or type your own.")
+        guard_wheel(self.reason_combo)
+        advance_on_enter(self.reason_combo)
+        self.reason_row = self._labeled("Reason", self.reason_combo)
+        card.insertWidget(at + 1, self.reason_row)
+        self.room_note = make_label("", "small", wrap=True)
+        self.room_warning = make_label("", "small", "danger", wrap=True)
+        self.room_warning.setAccessibleName("This credit note is too large")
+        for note in (self.room_note, self.room_warning):
+            note.setVisible(False)
+        card.insertWidget(at + 2, self.room_note)
+        card.insertWidget(at + 3, self.room_warning)
+        self._restore_tab_order()
+
+    def _restore_tab_order(self):
+        super()._restore_tab_order()
+        if not hasattr(self, "reason_combo"):
+            return                                       # (called while the invoice form is still being built)
+        QWidget.setTabOrder(self.invoice_date_edit, self.reason_combo)
+
+    # ---- where a credit note comes from and goes to ---------------------------------------------------------------- #
+    def on_show(self, *args):
+        # (the credit note number to change or None, then the number of the invoice a new credit note is made for)
+        self._copy_from = args[1] if len(args) > 1 and args[1] else None
+        super().on_show(*args[:1])
+
+    def _next_number(self) -> str:
+        return self.db_manager.get_next_credit_note_number(self._series_id(), self._form_day())
+
+    def _reset(self):
+        super()._reset()
+        self._against, self._room = "", 0.0
+        self._against_value.setText("")
+        self.reason_combo.setCurrentIndex(-1)
+        self.reason_combo.setEditText("")
+
+    def _prepare_new(self):
+        super()._prepare_new()
+        self.payment_terms_entry.clear()                 # there is nothing to pay on a credit note
+        self.terms_text.clear()
+        if self._copy_from:
+            self._fill_from_invoice(self._copy_from)
+
+    def _fill_from_invoice(self, number: str) -> None:
+        """A new credit note starts as a copy of the invoice it is for: the customer, the items, the GST and the look are the
+        invoice's. Its own number and today's date stay; the invoice's notes, terms and payment terms do not belong on it."""
+        row = self.db_manager.get_invoice_by_id(number)
+        if row is None:
+            return
+        d = dict(row)
+        own_number = self.invoice_number_entry.text()
+        self._clear_rows()
+        self._fill_from(d)
+        self.invoice_number_entry.setText(own_number)
+        self._number_suggested = True
+        set_date_edit_from_db(self.invoice_date_edit, None)
+        self.no_charge_toggle.setChecked(False)
+        for box in (self.notes_text, self.customer_notes_text, self.terms_text):
+            box.clear()
+        self.payment_terms_entry.clear()
+        self._set_against(number)
+
+    def _set_against(self, number: str, excluding: Optional[str] = None) -> None:
+        """Remembers which invoice this credit note is for, and how much of it can still be credited (not counting the credit
+        note `excluding`, the one being changed)."""
+        self._against = number
+        self._against_value.setText(number)
+        invoice = self.db_manager.get_invoice_by_id(number) if number else None
+        self._room = (max(0.0, float(_round2(invoice["grand_total"])
+                                       - _round2(self.db_manager.get_credited_total(number, excluding))))
+                      if invoice is not None else 0.0)
+
+    def _fetch_document(self, document_id: str) -> Optional[Dict[str, Any]]:
+        credit = self.db_manager.get_credit_note(document_id)
+        if credit is None:
+            return None
+        self._set_against(str(credit.get("invoice_number") or ""), excluding=document_id)
+        return credit_as_invoice(credit)
+
+    def _fill_from(self, d: Dict[str, Any]):
+        super()._fill_from(d)
+        self.reason_combo.setEditText(str(d.get("reason") or ""))
+
+    def _fill_payments(self, invoice_id: str):
+        """A credit note has no payments."""
+
+    def _number_in_use(self, number: str) -> bool:
+        return self.db_manager.get_credit_note(number) is not None
+
+    def _total_now(self) -> float:
+        """What the credit note on screen comes to (the figure the totals box shows)."""
+        is_gst = self.gst_toggle.isChecked()
+        totals = DatabaseManager.calculate_totals(
+            self._filled_items(), safe_float(self.tax_rate_entry.text()) if is_gst else 0.0,
+            safe_float(self.global_discount_entry.text()), self.disc_type_combo.currentText(),
+            tax_mode=TAX_MODE_PER_ITEM if self._per_item_active() else TAX_MODE_OVERALL,
+            gst_type=self.gst_type_combo.currentText(), round_off=self.round_off_toggle.isChecked())
+        return float(totals["grand_total"])
+
+    def _before_store(self, data: Dict[str, Any]) -> bool:
+        """The last checks: there must be an invoice, and the credit note must fit in what is left of it."""
+        if not self._against:
+            self._error("Please Check", "Please choose the invoice this credit note is for.")
+            return False
+        total = self._total_now()
+        if round(total, 2) > round(self._room, 2):
+            self._error("Please Check", f"This credit note comes to {fmt_money(total)}, but only {fmt_money(self._room)} of "
+                                        f"invoice {self._against} can still be credited.\n"
+                                        "Please lower the quantities or the prices, or remove some of the items.")
+            return False
+        data["reason"] = " ".join(self.reason_combo.currentText().split())
+        data["against_invoice"] = self._against
+        return True
+
+    def _store(self, data: Dict[str, Any], is_update: bool, payments: Optional[List[Dict]]) -> Tuple[bool, Optional[str]]:
+        return self.db_manager.save_credit_note(data, is_update, original_id=self.editing_id, against=self._against)
+
+    def _after_saved(self, number: str, is_update: bool) -> None:
+        page = self.controller.frames[CreditNotesFrame]
+        page.show_all()                                  # a search must not hide what was just saved
+        self.controller.show_frame(CreditNotesFrame)
+        page.select_number(number)
+        text = f"Credit note {number} {'updated' if is_update else 'saved'}."
+        invoice = self.db_manager.get_invoice_by_id(self._against)
+        if invoice is not None:
+            text += " " + credit_effect_text(dict(invoice))
+        notify(self.controller, text)
+
+    def _go_back(self):
+        self.controller.show_frame(CreditNotesFrame)
+
+    def _snapshot_extras(self) -> Dict[str, Any]:
+        return {"reason": " ".join(self.reason_combo.currentText().split()), "against": self._against}
+
+    # ---- no due date, no payments ------------------------------------------------------------------------------- #
+    def _due_on(self) -> bool:
+        """There is no due date -- so the hidden date field is never read, saved or compared with the date."""
+        return False
+
+    def _set_due_active(self, active: bool):
+        """The "Due On" row stays hidden."""
+
+    def _show_stored_due(self, invoice_date: Optional[str], due: Optional[str]):
+        self._due_days = None
+
+    # ---- the totals: no payments, no balance, and how much room is left ------------------------------------------- #
+    def _recalc_totals(self, *_):
+        super()._recalc_totals()
+        if self._loading:
+            return
+        self.row_paid.setVisible(False)
+        self.row_balance.setVisible(False)
+        self._set_badge("", "secondary")
+        self._update_room_note()
+
+    def _update_room_note(self) -> None:
+        """Under the reason: how much of the invoice can still be credited -- in red when this credit note is more."""
+        if not self._against:
+            self.room_note.setVisible(False)
+            self.room_warning.setVisible(False)
+            return
+        over = round(self._total_now(), 2) > round(self._room, 2)
+        self.room_note.setText(f"Up to {fmt_money(self._room)} can still be credited on invoice {self._against}.")
+        self.room_warning.setText(f"This is more than the {fmt_money(self._room)} that can still be credited on invoice "
+                                  f"{self._against}. Please lower the quantities or the prices, or remove some items.")
+        self.room_note.setVisible(not over)
+        self.room_warning.setVisible(over)
 
 
 # =============================================================================
@@ -19760,7 +21457,7 @@ class Sidebar(QFrame):
         ("quotes",   "Quotations", "QuotationsFrame", "Offers you send before an invoice, turned into invoices with one click"),
         ("clients",  "Clients",    "ClientsFrame",    "The people and businesses you bill"),
         ("items",    "Items",    "CatalogFrame",   "The things you sell, with their prices"),
-        ("manager",  "Multi Manager", "MultiManagerFrame", "Your own units, GST rates, payment terms, payment methods and saved notes"),
+        ("manager",  "Multi Manager", "MultiManagerFrame", "Your own units, GST rates, payment terms, payment methods, saved notes and number series"),
         ("reports",  "Reports",  "ReportsFrame",   "Your sales and GST for any week, month or year, ready for your accountant"),
     ]
     WIDTH = SIDEBAR_WIDTH
@@ -20062,7 +21759,8 @@ class ShortcutManager:
                    "InvoiceFormFrame": "Invoice form", "QuotationsFrame": "Quotations page",
                    "QuotationFormFrame": "Quotation form", "RecurringFrame": "Recurring Invoices page",
                    "RecurringFormFrame": "Recurring invoice form", "ReportsFrame": "Reports page", "SettingsFrame": "Settings",
-                   "MultiManagerFrame": "Multi Manager page"}
+                   "MultiManagerFrame": "Multi Manager page", "CreditNotesFrame": "Credit Notes page",
+                   "CreditNoteFormFrame": "Credit note form"}
 
     def register_contextual(self, sequences, frame_class: Type, handler: Callable[[], None],
                             description: str, group: str, display: Optional[str] = None,
@@ -20450,8 +22148,9 @@ class InvoiceApp(QMainWindow):
 
         self.frames: Dict[Type, QWidget] = {}
         for FrameClass, done in ((DashboardFrame, 0.45), (ClientsFrame, 0.52), (CatalogFrame, 0.56), (MultiManagerFrame, 0.60),
-                                 (QuotationsFrame, 0.64), (RecurringFrame, 0.69), (ReportsFrame, 0.72), (InvoiceFormFrame, 0.76),
-                                 (QuotationFormFrame, 0.82), (RecurringFormFrame, 0.88)):
+                                 (QuotationsFrame, 0.62), (RecurringFrame, 0.66), (CreditNotesFrame, 0.69), (ReportsFrame, 0.72),
+                                 (InvoiceFormFrame, 0.76), (QuotationFormFrame, 0.80), (RecurringFormFrame, 0.84),
+                                 (CreditNoteFormFrame, 0.88)):
             frame = FrameClass(self.container, self)
             self.frames[FrameClass] = frame
             self.container.addWidget(frame)
@@ -20492,6 +22191,7 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+N", RecurringFrame, self._sc_new_recurring, "New Recurring Invoice", around, display="Ctrl+N")
         sc.register_contextual("Ctrl+N", RecurringFormFrame, self._sc_new_recurring, "New Recurring Invoice", around,
                                show_in_reference=False)
+        sc.register_contextual("Ctrl+N", CreditNotesFrame, self._sc_new_credit_note, "New Credit Note", around, display="Ctrl+N")
         # Also meaningful while already on the invoice form (start another blank one); kept out of the reference card
         # to avoid a confusing near-duplicate line right under "New Invoice (Invoices page)".
         sc.register_contextual("Ctrl+N", InvoiceFormFrame, self._sc_new_invoice,      "New Invoice", around, show_in_reference=False)
@@ -20511,6 +22211,11 @@ class InvoiceApp(QMainWindow):
 
         sc.register_contextual("Ctrl+Shift+R", DashboardFrame, self._sc_open_recurring, "Open the Recurring Invoices Page", around,
                                display="Ctrl+Shift+R")
+        sc.register_contextual("Ctrl+Shift+C", DashboardFrame, self._sc_open_credit_notes, "Open the Credit Notes Page", around,
+                               display="Ctrl+Shift+C")
+        # Ctrl+Z takes back the delete that was just made (the "Undo" on the message); typing in a box keeps its own Ctrl+Z
+        sc.register_contextual("Ctrl+Z", DashboardFrame, self._sc_undo, "Undo the Last Delete", around, display="Ctrl+Z")
+        sc.register_contextual("Ctrl+Z", ClientsFrame, self._sc_undo, "Undo the Last Delete", around, display="Ctrl+Z")
 
         # ---- Contextual: the Reports page -----------------------------------
         sc.register_contextual("Ctrl+P", ReportsFrame, lambda: self.frames[ReportsFrame].view_pdf(), "View or Print the Report", around,
@@ -20524,6 +22229,8 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+F", QuotationsFrame, lambda: self.frames[QuotationsFrame].focus_search(), "Search", around,
                                display="Ctrl+F")
         sc.register_contextual("Ctrl+F", RecurringFrame, lambda: self.frames[RecurringFrame].focus_search(), "Search", around,
+                               display="Ctrl+F")
+        sc.register_contextual("Ctrl+F", CreditNotesFrame, lambda: self.frames[CreditNotesFrame].focus_search(), "Search", around,
                                display="Ctrl+F")
 
         # ---- Contextual: Invoice Form -------------------------------------
@@ -20563,6 +22270,19 @@ class InvoiceApp(QMainWindow):
                                auto_repeat=True)
         sc.register_contextual("F2", rec, self._sc_edit_recurring_item, "Edit the Selected Item", writing, show_in_reference=False)
         sc.register_contextual("Esc", rec, self._sc_back_to_recurring, "Back to the Recurring Invoices Page", writing,
+                               show_in_reference=False)
+        # ... and the credit note form
+        credit = CreditNoteFormFrame
+        sc.register_contextual("Ctrl+S", credit, self._sc_save_credit_note, "Save the Credit Note", writing, show_in_reference=False)
+        sc.register_contextual("Ctrl+Shift+A", credit, self._sc_add_credit_item, "Add an Item", writing, show_in_reference=False)
+        sc.register_contextual(("Ctrl+=", "Ctrl++"), credit, self._sc_add_credit_item, "Add Another Item", writing,
+                               show_in_reference=False, auto_repeat=True)
+        sc.register_contextual("Ctrl+Shift+Del", credit, self._sc_remove_credit_item, "Remove the Selected Item", writing,
+                               show_in_reference=False, auto_repeat=True)
+        sc.register_contextual("Ctrl+-", credit, self._sc_remove_credit_item, "Remove an Item", writing, show_in_reference=False,
+                               auto_repeat=True)
+        sc.register_contextual("F2", credit, self._sc_edit_credit_item, "Edit the Selected Item", writing, show_in_reference=False)
+        sc.register_contextual("Esc", credit, self._sc_back_to_credit_notes, "Back to the Credit Notes Page", writing,
                                show_in_reference=False)
         # Native Qt field traversal / per-widget Enter handling, not a central registration -- documented here anyway
         # so the reference card stays the one complete list of shortcuts.
@@ -20640,6 +22360,33 @@ class InvoiceApp(QMainWindow):
 
     def _sc_back_to_recurring(self):
         self.show_frame(RecurringFrame)
+
+    def _sc_new_credit_note(self):
+        """Ctrl+N on the Credit Notes page: start a credit note (it asks which invoice it is for)."""
+        self.frames[CreditNotesFrame].new_credit_note()
+
+    def _sc_open_credit_notes(self):
+        self.show_frame(CreditNotesFrame)
+
+    def _sc_save_credit_note(self):
+        self.frames[CreditNoteFormFrame].save()
+
+    def _sc_add_credit_item(self):
+        self.frames[CreditNoteFormFrame].add_item()
+
+    def _sc_remove_credit_item(self):
+        self.frames[CreditNoteFormFrame].remove_selected_item()
+
+    def _sc_edit_credit_item(self):
+        self.frames[CreditNoteFormFrame].edit_selected_item()
+
+    def _sc_back_to_credit_notes(self):
+        self.show_frame(CreditNotesFrame)
+
+    def _sc_undo(self):
+        """Ctrl+Z on the Invoices and Clients pages: does what the “Undo” on the message of the last delete does."""
+        if not Toast.run_current_action():
+            notify(self, "There is nothing to undo. Anything you deleted lately is in the Recycle Bin.", "info")
 
     def _sc_new_catalog_item(self):
         self.frames[CatalogFrame].new_catalog_item()
@@ -20744,6 +22491,7 @@ class InvoiceApp(QMainWindow):
             "QuotationFormFrame": QuotationFormFrame,
             "RecurringFrame": RecurringFrame,
             "RecurringFormFrame": RecurringFormFrame,
+            "CreditNotesFrame": CreditNotesFrame,
             "ReportsFrame": ReportsFrame,
         }
         self.show_frame(mapping[name])
@@ -20844,6 +22592,36 @@ class InvoiceApp(QMainWindow):
         except Exception as exc:
             logger.error("Quotation PDF failed (%s): %s", number, exc, exc_info=True)
             q.put({"status": "error", "message": f"The quotation could not be made.\n\n{_friendly_any(exc)}"})
+
+    def open_credit_note_pdf(self, number: str) -> None:
+        """View / Print on the Credit Notes page: makes the credit note's PDF in the background and shows it."""
+        self.show_progress(True, "Preparing the credit note…")
+        threading.Thread(target=self._credit_note_worker, args=(number, self.task_queue), daemon=True).start()
+
+    def _credit_note_worker(self, number: str, q: queue.Queue) -> None:
+        """Background thread: makes the credit note PDF and hands it to the GUI through the queue."""
+        try:
+            path, info = make_credit_note_pdf(self.db_manager, number)
+            q.put({"status": "success", "kind": "credit_note", "path": path, "invoice_data": info})
+        except Exception as exc:
+            logger.error("Credit note PDF failed (%s): %s", number, exc, exc_info=True)
+            q.put({"status": "error", "message": f"The credit note could not be made.\n\n{_friendly_any(exc)}"})
+
+    def start_credit_note(self, invoice_number: Optional[str] = None) -> None:
+        """A new credit note: asks which invoice it is for (unless that is known already -- it was started from an invoice's
+        right-click menu), then opens the credit note form with that invoice's customer and items filled in."""
+        if not invoice_number:
+            picker = InvoicePickerDialog(self, self.db_manager)
+            run_dialog(picker)
+            invoice_number = picker.chosen
+            if not invoice_number:
+                return
+        row = self.db_manager.get_invoice_by_id(invoice_number)
+        problem = credit_blocked_reason(dict(row) if row is not None else None)
+        if problem:
+            Messagebox.show_info("No Credit Note Possible", problem, parent=self)
+            return
+        self.show_frame(CreditNoteFormFrame, None, invoice_number)
 
     def open_sales_report_pdf(self, period: ReportPeriod) -> None:
         """View / Print on the Reports page: makes the PDF of the sales and GST report in the background and shows it."""
@@ -20960,7 +22738,7 @@ class InvoiceApp(QMainWindow):
                 self.show_progress(False)
                 if msg["status"] == "success":
                     PDFViewer(self, msg["path"], invoice_data=msg.get("invoice_data")).show()
-                    if msg.get("kind") not in ("statement", "quotation", "report"):    # these change nothing on the Invoices page
+                    if msg.get("kind") not in ("statement", "quotation", "credit_note", "report"):    # these change nothing on the Invoices page
                         self.frames[DashboardFrame].on_show()
                 else:
                     Messagebox.show_error("Error", msg.get("message", "An unknown error occurred."), parent=self)
@@ -21266,7 +23044,7 @@ def _remove_leftover_temp_files(max_age_seconds: float = 3600.0) -> int:
     Returns how many were removed."""
     now = time.time()
     removed = 0
-    for folder in (DATA_DIR, BACKUPS_DIR, INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, REPORTS_DIR):
+    for folder in (DATA_DIR, BACKUPS_DIR, INVOICES_DIR, BATCH_DIR, STATEMENTS_DIR, QUOTATIONS_DIR, CREDIT_NOTES_DIR, REPORTS_DIR):
         for pattern in ("*.part", "*.tmp"):
             try:
                 candidates = list(folder.glob(pattern))
