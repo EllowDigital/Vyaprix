@@ -874,7 +874,8 @@ def fmt_money(value: Any) -> str:
         amount = 0.0
     if abs(amount) < 0.005:            # would round to 0.00 either way -- never display "-0.00"
         amount = 0.0
-    return f"{CURRENCY_SYMBOL}{amount:,.2f}"
+    sign = "-" if amount < 0 else ""   # a minus sign goes in front of the symbol: -₹500.00 (not ₹-500.00)
+    return f"{sign}{CURRENCY_SYMBOL}{abs(amount):,.2f}"
 
 
 def like_pattern(text: str) -> str:
@@ -4442,6 +4443,7 @@ class DatabaseManager:
                     COALESCE(SUM(CASE WHEN UPPER(status)='PAID'    THEN 1 ELSE 0 END), 0) AS paid,
                     COALESCE(SUM(CASE WHEN UPPER(status)='DUE'     THEN 1 ELSE 0 END), 0) AS due,
                     COALESCE(SUM(CASE WHEN UPPER(status)='PARTIAL' THEN 1 ELSE 0 END), 0) AS partial,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_cancelled, 0)=1 THEN 1 ELSE 0 END), 0) AS cancelled,
                     COALESCE(SUM(CASE WHEN is_complimentary=0 THEN MAX(grand_total - COALESCE(credit_total, 0), 0) ELSE 0 END), 0) AS total_billed,
                     COALESCE(SUM(CASE WHEN is_complimentary=0 THEN total_paid  ELSE 0 END), 0) AS total_paid,
                     COALESCE(SUM(CASE WHEN is_complimentary=0 THEN balance_due ELSE 0 END), 0) AS balance_due
@@ -6721,8 +6723,12 @@ def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, 
             ["SUMMARY"], ["Invoices", t["count"]], ["Sales (taxable value)", money(t["taxable"])], ["CGST", money(t["cgst"])],
             ["SGST", money(t["sgst"])], ["IGST", money(t["igst"])], ["Total GST", money(t["tax"])],
             ["Round off", money(t["round_off"])], ["Total billed", money(t["total"])]]
+    if t["credit_count"]:
+        out.append(["Credit notes (taken off the sales and the GST)", t["credit_count"]])
     if report["free"]:
         out.append(["Free invoices (not counted)", report["free"]])
+    if report.get("cancelled"):
+        out.append(["Cancelled invoices (not counted)", report["cancelled"]])
     out += [[], ["GST BY RATE"], ["GST rate (%)", "Taxable value", "CGST", "SGST", "IGST", "Total GST"]]
     out += [[rate_cell(r["rate"]), *(money(r[f]) for f in (*_REPORT_FIGURES, "tax"))] for r in report["rates"]]
     out += [["Total", *(money(t[f]) for f in (*_REPORT_FIGURES, "tax"))], [],
@@ -6730,11 +6736,14 @@ def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, 
     out += [[r["hsn"] or "Not given", r["unit"], rate_cell(r["rate"]), fmt_qty(r["qty"]), *(money(r[f]) for f in (*_REPORT_FIGURES, "tax"))]
             for r in report["hsn"]]
     out += [["Total", "", "", "", *(money(t[f]) for f in (*_REPORT_FIGURES, "tax"))], [],
-            ["INVOICES"], ["Invoice #", "Date", "Customer", "Customer GSTIN", "Taxable value", "CGST", "SGST", "IGST", "Round off", "Total"]]
+            ["INVOICES AND CREDIT NOTES" if t["credit_count"] else "INVOICES"],
+            ["Invoice #", "Date", "Customer", "Customer GSTIN", "Taxable value", "CGST", "SGST", "IGST", "Round off", "Total",
+             *(["Credit note for invoice"] if t["credit_count"] else [])]]
     out += [[i["number"], i["date"], i["client"], i["gstin"], money(i["taxable"]), money(i["cgst"]), money(i["sgst"]),
-             money(i["igst"]), money(i["round_off"]), money(i["total"])] for i in report["invoices"]]
+             money(i["igst"]), money(i["round_off"]), money(i["total"]), *([i.get("against", "")] if t["credit_count"] else [])]
+            for i in report["invoices"]]
     out.append(["Total", "", "", "", money(t["taxable"]), money(t["cgst"]), money(t["sgst"]), money(t["igst"]),
-                money(t["round_off"]), money(t["total"])])
+                money(t["round_off"]), money(t["total"])] + ([""] if t["credit_count"] else []))
     # "utf-8-sig" puts a small marker at the start of the file so that Excel shows every name and symbol correctly.
     with atomic_write(path, "w", newline="", encoding="utf-8-sig") as fh:
         csv.writer(fh).writerows([csv_row(row) for row in out])
@@ -6909,7 +6918,12 @@ class SalesReportGenerator(PDFGenerator):
     def _invoice_table(self, width: float) -> Table:
         r, totals, amount = self.report, self.report["totals"], self._amount
         day = lambda text: parse_date(text, DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)
-        body = [[safe_markup(i["number"]), day(i["date"]), safe_markup(i["client"]), safe_markup(i["gstin"] or "-"), amount(i["taxable"]),
+        def customer(i: Dict[str, Any]) -> str:
+            text = safe_markup(i["client"])
+            if i.get("kind") == "credit_note":                 # a credit note says which invoice it takes money off
+                text += f"<br/><font size='7' color='{self._GREY}'>Credit note for {safe_markup(i['against'])}</font>"
+            return text
+        body = [[safe_markup(i["number"]), day(i["date"]), customer(i), safe_markup(i["gstin"] or "-"), amount(i["taxable"]),
                  *(amount(i[f], True) for f in ("cgst", "sgst", "igst", "round_off")), amount(i["total"])] for i in r["invoices"]]
         total = ["Total", "", "", "", amount(totals["taxable"]),
                  *(amount(totals[f], True) for f in ("cgst", "sgst", "igst", "round_off")), amount(totals["total"])]
@@ -6923,8 +6937,12 @@ class SalesReportGenerator(PDFGenerator):
         r = self.report
         about = ["Sales is what was billed before GST, after discounts. An invoice with items at different GST rates is "
                  "counted in each rate's row above and once in the list of invoices."]
+        if credits := r["totals"]["credit_count"]:
+            about.append(f"{credits} credit note{'s are' if credits != 1 else ' is'} taken off the sales and the GST (shown with a minus sign).")
         if r["free"]:
             about.append(f"{r['free']} free (complimentary) invoice{'s' if r['free'] != 1 else ''} not counted.")
+        if r.get("cancelled"):
+            about.append(f"{r['cancelled']} cancelled invoice{'s' if r['cancelled'] != 1 else ''} not counted.")
         return [
             self._build_header(width),     Spacer(1, gap(0.45 * cm)),
             self._build_meta(width),       Spacer(1, gap(0.3 * cm)),
@@ -6932,7 +6950,8 @@ class SalesReportGenerator(PDFGenerator):
             Paragraph("GST by Rate", caption), Spacer(1, gap(0.12 * cm)), self._rate_table(width), Spacer(1, gap(0.45 * cm)),
             CondPageBreak(4.0 * cm), Paragraph("HSN / SAC Summary", caption), Spacer(1, gap(0.12 * cm)), self._hsn_table(width),
             Spacer(1, gap(0.45 * cm)),
-            CondPageBreak(4.0 * cm), Paragraph("Invoices", caption), Spacer(1, gap(0.12 * cm)), self._invoice_table(width),
+            CondPageBreak(4.0 * cm), Paragraph("Invoices and Credit Notes" if r["totals"]["credit_count"] else "Invoices", caption),
+            Spacer(1, gap(0.12 * cm)), self._invoice_table(width),
             Spacer(1, gap(0.3 * cm)), Paragraph(" ".join(about), note),
         ]
 
@@ -15700,7 +15719,7 @@ class ReportsFrame(QWidget):
     #: (key, button text, what the button shows when the mouse rests on it)
     TABS = (("rates", "By GST Rate", "What was charged at each GST rate"),
             ("hsn", "By HSN / SAC", "The same figures for every HSN / SAC code, with the quantity sold"),
-            ("invoices", "Invoices", "Every invoice in this report, one by one. Double-click an invoice to open it."))
+            ("invoices", "Invoices", "Every invoice and credit note in this report, one by one. Double-click one to open it."))
     #: the columns of each list: (heading, alignment)
     COLUMNS = {
         "rates": [("GST Rate", _L), ("Taxable Value", _R), ("CGST", _R), ("SGST", _R), ("IGST", _R), ("Total GST", _R)],
@@ -16139,16 +16158,25 @@ class ReportsFrame(QWidget):
                   money(r["sgst"], True), money(r["igst"], True), money(r["tax"], True)] for r in report["hsn"]]
         self._fill("hsn", codes, ["Total", "", "", "", money(t["taxable"]), money(t["cgst"], True), money(t["sgst"], True),
                                   money(t["igst"], True), money(t["tax"], True)])
-        invoices = [[i["number"], parse_date(i["date"], DB_DATE_FORMAT, DISPLAY_DATE_FORMAT), i["client"] or "-", money(i["taxable"]),
-                     money(i["cgst"], True), money(i["sgst"], True), money(i["igst"], True), money(i["total"])]
+        credit_of = lambda i: f"  ·  credit note for {i['against']}" if i.get("kind") == "credit_note" else ""
+        invoices = [[i["number"], parse_date(i["date"], DB_DATE_FORMAT, DISPLAY_DATE_FORMAT), (i["client"] or "-") + credit_of(i),
+                     money(i["taxable"]), money(i["cgst"], True), money(i["sgst"], True), money(i["igst"], True), money(i["total"])]
                     for i in report["invoices"]]
         self._fill("invoices", invoices, ["Total", "", "", money(t["taxable"]), money(t["cgst"], True), money(t["sgst"], True),
                                           money(t["igst"], True), money(t["total"])])
         table = self._tables["invoices"]
         for row, invoice in enumerate(report["invoices"]):                 # what a row opens, and who the customer is
             table.item(row, 0).setData(Qt.ItemDataRole.UserRole, invoice["number"])
+            is_credit = invoice.get("kind") == "credit_note"
+            if is_credit:                                                  # a credit note opens its own page, not an invoice
+                table.item(row, 0).setData(Qt.ItemDataRole.UserRole + 1, "credit_note")
+            tip = [invoice["client"]] if (invoice["gstin"] or is_credit) else []
+            if is_credit:
+                tip.append(f"Credit note for invoice {invoice['against']}: its amounts are taken off the sales and the GST.")
             if invoice["gstin"]:
-                table.item(row, 2).setToolTip(f"{invoice['client']}\nGSTIN: {invoice['gstin']}")
+                tip.append(f"GSTIN: {invoice['gstin']}")
+            if tip:
+                table.item(row, 2).setToolTip("\n".join(tip))
 
         if failed:
             message = "The report could not be made. Please try again."
@@ -16160,8 +16188,13 @@ class ReportsFrame(QWidget):
             message = f"There are no invoices dated {phrase}.\nUse the arrows to look at another {noun}."
         for empty in self._empty.values():
             empty.show_message(message)
-        note = "Sales is what you billed before GST, after discounts. Free invoices are not counted"
-        self.note_lbl.setText(note + (f" ({report['free']} {short})." if report["free"] else "."))
+        parts = ["Sales is what you billed before GST, after discounts."]
+        if credits := int(t.get("credit_count", 0)):
+            parts.append(f"{credits} credit note{'s are' if credits != 1 else ' is'} taken off, shown with a minus sign.")
+        parts.append("Free invoices are not counted" + (f" ({report['free']} {short})." if report["free"] else "."))
+        if gone := int(report.get("cancelled", 0)):
+            parts.append(f"{gone} cancelled invoice{'s are' if gone != 1 else ' is'} not counted either.")
+        self.note_lbl.setText(" ".join(parts))
 
     def _fill(self, key: str, rows: List[List[str]], total: List[str]) -> None:
         """Puts the rows in one list, with a bold Total line at the bottom (the list stays empty when there is nothing)."""
@@ -16186,7 +16219,10 @@ class ReportsFrame(QWidget):
         item = self._tables["invoices"].item(row, 0)
         number = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
         if number:
-            self.controller.show_frame(InvoiceFormFrame, number)
+            if item.data(Qt.ItemDataRole.UserRole + 1) == "credit_note":
+                self.controller.show_frame(CreditNoteFormFrame, number)
+            else:
+                self.controller.show_frame(InvoiceFormFrame, number)
 
     # ------------------------------------------------------------------ #
     #  The two ways out: a PDF to print, a spreadsheet to give away
@@ -17093,7 +17129,9 @@ class DashboardFrame(QWidget):
         self.s_due.note_label.setText(f"{fmt_money(late['amount'])} is overdue" if late["count"] else "Nothing is overdue")
         self._update_reminder_bar(late)
         unpaid = int(s.get("due", 0)) + int(s.get("partial", 0))
-        self.s_count.note_label.setText(f"{int(s.get('paid', 0))} paid  ·  {unpaid} unpaid" if s["total"] else "None yet")
+        gone = int(s.get("cancelled", 0))                    # cancelled invoices are listed in the count but are neither paid nor unpaid
+        self.s_count.note_label.setText((f"{int(s.get('paid', 0))} paid  ·  {unpaid} unpaid" + (f"  ·  {gone} cancelled" if gone else ""))
+                                        if s["total"] else "None yet")
         self._filter_btns["Overdue"].setText(f"Overdue ({late['count']})" if late["count"] else "Overdue")
         self._update_filter_density()
 
