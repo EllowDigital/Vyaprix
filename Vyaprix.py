@@ -10392,6 +10392,7 @@ class CancelInvoiceDialog(_EditDialog):
         guard_wheel(self.reason_combo)
         self._add_field("Reason (optional)", self.reason_combo)
         self._add_buttons("🚫  Cancel Invoice", self._confirm)
+        set_role(self.save_btn, "danger")                 # a step that changes the figures: red, not the usual green
         self.cancel_btn.setText("Keep the Invoice")
         self.reason_combo.setFocus()
 
@@ -13744,6 +13745,10 @@ class ClientsFrame(_ManagerFrame):
         row = self._actions_row
         row.insertWidget(row.indexOf(self.edit_btn), self.statement_btn)
         row.insertSpacing(row.indexOf(self.edit_btn), 8)
+        self.bin_btn = make_button("🗑  Recycle Bin", "secondary-outline", self._open_recycle_bin,
+                                   tooltip="Clients and invoices you deleted wait here, so you can bring them back")
+        row.insertWidget(row.indexOf(self.statement_btn), self.bin_btn)
+        row.insertSpacing(row.indexOf(self.statement_btn), 8)
         self._ctx.clear()
         self._ctx.addAction("✏️  Edit", self._edit_selected)
         self._statement_action = self._ctx.addAction("📄  Customer Statement", self._open_statement)
@@ -13774,11 +13779,37 @@ class ClientsFrame(_ManagerFrame):
         run_dialog(ClientDialog(self.controller, self.db_manager, client, self._populate))
 
     def _delete_ids(self, ids):
+        mark = self.db_manager.bin_mark()
         self.db_manager.delete_clients(ids)
+        bin_ids = self.db_manager.bin_since(mark)
+        many = len(ids) != 1
+        if bin_ids:
+            notify(self.controller, f"{len(ids)} clients deleted. They are in the Recycle Bin." if many
+                   else "Client deleted. It is in the Recycle Bin.",
+                   action=("Undo", lambda ids=bin_ids: self._undo_delete(ids)))
+        else:
+            notify(self.controller, f"{len(ids)} clients deleted." if many else "Client deleted.")
+
+    def _undo_delete(self, bin_ids: List[int]) -> None:
+        back, problems = self.db_manager.restore_many_from_bin(bin_ids)
+        self._populate()
+        if back:
+            notify(self.controller, f"Client {back[0]} is back." if len(back) == 1 else f"{len(back)} clients are back.")
+        if problems:
+            Messagebox.show_info("Not Everything Came Back", "\n\n".join(problems), parent=self.controller)
+
+    def _open_recycle_bin(self):
+        dialog = RecycleBinDialog(self.controller, self.db_manager)
+        run_dialog(dialog)
+        if dialog.changed:
+            self._populate()
 
     def _delete_prompt(self, n):
-        msg = (f"Delete these {n} clients?" if n > 1 else "Delete this client?") + \
-            "\nInvoices you have already made are not affected."
+        if n > 1:
+            msg = f"Delete these {n} clients?\nThey move to the Recycle Bin, where you can bring them back."
+        else:
+            msg = "Delete this client?\nThe client moves to the Recycle Bin, where you can bring them back."
+        msg += " Invoices you have already made are not affected."
         return ("Delete Clients" if n > 1 else "Delete Client"), msg
 
     def new_client(self):
@@ -16321,6 +16352,7 @@ class InvoicePickerDialog(QDialog):
 
 class DashboardFrame(QWidget):
     STATUS_FILTERS = ["All", "Due", "Overdue", "Partial", "Paid", "Overpaid", "Complimentary", "Cancelled"]
+    RARE_FILTERS = ("Overpaid", "Complimentary", "Cancelled")   # tucked under "More" when the row is too narrow
     #: what each filter button shows when the mouse rests on it
     FILTER_TIPS = {
         "All": "Show every invoice",
@@ -16397,7 +16429,7 @@ class DashboardFrame(QWidget):
         left.addWidget(make_elided_label("All your invoices in one place. Double-click an invoice to open it.", "muted"))
         row.addLayout(left, 1)
 
-        refresh_btn = make_button("🔄  Refresh", "secondary-outline", self._act_refresh,
+        self.refresh_btn = refresh_btn = make_button("🔄  Refresh", "secondary-outline", self._act_refresh,
                                   tooltip="Show the latest invoices and totals (Ctrl+R)", min_height=38)
         self.export_csv_btn = make_button("📊  Save as Spreadsheet", "info-outline", self._export_csv,
                                           tooltip="Save all your invoices in a spreadsheet file that opens in Excel", min_height=38)
@@ -16421,6 +16453,8 @@ class DashboardFrame(QWidget):
         row.addWidget(self.export_csv_btn)
         row.addSpacing(8)
         row.addWidget(new_inv_btn)
+        refresh_btn.setAccessibleName("Refresh")
+        self.export_csv_btn.setAccessibleName("Save as Spreadsheet")
         outer.addLayout(row)
         outer.addSpacing(18)
 
@@ -16490,6 +16524,53 @@ class DashboardFrame(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_card_density()
+        self._update_header_density()
+        self._update_filter_density()
+
+    def _update_header_density(self):
+        """In a narrow window the two longest header buttons say less (the picture and a shorter name), so that all five
+        buttons still fit beside the title."""
+        narrow = self.width() < 920
+        if narrow != getattr(self, "_header_narrow", None):
+            self._header_narrow = narrow
+            self.refresh_btn.setText("🔄" if narrow else "🔄  Refresh")
+            self.export_csv_btn.setText("📊  Spreadsheet" if narrow else "📊  Save as Spreadsheet")
+
+    @staticmethod
+    def _filter_label(status: str) -> str:
+        return "All" if status == "All" else STATUS_DISPLAY_LABELS.get(status, status).title()
+
+    def _update_filter_density(self):
+        """Where the status buttons do not all fit in their row, the rarely used ones (RARE_FILTERS) move under one
+        \"More\" button, so that nothing is cut off and the search box keeps its room."""
+        more = getattr(self, "more_filter_btn", None)
+        if more is None:
+            return
+        chips = sum(self._filter_btns[s].sizeHint().width() + 2 for s in self.STATUS_FILTERS)
+        need = chips + 2 * len(self.STATUS_FILTERS) + self._filter_fixed + 16     # + the gaps, the rest of the row, a little slack
+        collapse = need > self.width() - 48
+        if collapse != getattr(self, "_filters_tucked", None):
+            self._filters_tucked = collapse
+            for status in self.RARE_FILTERS:
+                self._filter_btns[status].setVisible(not collapse)
+            more.setVisible(collapse)
+
+    def _sync_more_button(self):
+        """The More button names the tucked-away status that is chosen (and looks chosen), if one is."""
+        chosen = self._status_filter if self._status_filter in self.RARE_FILTERS else ""
+        self.more_filter_btn.setText(f"{self._filter_label(chosen)}  ▾" if chosen else "More  ▾")
+        set_role(self.more_filter_btn, "primary" if chosen else "secondary-outline")
+
+    def _show_more_filters(self):
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        for status in self.RARE_FILTERS:
+            action = menu.addAction(self._filter_label(status))
+            action.setCheckable(True)
+            action.setChecked(self._status_filter == status)
+            action.setToolTip(self.FILTER_TIPS.get(status, ""))
+            action.triggered.connect(lambda _=False, s=status: self._set_filter(s))
+        menu.exec(self.more_filter_btn.mapToGlobal(QPoint(0, self.more_filter_btn.height())))
 
     def _update_card_density(self):
         """Step the big stat figures down one font size when four cards no longer have room for a
@@ -16501,18 +16582,25 @@ class DashboardFrame(QWidget):
 
     def _filter_bar(self, outer: QVBoxLayout):
         row = QHBoxLayout()
-        row.addWidget(make_label("Show:", "small"))
+        show_lbl = make_label("Show:", "small")
+        row.addWidget(show_lbl)
         row.addSpacing(6)
         for status in self.STATUS_FILTERS:
-            label = "All" if status == "All" else STATUS_DISPLAY_LABELS.get(status, status).title()
+            label = self._filter_label(status)
             btn = make_button(label, "primary" if status == "All" else "secondary-outline",
                               lambda _=False, s=status: self._set_filter(s), tooltip=self.FILTER_TIPS.get(status, ""))
             self._filter_btns[status] = btn
             row.addWidget(btn)
             row.addSpacing(2)
+        self.more_filter_btn = make_button("More  ▾", "secondary-outline", self._show_more_filters,
+                                           tooltip="More ways to filter: paid too much, free of charge, cancelled")
+        self.more_filter_btn.setAccessibleName("More status filters")
+        self.more_filter_btn.setVisible(False)
+        row.addWidget(self.more_filter_btn)
         row.addStretch(1)
 
-        row.addWidget(QLabel("🔍"))
+        search_icon = QLabel("🔍")
+        row.addWidget(search_icon)
         self.search_entry = QLineEdit()
         # Flexible: 96-260 px, so the bar still fits when the window is at its minimum width.
         self.search_entry.setMinimumWidth(96)
@@ -16530,6 +16618,8 @@ class DashboardFrame(QWidget):
         clear_btn.setFixedWidth(36)
         set_flag(clear_btn, "glyph", True)
         row.addWidget(clear_btn)
+        # what the row needs besides the status buttons (see _update_filter_density)
+        self._filter_fixed = show_lbl.sizeHint().width() + 6 + search_icon.sizeHint().width() + 96 + 4 + 36
         outer.addLayout(row)
         outer.addSpacing(8)
 
@@ -16544,6 +16634,7 @@ class DashboardFrame(QWidget):
         self._scroll_top_pending = True
         for s, btn in self._filter_btns.items():
             set_role(btn, "primary" if s == status else "secondary-outline")
+        self._sync_more_button()
         self._populate()
 
     def _table(self, outer: QVBoxLayout):
@@ -16663,9 +16754,8 @@ class DashboardFrame(QWidget):
     def _pagination_bar(self, outer: QVBoxLayout):
         outer.addSpacing(8)
         row = QHBoxLayout()
-        self.page_info_lbl = make_label("", "small")
-        row.addWidget(self.page_info_lbl)
-        row.addStretch()
+        self.page_info_lbl = make_elided_label("", "small")      # gives way (ends in …) rather than push the buttons
+        row.addWidget(self.page_info_lbl, 1)
 
         self.bin_btn = make_button("🗑  Recycle Bin", "secondary-outline", self._open_recycle_bin,
                                    tooltip="Invoices and clients you deleted wait here, so you can bring them back")
@@ -17005,6 +17095,7 @@ class DashboardFrame(QWidget):
         unpaid = int(s.get("due", 0)) + int(s.get("partial", 0))
         self.s_count.note_label.setText(f"{int(s.get('paid', 0))} paid  ·  {unpaid} unpaid" if s["total"] else "None yet")
         self._filter_btns["Overdue"].setText(f"Overdue ({late['count']})" if late["count"] else "Overdue")
+        self._update_filter_density()
 
     # ------------------------------------------------------------------ #
     #  Single-invoice actions
