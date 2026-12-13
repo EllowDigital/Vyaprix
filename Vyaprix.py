@@ -130,9 +130,9 @@ else:
 # with this program, not in this file: when a new build is handed over, change the three values below and add the
 # build to that file.
 APP_NAME: str          = "Vyaprix"
-APP_VERSION: str       = "v2.6"
-APP_BUILD_VERSION: str = "2.6.146"
-APP_RELEASE_DATE: str  = "7 December 2026"
+APP_VERSION: str       = "v2.7"
+APP_BUILD_VERSION: str = "2.7.162"
+APP_RELEASE_DATE: str  = "13 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -11670,9 +11670,10 @@ class HelpDialog(QDialog):
         ("Make invoices fit the way you work with Multi Manager",
          "Open Multi Manager in the menu to keep your own lists: the units you sell in (such as Bundle or Plate), the GST "
          "rates you use, ready-made payment terms (give a term a number of days and the due date fills in by itself), the "
-         "ways your customers pay you, and notes and terms and conditions that you use again and again. Add, change, "
-         "reorder or remove anything. Whatever you keep there is offered in the lists of the invoice form, the items and "
-         "the payments. Invoices you have already made never change.",
+         "ways your customers pay you, and notes and terms and conditions that you use again and again. Number series "
+         "sets how the numbers of your invoices, quotations and credit notes look (for example INV/26-27/0001) and can "
+         "start again every financial year. Add, change, reorder or remove anything. Whatever you keep there is offered "
+         "in the lists of the invoice form, the items and the payments. Invoices you have already made never change.",
          "Open Multi Manager", "manager"),
         ("Write down a payment",
          "Select the invoice in your Invoices list and press Record Payment. Fill in the date, the amount and how you "
@@ -18465,6 +18466,7 @@ class InvoiceFormFrame(QWidget):
         self.db_manager  = controller.db_manager
         self.editing_id: Optional[str] = None
         self._number_suggested = False   # the number in the box is one Vyaprix suggested (not one that was typed)
+        self._suggested_text = ""        # ... and the number the form put there itself (anything else in the box is the person's)
         self.item_rows:    List[_ItemRow] = []
         self.payment_rows: List[_PaymentRow] = []
         self._catalog_cache: List[Dict] = []
@@ -19638,8 +19640,9 @@ class InvoiceFormFrame(QWidget):
         self._series_row.setVisible(len(series) > 1 and self.editing_id is None)
 
     def _on_series_chosen(self, _index: int = 0) -> None:
-        """A series was picked: the number box takes the next number of that series."""
+        """A series was picked: the number box takes the next number of that series (the person asked for it)."""
         self._number_suggested = True
+        self._suggested_text = self.invoice_number_entry.text()
         self._suggest_number()
 
     def _on_number_typed(self, _text: str = "") -> None:
@@ -19650,8 +19653,12 @@ class InvoiceFormFrame(QWidget):
         holds a number that was suggested."""
         if self.editing_id is not None or not self._number_suggested or self._loading:
             return
+        if self.invoice_number_entry.text() != self._suggested_text:
+            self._number_suggested = False             # another number was put there (typed, pasted or set): it is theirs
+            return
         number = self._next_number()
         if number != self.invoice_number_entry.text():
+            self._suggested_text = number
             self.invoice_number_entry.setText(number)
 
     def _update_number_hint(self, *_args) -> None:
@@ -19671,7 +19678,8 @@ class InvoiceFormFrame(QWidget):
         self.save_btn.setText(f"💾  Save {Noun}  (Ctrl+S)")
         self._refresh_series()
         set_date_edit_from_db(self.invoice_date_edit, None)
-        self.invoice_number_entry.setText(self._next_number())
+        self._suggested_text = self._next_number()
+        self.invoice_number_entry.setText(self._suggested_text)
         self._number_suggested = True
         self.payment_terms_entry.setText(CONFIG.get("payment_details", {}).get("payment_terms", ""))
         self.your_name_entry.setText(compose_your_name(CONFIG))
