@@ -1,14 +1,15 @@
 ====================================================================================================
 VYAPRIX - CHANGELOG
 ====================================================================================================
-  Latest version : v2.6
-  Latest build   : 2.6.146
-  Released on    : 7 December 2026
+  Latest version : v2.7
+  Latest build   : 2.7.162
+  Released on    : 13 December 2026
 
-  A build number such as 2.6.146 is the version (v2.6) plus a running count of every change made
+  A build number such as 2.7.162 is the version (v2.7) plus a running count of every change made
   since v1.5 (build 1.5.2). Each change adds one; the count never goes back. Newest first.
 
 VERSIONS AT A GLANCE
+  v2.7 13 December 2026 2.7.162  16 changes   Number series, credit notes, cancel, Recycle Bin
   v2.6 7 December 2026  2.6.146  12 changes   Multi Manager: your own lists
   v2.5 5 December 2026  2.5.134  52 changes   Reminders, statements, quotations, recurring, reports
   v2.4 23 November 2026 2.4.82   46 changes   Friendlier: payments, settings, plain words
@@ -17,6 +18,25 @@ VERSIONS AT A GLANCE
   v2.1 9 November 2026  2.1.21   14 changes   Quantity, unit, rate, GST, HSN / SAC
   v2.0 6 November 2026  2.0.7     7 changes   The whole app rebuilt
   v1.5 22 October 2026  1.5.2                 Starting point of this record (Tkinter build)
+----------------------------------------------------------------------------------------------------
+v2.7 | 13 December 2026 | newest build 2.7.162 | 16 changes
+Stage A: number series, credit notes, cancelling an invoice, the Recycle Bin
+  2.7.162  Minus amounts show the sign first (-Rs. 500.00); Help covers credit notes and series.
+  2.7.161  Data format 3: older data upgrades by itself after a safety copy; old Vyaprix refuses it.
+  2.7.160  Invoice spreadsheet export adds four last columns (cancelled, reason, date, credited).
+  2.7.159  Reports (page, CSV and PDF) say how many credit notes and cancelled invoices they used.
+  2.7.158  Invoices page: Credit Notes and Recycle Bin buttons, Cancelled filter, right-click menu.
+  2.7.157  Recycle Bin for deleted invoices (with payments) and clients; Undo or Ctrl+Z at once.
+  2.7.156  Cancel Invoice with a reason: keeps its number and a CANCELLED stamp, not counted.
+  2.7.155  Statements and the sales and GST report take credit notes off, with a minus sign.
+  2.7.154  A credit note cannot take off more than the invoice has left; the invoice owes less.
+  2.7.153  Credit Notes page and form (a copy of the invoice to change) with its own PDF.
+  2.7.152  Credit notes: a return or correction is a new document; the invoice is not edited.
+  2.7.151  A slash is allowed in numbers; the file names of PDFs and copies stay safe.
+  2.7.150  GST limit: a number of more than 16 characters gives a plain warning, never a refusal.
+  2.7.149  Separate series for invoices, quotations and credit notes; pick one on a new document.
+  2.7.148  Financial year in numbers (INV/26-27/0001), starting again every 1 April if you wish.
+  2.7.147  Number series in Multi Manager: letters in front, digits, start number, dash or slash.
 ----------------------------------------------------------------------------------------------------
 v2.6 | 7 December 2026 | newest build 2.6.146 | 12 changes
 Multi Manager: your own units, GST rates, payment terms, payment methods and saved texts
@@ -197,7 +217,7 @@ Rebuilt for a sharper, faster app
 FOR THE DEVELOPER   (not needed by users; delete this part before publishing the file online)
 ====================================================================================================
 Recording the next build
-  - Next build: 2.6.147. A new version (v2.7) would start at 2.7.147: the last part only counts up.
+  - Next build: 2.7.163. A new version (v2.8) would start at 2.8.163: the last part only counts up.
   - Change APP_VERSION, APP_BUILD_VERSION and APP_RELEASE_DATE in section 1 of Vyaprix.py, add one
     short line per change here (newest first, about 90 characters, plain words), update the top
     lines and the table. Keep this file compact.
@@ -206,48 +226,70 @@ Recording the next build
   - v1.5 / build 1.5.2 was the Tkinter build of 22 October 2026. For v2.0 to v2.3 only one date per
     version is known: the day its newest build was handed over.
 
-Inside build 2.6.146 (builds 2.6.135 to 2.6.146)
-  - One file, no new package, nothing removed. The upgrade changes no invoice, quotation, client,
-    item, payment or setting.
-  - Data format 2: table list_entries (id, kind, name, extra, position, standard_name; unique on
-    kind + name, capitals ignored) is created and filled by _seed_lists inside the single _init_db
-    transaction together with PRAGMA user_version = 2, after a copy
-    Vyaprix-before-upgrade-<time>.db. A newer format is refused (DatabaseTooNewError);
-    validate_import_database accepts 2 and older, so a 2.5.134 backup restores.
-  - MANAGED (ManagedLists) is an in-memory copy refreshed after every change (refresh_lists).
-    unit_choices(), gst_rate_choices(), payment_term_choices(), payment_mode_names(),
-    payment_reference_spec(), saved_texts() and due_days_from_terms() never touch the database while
-    painting and fall back to the built-in presets (UNIT_PRESETS, GST_RATE_PRESETS,
-    STANDARD_PAYMENT_TERMS, PAYMENT_MODES).
-  - Writes (add, update, delete, move, sort, restore_standard, add_used list entries) are one
-    transaction each and return plain-words sentences. Renaming a unit renames it in the catalog
-    (unit, other_units) only.
-  - Screens: MultiManagerFrame, ManagedListPanel, ListEntryDialog, ManagedListDialog, manage_list();
-    ListMenu, ChoiceField and SavedTextMenu in the forms; TERMS_SET_DUE_DATE (True on the invoice
-    form only). Menus made for each use are freed with WA_DeleteOnClose (a leak the long run found
-    and this build fixes).
-  - Menu: InvoiceApp.TIGHT_BELOW = 582 and Sidebar.set_density(narrow, short, tight); menu heights
-    788 / 628 / 574 / 534 px fit the smallest window (540 px high).
+Version 2.7 is handed over in stages
+  - Stage A is this file (builds 2.7.147 to 2.7.162): number series, credit notes, cancel invoice,
+    Recycle Bin.
+  - Still to come in v2.7, none of it in this file: B exact-amount UPI QR, TDS received, advances
+    and instalments, event date and venue; C accountant pack (GSTR-1-style export, purchases, input
+    GST, tax payable); D customer defaults, custom invoice fields, A5 and 80 mm sizes, Bill of
+    Supply, Excel import; E dashboard charts and a What's New link. Regional-language invoices are
+    likely to be declined: reportlab does not shape complex scripts such as Devanagari (to be
+    checked before saying so for good).
+
+Inside build 2.7.162 (builds 2.7.147 to 2.7.162)
+  - One file, no new package, nothing removed. The upgrade adds only: it changes no invoice,
+    quotation, client, item, payment or setting.
+  - Data format 3 (PRAGMA user_version = 3), set inside the single _init_db transaction after a copy
+    Vyaprix-before-upgrade-<time>.db: new tables number_series, credit_notes and recycle_bin; new
+    invoice columns is_cancelled, cancel_reason, cancelled_on and credit_total, added after
+    reminder_count so that the spreadsheet export keeps every earlier column where it was. A newer
+    format is refused (DatabaseTooNewError); validate_import_database accepts 3 and older, so
+    2.4.82, 2.5.134 and 2.6.146 files and backups open and restore.
+  - Numbers: each kind (invoice, quotation, credit note) has one or more series (letters, separator,
+    financial year, digits, start number). There is no stored counter: the next number is read from
+    the numbers in use (series_matcher), so a deleted invoice, a restored backup or a number typed
+    by hand cannot make it drift. A number in the box that the form did not put there (typed, pasted
+    or set by code) is never replaced when the date or series changes (_suggested_text). Letters,
+    digits, - and / are allowed (GST); more than 16 characters is warned about, never refused.
+  - Credit notes: table credit_notes; balance_due = grand_total - credit_total - total_paid; the
+    status is Credited when nothing is left and Overpaid when more was paid than the net. Refused
+    when they would come to more than the invoice, or the invoice is cancelled or free. Statements
+    read them as ledger lines; get_sales_report returns them as negative lines (kind credit_note)
+    and counts them apart, and the GST figures follow.
+  - Cancel: invoices.is_cancelled; grand_total, total_paid, balance_due and credit_total are zero
+    and the status is Cancelled, so every sum, the overdue list and the reminders skip it; refused
+    while payments or credit notes exist; restore_cancelled_invoice puts the figures back.
+  - Recycle Bin: recycle_bin keeps the deleted rows as data (an invoice with its payments and credit
+    notes, a client); the newest 500 are kept (RECYCLE_KEEP) and a clear-out of more than 500
+    invoices is deleted for good. Undo and Ctrl+Z use bin_mark and bin_since.
+  - Screens: CreditNotesFrame, CreditNoteFormFrame (a subclass of the invoice form),
+    CancelInvoiceDialog, RecycleBinDialog, NumberSeriesPanel and SeriesDialog (Multi Manager section
+    7). Both new frames are made at start-up: opening took about 30 ms longer on the test machine.
+  - Found by the full script and fixed before this hand-over: a number set in the recurring form's
+    box was replaced by the next automatic number when the date changed. A slash is now allowed in
+    numbers, so the old check that REC/9 is refused now uses REC:9.
 
 Packages (tested at exactly these versions; pin them, ideally with hashes)
   - Python 3.15.0b4, a beta (PEP 810 lazy import: older Pythons cannot read the program; test again
     on the final 3.15 before packaging), PySide6-Essentials and PySide6-Addons 6.12.0, shiboken6
     6.12.0, reportlab 5.1.0, pypdf 7.1.1, python-barcode 0.16.1, pillow 13.0.0, charset-normalizer
-    3.5.2.
+    3.5.2. No package changed since build 2.6.146.
   - Known vulnerabilities: pip-audit could not be installed here, so PyPI's own vulnerability data
-    (the source pip-audit reads by default) was read for these exact versions on 7 December 2026:
+    (the source pip-audit reads by default) was read for these exact versions on 13 December 2026:
     none listed for any of them. New advisories appear all the time: run pip-audit before every
     release.
 
 Data location - decide before the Microsoft Store
   - All data is in one shared folder, C:\Users\Public\EllowDigital\Vyaprix (PUBLIC variable):
     Vyaprix.db, config.json (+ .bak) and the folders invoices, quotations, statements, reports,
-    logs, backups, damaged, assets and fonts. This build moves nothing. The Multi Manager lists are
-    rows of Vyaprix.db, so backups carry them and everyone using the folder shares them.
+    logs, backups, damaged, assets and fonts. This build moves nothing. The Multi Manager lists,
+    number series, credit notes and the Recycle Bin are rows of Vyaprix.db, so backups carry them
+    and everyone using the folder shares them.
   - Privacy: the Public folder is readable by every Windows account on the computer (check with
     icacls) and stays after an uninstall (test it). Nothing is encrypted; Store policy 10.5.4 asks
     for modern cryptography for stored personal information, and BitLocker does not separate
-    accounts.
+    accounts. The Recycle Bin keeps deleted customers and invoices inside the same file until it is
+    emptied.
   - Choice: keep it shared (staff share one set of invoices) or give each account its own folder,
     for example %LOCALAPPDATA%\EllowDigital\Vyaprix (private, removed by an uninstall). To move:
     COPY, run the data check on the copy, switch, keep the old folder until the owner confirms. Not
@@ -255,7 +297,7 @@ Data location - decide before the Microsoft Store
 
 Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run on Windows)
   - Nothing here says Vyaprix is, or will be, certified or accepted by the Store.
-  - Package version has four parts and the Store reserves the last (use 2.6.146.0). Name and
+  - Package version has four parts and the Store reserves the last (use 2.7.162.0). Name and
     Publisher must match Partner Center. A Python program must first be made a Windows program
     (PyInstaller, Nuitka) carrying the assets and fonts folders, normally with runFullTrust: not
     checked against Microsoft's pages, so check when the manifest is written.
@@ -269,19 +311,29 @@ Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run
     Run the Windows App Certification Kit on the packaged app (Windows 10 or 11); it was not run
     here.
 
-What was tested for build 2.6.146 (final file; Linux, Python 3.15.0b4, PySide6 6.12.0, offscreen)
-  - Full test script 119 of 119: the 101 of build 2.5.134 (two changed for the menu entry) plus 18
-    new for Multi Manager (all six lists, every wrong entry, the lists on every form, due date from
-    a term, recorded payments unchanged, nine window sizes, fall-back lists, menus freed).
-  - Start-up scenarios 48 of 48; one-copy-at-a-time 17 of 17; database scenarios 61 of 61 (14 new:
-    failed upgrade leaves the file untouched, old and 2.5.134 files upgrade unchanged, a newer
-    format is refused, a 2.5.134 backup restores); list checks at database level 90 of 90.
-  - Two 150-round runs through every page and window. Run 1: counts of widgets, windows, objects,
-    timers, workers, open files and database connections stayed exactly flat; memory grew about 4.5
-    MB (44 KB a round). Run 2 (memory allocator trimmed): memory grew about 5 MB (50 KB a round).
+What was tested for build 2.7.162 (final file; Linux, Python 3.15.0b4, PySide6 6.12.0, offscreen)
+  - Full test script 119 of 119: the 119 of build 2.6.146, of which five were changed for the new
+    behaviour (the export's four new last columns in three checks, Multi Manager's seventh section,
+    a slash allowed in numbers), one that proved nothing was made real and one was removed.
+  - Checks written for this stage, each run against the final file: number series and the forms 64
+    (typed, pasted and set numbers, series, financial year, 16 characters), credit notes 77, cancel
+    / delete / Recycle Bin / Undo / keys / small windows 85, report page, CSV and PDF 32.
+  - Start-up scenarios 48 of 48; one-copy-at-a-time 17 of 17; database scenarios 61 of 61; list
+    checks at database level 90 of 90; version 2.7 database checks 209 of 209 (a new file; 2.4.82,
+    2.5.134 and 2.6.146 files upgrade with every figure unchanged; backups restore; numbers; credit
+    notes; cancel; Recycle Bin; reports; a failed upgrade leaves the file untouched; a newer format
+    is refused).
+  - Two 150-round runs through every page and window, now with Credit Notes, a credit note form, the
+    series window, the cancel window, the Recycle Bin and a credit note, a cancel and a
+    delete-and-restore through the data file in every round. The counts of widgets, windows, Qt
+    objects, timers, workers, open files and database connections stayed exactly flat from the first
+    round to the last in run 1. In run 1 the memory the process holds grew about 7.3 MB (63 KB a
+    round); in run 2 (memory allocator trimmed) about 7.9 MB (71 KB a round).
   - 22 of 22 test invoice PDFs (every look and status, a 70-line invoice, odd data) are
-    byte-identical to build 2.5.134's (same build number and date set in both); opening time
-    unchanged (about 1.5 seconds on the test machine).
+    byte-identical to build 2.6.146's (the same version, build and date set in both); opening time
+    about 1480 ms against 1450 ms (average of three runs each).
+  - Text clipping sweep of 12 pages and forms (the new ones included) in the light and dark looks
+    and at a 150 percent display scale: 0 clipped labels.
   - pyflakes: only two unused imports (QFormLayout, QTabWidget); attribute check: four names that
     reportlab provides itself.
   - Not tested (needs Windows): real Public-folder permissions, the pipe in a package, 125 / 150 /
@@ -294,27 +346,25 @@ Known limits and next steps
      risk.
   2. Build the package on Windows; run the Certification Kit and the two-launch test; fix what they
      report.
-  3. Run for days on real Windows and watch memory in Task Manager (Linux: about 5 MB over the 150
-     rounds, about 50 KB a round, every window, timer and worker count flat; that points at Qt, not
+  3. Run for days on real Windows and watch memory in Task Manager (Linux: about 8 MB over the 150
+     rounds, about 71 KB a round, every window, timer and worker count flat; that points at Qt, not
      the program).
   4. Two Windows accounts open at once share the data: saves are all or nothing and wait up to ten
      seconds; an open page shows what it read when it opened.
   5. Sign the program and package for copies given out outside the Store.
-  6. The starting entries (22 units, 6 GST rates, 7 payment terms, 6 payment methods) were chosen
-     for this build; each can be changed in Multi Manager. Check they suit your customers.
-  7. By design a unit rename changes items, not invoices, quotations or payments already made;
-     removing an entry never changes what uses it.
-  8. The Multi Manager page was driven by the test script on a simulated screen; nobody has used it
-     by hand on real Windows, with a screen reader or at a high display scale. Do that before
-     handing the build out.
+  6. The Credit Notes page, the cancel and Recycle Bin windows and Number series were driven by test
+     scripts on a simulated screen; nobody has used them by hand on real Windows, with a screen
+     reader or at a high display scale. Do that before handing the build out.
+  7. Credit notes, cancelling and GST: the program follows the usual practice (a credit note lowers
+     sales and tax in the month it is dated; a cancelled invoice keeps its number). Ask your
+     accountant whether it suits your filing before relying on the GST report.
+  8. By design a unit rename changes items, not invoices, quotations or payments already made;
+     removing a list entry never changes what uses it.
 
-Build 2.5.134 (audit of 5 December 2026), as handed over
-  - Builds 2.5.120 to 2.5.134; one file, no new package, nothing removed; the first start stamped
-    data format 1 (PRAGMA user_version) after saving a copy; build 2.6 raises it to 2.
-  - Tested then: full script 101 of 101, start-up 48 of 48, one-copy 17 of 17, database 47 of 47,
-    one 150-round run (memory +5 MB, 45 KB a round), 22 PDFs identical to build 2.5.119, pip-audit
-    clean on 5 December 2026.
-  - Correction: that 150-round run measured memory only; the counts those notes called flat came
-    from earlier 40-round runs. The runs of build 2.6.146 measured them all.
+Build 2.6.146 (Multi Manager, 7 December 2026), as handed over
+  - Builds 2.6.135 to 2.6.146; one file, no new package; data format 2 (the Multi Manager lists).
+    Tested then: full script 119 of 119, start-up 48 of 48, one-copy 17 of 17, database 61 of 61,
+    list checks 90 of 90, two 150-round runs (memory +5 MB, 50 KB a round), 22 PDFs identical to
+    build 2.5.134.
 
 End of file.
