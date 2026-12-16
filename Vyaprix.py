@@ -96,6 +96,8 @@ lazy from reportlab.platypus import (
     Table,
     TableStyle,
 )
+lazy from reportlab.graphics.barcode.qr import QrCodeWidget
+lazy from reportlab.graphics.shapes import Drawing
 
 # --- Optional extras: found now, loaded the first time they are used ---
 # pypdf only joins invoices into one file (bulk printing) and python-barcode only draws the barcode on an invoice, so neither
@@ -131,8 +133,8 @@ else:
 # build to that file.
 APP_NAME: str          = "Vyaprix"
 APP_VERSION: str       = "v2.7"
-APP_BUILD_VERSION: str = "2.7.162"
-APP_RELEASE_DATE: str  = "13 December 2026"
+APP_BUILD_VERSION: str = "2.7.183"
+APP_RELEASE_DATE: str  = "15 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -578,6 +580,7 @@ def get_default_config() -> Dict[str, Any]:
         # TARGET user invoice logo specifically to 'logo.png'
         "asset_paths":     {"logo": "assets/logo.png", "signature": "assets/sign.png", "upi_qr_code": "assets/upi_qr.png"},
         "pdf_settings":    {"footer_message": "Generated with Vyaprix • Business Made Smarter.", "always_show_qr_code": False,
+                            "exact_upi_qr": True,               # the QR code asks for the amount still due (and holds the invoice number)
                             "amount_in_words": False,           # print "Rupees ... Only" under the invoice total
                             "default_terms": "",                # terms & conditions every new invoice starts with
                             "template": "classic",              # the invoice look (see PDF_TEMPLATES)
@@ -1649,6 +1652,196 @@ def credit_effect_text(invoice: Optional[Mapping[str, Any]]) -> str:
     return f"Invoice {number} is now fully paid."
 
 
+# --- Payment plans (instalments), what is owed and when, and the UPI QR code that asks for an exact amount ---------------
+PLAN_MAX_ROWS: int = 12                 # the most instalments one payment plan can have
+PLAN_LABEL_MAX: int = 40                # the longest name of an instalment ("Booking deposit")
+VENUE_MAX: int = 120                    # the longest event venue
+#: the columns of a quotation that an invoice made from it takes over besides QUOTE_SHARED_COLUMNS
+QUOTE_EVENT_COLUMNS: Tuple[str, ...] = ("event_date", "event_venue", "plan")
+
+
+def plan_rows(plan: Any) -> List[Dict[str, Any]]:
+    """The instalments of a payment plan, clean and in the order they fall due. `plan` is the text kept in the data file or a
+    list of instalments. An instalment is {label, pct (its share of the invoice total, 0 to 100), amount, due ('YYYY-MM-DD' or
+    "")}. One that is unreadable or asks for nothing is left out. The dates decide the order; with the same date the order
+    they were written in stays."""
+    if isinstance(plan, (str, bytes)):
+        try:
+            plan = json.loads(plan) if str(plan).strip() else []
+        except ValueError:
+            plan = []
+    rows: List[Dict[str, Any]] = []
+    for raw in plan if isinstance(plan, list) else []:
+        if not isinstance(raw, Mapping) or len(rows) >= PLAN_MAX_ROWS:
+            continue
+        amount, pct = safe_float(raw.get("amount")), safe_float(raw.get("pct"))
+        if not (math.isfinite(amount) and math.isfinite(pct)):
+            continue
+        amount, pct = float(_round2(max(0.0, amount))), round(min(100.0, max(0.0, pct)), 6)
+        if amount <= 0 and pct <= 0:
+            continue
+        due = str(raw.get("due") or "").strip()
+        rows.append({"label": " ".join(str(raw.get("label") or "").split())[:PLAN_LABEL_MAX], "pct": pct, "amount": amount,
+                     "due": due if _db_date(due) else ""})
+    rows.sort(key=lambda r: r["due"] or "9999-99-99")
+    return rows
+
+
+def plan_json(plan: Any) -> str:
+    """The plan as the text the data file keeps ("" when there is no plan)."""
+    rows = plan_rows(plan)
+    return json.dumps(rows, separators=(",", ":"), ensure_ascii=False) if rows else ""
+
+
+def plan_fit(plan: Any, total: Any) -> List[Dict[str, Any]]:
+    """The plan made to add up to what the invoice comes to (`total`), to the paisa. A plan that already adds up is kept just
+    as it is. One whose invoice has changed since (an item was added) follows the total: every instalment keeps its share
+    (pct), and the paise rounding leaves over go to the instalments with the largest remainders. No total, no plan."""
+    rows = plan_rows(plan)
+    total = _round2(total)
+    if not rows or total <= 0:
+        return []
+    amounts = [Decimal(str(r["amount"])) for r in rows]
+    if abs(sum(amounts, Decimal("0")) - total) < Decimal("0.005"):
+        return rows
+    weights = [Decimal(str(r["pct"])) for r in rows]
+    if sum(weights, Decimal("0")) <= 0:
+        weights = amounts
+    return [dict(r, amount=float(share)) for r, share in zip(rows, _allocate_2dp(total, weights)) if share > 0]
+
+
+def plan_progress(plan: Any, settled: Any) -> List[Dict[str, Any]]:
+    """Each instalment with how much of it is covered so far: what the customer has paid, kept back as TDS or been credited is
+    put against the first instalment, then the next, and so on. Adds `paid` and `open` (still to pay) to every instalment."""
+    left = max(Decimal("0"), _round2(settled))
+    steps = []
+    for row in plan_rows(plan):
+        amount = _round2(row["amount"])
+        covered = min(left, amount)
+        left -= covered
+        steps.append(dict(row, paid=float(covered), open=float(amount - covered)))
+    return steps
+
+
+def plan_next_due(plan: Any, settled: Any) -> str:
+    """The date the first instalment that is not yet covered falls due ("" when there is no plan or all of it is covered)."""
+    for step in plan_progress(plan, settled):
+        if step["open"] > 0.004:
+            return step["due"]
+    return ""
+
+
+def invoice_dues(invoice: Mapping[str, Any], today: Optional[datetime.date] = None) -> Dict[str, Any]:
+    """What is owed on one invoice (as the database holds it) and since when. With a payment plan this goes instalment by
+    instalment; without one the whole balance is owed on the due date. Returns:
+      owed        what is still to pay
+      now         what to ask the customer for today: all that has fallen due so far, or the next instalment when none has
+      now_steps   the instalments that make up `now` (empty without a plan)
+      next_date   the date the first instalment still to pay (or the invoice) falls due, "" when there is none
+      late        what is overdue (a due date is passed the day after it)
+      late_since  the oldest date that has passed, "" when nothing is late
+      late_steps  the instalments that are overdue (empty without a plan)
+      steps       every instalment with `paid` and `open` (empty without a plan)"""
+    today_text = (today or datetime.date.today()).strftime(DB_DATE_FORMAT)
+    owed = max(0.0, safe_float(invoice.get("balance_due")))
+    due = str(invoice.get("due_date") or "").strip()
+    result: Dict[str, Any] = {"owed": owed, "now": owed, "now_steps": [], "next_date": due, "late": 0.0, "late_since": "",
+                              "late_steps": [], "steps": []}
+    if owed <= 0 or invoice.get("is_complimentary") or invoice.get("is_cancelled"):
+        result.update(now=0.0, next_date="")
+        return result
+    settled = (safe_float(invoice.get("total_paid")) + safe_float(invoice.get("tds_total")) + safe_float(invoice.get("credit_total")))
+    steps = plan_progress(invoice.get("plan"), settled)
+    open_steps = [s for s in steps if s["open"] > 0.004]
+    if not open_steps:                                              # no plan: everything is owed on the due date
+        if due and due < today_text:
+            result.update(late=owed, late_since=due)
+        return result
+    fallen = [s for s in open_steps if s["due"] and s["due"] <= today_text]
+    wanted = fallen or open_steps[:1]
+    late = [s for s in open_steps if s["due"] and s["due"] < today_text]
+    result.update(steps=steps, next_date=open_steps[0]["due"] or due, now_steps=wanted,
+                  now=min(owed, float(_round2(sum(s["open"] for s in wanted)))))
+    if late:
+        result.update(late=min(owed, float(_round2(sum(s["open"] for s in late)))), late_since=late[0]["due"], late_steps=late)
+    return result
+
+
+UPI_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,254}@[A-Za-z][A-Za-z0-9.\-]{1,63}$")
+
+
+def is_valid_upi_id(text: Any) -> bool:
+    """Whether `text` looks like a UPI ID (name@bank)."""
+    return bool(UPI_ID_PATTERN.match(str(text or "").strip()))
+
+
+def upi_pay_link(upi_id: Any, payee: Any, amount: Any, note: Any = "") -> str:
+    """What a UPI app reads from a QR code: a link that starts a payment of exactly `amount` rupees to `upi_id`, with the
+    payee's name and a note (the invoice number) filled in. The standard UPI link, so any UPI app understands it."""
+    fields = [("pa", str(upi_id or "").strip()), ("pn", " ".join(str(payee or "").split())[:30]),
+              ("am", f"{_round2(amount):.2f}"), ("cu", "INR"), ("tn", " ".join(str(note or "").split())[:40])]
+    return "upi://pay?" + "&".join(f"{key}={urllib.parse.quote(value, safe='@')}" for key, value in fields if value)
+
+
+def day_text(db_date: Any) -> str:
+    """A stored date ('YYYY-MM-DD') as it is shown ('01 Dec 2026'); "" when there is none."""
+    return parse_date(str(db_date), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if db_date else ""
+
+
+def plan_default_labels(count: int) -> List[str]:
+    """The names a new payment plan of `count` instalments starts with."""
+    if count <= 1:
+        return ["Full payment"]
+    middle = ["Second payment"] if count == 3 else [f"Instalment {n}" for n in range(2, count)]
+    return ["Booking deposit"] + middle + ["Balance" if count == 2 else "Final payment"]
+
+
+def plan_default_dates(count: int, start: datetime.date, event: Optional[datetime.date] = None) -> List[str]:
+    """The dates ('YYYY-MM-DD') a new payment plan of `count` instalments starts with. The first is `start` (the invoice date:
+    the booking deposit). For an event the next one falls a week before it and the last a week after it, with the others
+    spread evenly between; without an event the instalments follow 15 days apart. Nothing is earlier than `start`."""
+    count = max(1, int(count))
+    step = datetime.timedelta
+    if event is not None and event > start and count >= 2:
+        before = max(start, event - step(days=7))
+        if count == 2:
+            days = [start, before]
+        else:
+            span = (before - start).days
+            days = [start + step(days=round(span * n / (count - 2))) for n in range(count - 1)] + [event + step(days=7)]
+    else:
+        days = [start + step(days=15 * n) for n in range(count)]
+    return [d.strftime(DB_DATE_FORMAT) for d in days]
+
+
+def plan_lines(plan: Any) -> List[str]:
+    """One line for every instalment of a payment plan, as it is shown on the screen: 'Booking deposit  —  ₹5,000.00 by 01 Dec 2026'."""
+    lines = []
+    for number, step in enumerate(plan_rows(plan), start=1):
+        when = f" by {day_text(step['due'])}" if step["due"] else ""
+        lines.append(f"{step['label'] or f'Instalment {number}'}  —  {fmt_money(step['amount'])}{when}")
+    return lines
+
+
+#: what a rupee is called in the currency box of Settings (a UPI payment is always in rupees)
+RUPEE_SYMBOLS: Tuple[str, ...] = ("₹", "rs", "rs.", "inr")
+
+
+def pay_qr_drawing(link: str, size: float) -> Optional[Any]:
+    """A QR code that holds `link`, as a drawing `size` points square -- None when it cannot be made (the invoice then simply
+    prints without it). It is ReportLab's own QR code at a middle level of error correction, so a code that is a little
+    smudged or creased still reads."""
+    try:
+        widget = QrCodeWidget(link, barWidth=size, barHeight=size, barLevel="M")
+        widget.draw()                                   # (a link that cannot be encoded fails here, not halfway down the page)
+        drawing = Drawing(size, size)
+        drawing.add(widget)
+        return drawing
+    except Exception:
+        logger.warning("The payment QR code could not be drawn.", exc_info=True)
+        return None
+
+
 def recurring_date(start: datetime.date, every: int, unit: str, n: int) -> datetime.date:
     """The date of the n-th invoice (0 is the first) of a recurring invoice that starts on `start` and repeats every `every`
     weeks, months or years. It is always worked out from `start`, so a schedule that starts on the 31st lands on the last day
@@ -1838,10 +2031,11 @@ def number_length_warning(number: str) -> str:
 # =============================================================================
 #  9. DATABASE LAYER
 # =============================================================================
-SCHEMA_VERSION: int = 3         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
+SCHEMA_VERSION: int = 4         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
                                 # migration step to DatabaseManager._init_db; a build never opens a file with a higher number.
                                 # 1 = first numbered layout; 2 = adds the Multi Manager lists (table list_entries);
                                 # 3 = adds number series, credit notes, cancelled invoices and the recycle bin
+                                # 4 = adds TDS on payments, payment plans (instalments) and the event date and venue
 RECYCLE_KEEP: int = 500         # how many deleted invoices and clients the recycle bin keeps (the newest ones)
 DB_BUSY_SECONDS: float = 10.0   # how long a save waits for another copy of Vyaprix that is saving at the very same moment
 AUTO_BACKUP_KEEP: int = 7       # how many daily automatic backups are kept
@@ -2082,6 +2276,12 @@ class DatabaseManager:
                     "cancel_reason":        "TEXT DEFAULT ''",
                     "cancelled_on":         "TEXT",                       # 'YYYY-MM-DD'
                     "credit_total":         "REAL DEFAULT 0",             # what credit notes have taken off this invoice
+                    # --- TDS, payment plans (instalments) and the event the invoice is for ---
+                    "tds_total":            "REAL DEFAULT 0",             # the TDS the customer kept back, added up over the payments
+                    "event_date":           "TEXT DEFAULT ''",            # the day of the event ('YYYY-MM-DD'; '' = none)
+                    "event_venue":          "TEXT DEFAULT ''",
+                    "plan":                 "TEXT DEFAULT ''",            # the payment plan: JSON [{label, pct, amount, due}, ...]; '' = none
+                    "next_due":             "TEXT DEFAULT ''",            # when the first instalment still to pay falls due ('' = no plan)
                 }.items():
                     if col not in existing:
                         c.execute(f"ALTER TABLE invoices ADD COLUMN {col} {ctype}")
@@ -2124,6 +2324,9 @@ class DatabaseManager:
                 # a payment can carry a reference (UPI UTR, cheque number ...): older databases get the column here
                 if "reference" not in {r["name"] for r in c.execute("PRAGMA table_info(payments)").fetchall()}:
                     c.execute("ALTER TABLE payments ADD COLUMN reference TEXT DEFAULT ''")
+                # ... and the TDS the customer kept back from it: it settles part of the invoice, but it is no money received
+                if "tds" not in {r["name"] for r in c.execute("PRAGMA table_info(payments)").fetchall()}:
+                    c.execute("ALTER TABLE payments ADD COLUMN tds REAL NOT NULL DEFAULT 0")
 
                 # --- quotations: offers made before an invoice. A separate table, so a quotation never shows up in the
                 #     Invoices page, the totals, the overdue list or a customer statement. The columns it shares with an
@@ -2165,6 +2368,11 @@ class DatabaseManager:
                 c.execute("CREATE INDEX IF NOT EXISTS idx_quotations_status  ON quotations(status)")
                 c.execute("CREATE INDEX IF NOT EXISTS idx_quotations_date    ON quotations(quotation_date)")
                 c.execute("CREATE INDEX IF NOT EXISTS idx_quotations_billto  ON quotations(bill_to)")
+                have_quote_columns = {r["name"] for r in c.execute("PRAGMA table_info(quotations)").fetchall()}
+                for col, ctype in {"event_date": "TEXT DEFAULT ''", "event_venue": "TEXT DEFAULT ''",
+                                   "plan": "TEXT DEFAULT ''"}.items():          # the event and the payment plan an offer proposes
+                    if col not in have_quote_columns:
+                        c.execute(f"ALTER TABLE quotations ADD COLUMN {col} {ctype}")
 
                 # --- recurring invoices: standing orders that make an invoice on each of their dates ------------
                 c.execute("""
@@ -2537,6 +2745,20 @@ class DatabaseManager:
             return InvoiceStatus.OVERPAID.value, 0.0, float(-diff)
         return (InvoiceStatus.PAID.value if gt > 0 else InvoiceStatus.DUE.value), 0.0, 0.0
 
+    @staticmethod
+    def settle_invoice(grand_total: Any, credit: Any, paid: Any, tds: Any = 0) -> Tuple[str, float, float, float]:
+        """What an invoice still needs, from what it came to (`grand_total`), what credit notes took off (`credit`), the money
+        received (`paid`) and the TDS the customer kept back (`tds`). Returns (status, balance_due, advance_credit,
+        credit_used): the status is one of InvoiceStatus's stored values, the balance is never negative (an overpayment
+        comes back as the advance) and `credit_used` is the credit that counts (never more than the invoice came to).
+        The database, the invoice form and the printed invoice all call this, so they can never disagree."""
+        total = _round2(grand_total)
+        used = min(max(Decimal("0"), _round2(credit)), total)
+        status, balance, advance = DatabaseManager.compute_payment_status(total - used, _round2(paid) + _round2(tds))
+        if used > 0 and status == InvoiceStatus.DUE.value and balance == 0:
+            status = InvoiceStatus.CREDITED.value               # the whole amount was taken back and nothing was paid
+        return status, balance, advance, float(used)
+
     # ------------------------------------------------------------------ #
     #  Internal: recompute + persist grand_total/total_paid/balance/status
     # ------------------------------------------------------------------ #
@@ -2549,43 +2771,48 @@ class DatabaseManager:
             # a cancelled invoice counts for nothing: every figure that feeds a total is zero (as for a free invoice), so no
             # sum, list or report that adds invoices up needs to know about cancelling
             c.execute(
-                "UPDATE invoices SET grand_total=0, total_paid=0, balance_due=0, credit_total=0, status=? "
-                "WHERE invoice_number=?",
+                "UPDATE invoices SET grand_total=0, total_paid=0, balance_due=0, credit_total=0, tds_total=0, next_due='', "
+                "status=? WHERE invoice_number=?",
                 (InvoiceStatus.CANCELLED.value, invoice_number),
             )
             return
         if d.get("is_complimentary"):
             c.execute(
-                "UPDATE invoices SET grand_total=0, total_paid=0, balance_due=0, credit_total=0, status=? "
-                "WHERE invoice_number=?",
+                "UPDATE invoices SET grand_total=0, total_paid=0, balance_due=0, credit_total=0, tds_total=0, next_due='', "
+                "status=? WHERE invoice_number=?",
                 (InvoiceStatus.COMPLIMENTARY.value, invoice_number),
             )
             return
         totals = self.totals_for(d)
-        total_paid = c.execute(
-            "SELECT COALESCE(SUM(amount),0) AS s FROM payments WHERE invoice_number=?",
+        sums = c.execute(
+            "SELECT COALESCE(SUM(amount),0) AS s, COALESCE(SUM(tds),0) AS t FROM payments WHERE invoice_number=?",
             (invoice_number,),
-        ).fetchone()["s"]
+        ).fetchone()
+        total_paid, tds_total = sums["s"], _round2(sums["t"])      # TDS the customer kept back settles the invoice but is no cash
         grand_total = totals["grand_total"]
         # credit notes take their amount off what the customer has to pay; what the invoice came to stays as it was
         credit = c.execute(
             "SELECT COALESCE(SUM(grand_total),0) AS s FROM credit_notes WHERE invoice_number=?",
             (invoice_number,),
         ).fetchone()["s"]
-        credit = min(_round2(credit), _round2(grand_total))
-        status, balance, _credit = self.compute_payment_status(_round2(grand_total) - credit, total_paid)
-        if credit > 0 and status == InvoiceStatus.DUE.value and balance == 0:
-            status = InvoiceStatus.CREDITED.value                   # the whole amount was taken back and nothing was paid
+        settled = _round2(total_paid) + tds_total                  # what the customer has paid in cash and kept back as TDS
+        status, balance, _advance, credit_used = self.settle_invoice(grand_total, credit, total_paid, tds_total)
+        credit = _round2(credit_used)
         # balance_due is stored floored at zero (never negative) -- it
         # feeds a SUM() for the dashboard's "total balance due" stat, and
         # a negative value from one overpaid invoice would silently
         # (and wrongly) offset what other invoices are genuinely still
         # owed. The overpayment itself (_credit) is a per-invoice figure,
         # computed on demand wherever it's shown rather than persisted.
+        # a payment plan always adds up to what the invoice comes to (an item added later moves every instalment with it),
+        # and the date the first instalment still to pay falls due is kept beside it, for the overdue list
+        fitted = plan_fit(d.get("plan"), grand_total)
+        next_due = plan_next_due(fitted, settled + credit) if fitted and balance > 0 else ""
         c.execute(
-            "UPDATE invoices SET grand_total=?, total_paid=?, balance_due=?, credit_total=?, status=? "
-            "WHERE invoice_number=?",
-            (grand_total, total_paid, balance, float(credit), status, invoice_number),
+            "UPDATE invoices SET grand_total=?, total_paid=?, balance_due=?, credit_total=?, status=?, tds_total=?, plan=?, "
+            "next_due=? WHERE invoice_number=?",
+            (grand_total, total_paid, balance, float(credit), status, float(tds_total), plan_json(fitted), next_due,
+             invoice_number),
         )
 
     def recompute_invoice_financials(self, invoice_number: str):
@@ -3082,10 +3309,11 @@ class DatabaseManager:
     @staticmethod
     def _insert_payment(c: sqlite3.Connection, invoice_number: str, p: Dict[str, Any]) -> None:
         """The one statement that writes a payment (every way of saving one goes through here)."""
+        tds = safe_float(p.get("tds"))
         c.execute(
-            "INSERT INTO payments (invoice_number, amount, payment_date, mode, note, reference) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO payments (invoice_number, amount, payment_date, mode, note, reference, tds) VALUES (?,?,?,?,?,?,?)",
             (invoice_number, p.get("amount", 0), p.get("payment_date"), p.get("mode"), p.get("note", ""),
-             str(p.get("reference") or "").strip()),
+             str(p.get("reference") or "").strip(), float(_round2(tds)) if tds > 0 and math.isfinite(tds) else 0.0),
         )
 
     def replace_payments(self, invoice_number: str, payments: List[Dict]):
@@ -3101,7 +3329,10 @@ class DatabaseManager:
     def add_payment(self, invoice_number: str, payment: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
         """Record one more payment on an invoice (the others stay exactly as they are) and refresh what it owes.
         Returns (ok, reason) -- a free invoice, an unknown invoice or a nonsense amount is refused with a plain sentence."""
-        if safe_float(payment.get("amount")) <= 0:
+        amount, tds = safe_float(payment.get("amount")), safe_float(payment.get("tds"))
+        if amount < 0 or tds < 0:
+            return False, "An amount cannot be below zero."
+        if amount <= 0 and tds <= 0:                       # a payment is money received, TDS kept back, or both
             return False, "The amount must be more than zero."
         try:
             with closing(self._write_conn()) as c:
@@ -3125,8 +3356,11 @@ class DatabaseManager:
     # ------------------------------------------------------------------ #
     # "Overdue" is not a stored status: it is an unpaid or part-paid invoice whose due date has passed (an invoice that is
     # due today is not late yet, and a free invoice never is).
+    #: the day an invoice is next due: the first instalment still to pay when it has a payment plan, else its due date
+    _DUE_EXPR = "COALESCE(NULLIF(next_due, ''), due_date)"
     _OVERDUE_SQL = ("(COALESCE(is_complimentary, 0) = 0 AND balance_due > 0 "
-                    "AND due_date IS NOT NULL AND due_date != '' AND due_date < ?)")
+                    "AND COALESCE(NULLIF(next_due, ''), due_date) IS NOT NULL AND COALESCE(NULLIF(next_due, ''), due_date) != '' "
+                    "AND COALESCE(NULLIF(next_due, ''), due_date) < ?)")
 
     @classmethod
     def _status_clause(cls, status_filter: str) -> Tuple[str, List[Any]]:
@@ -3135,23 +3369,31 @@ class DatabaseManager:
             return cls._OVERDUE_SQL, [today_db()]
         return "UPPER(status) = ?", [status_filter.upper()]
 
-    def get_overdue_summary(self) -> Dict[str, Any]:
-        """How many invoices are overdue and how much money they still owe in total."""
-        with closing(self._conn()) as c:
-            row = c.execute(
-                f"SELECT COUNT(*) AS n, COALESCE(SUM(balance_due), 0) AS amount FROM invoices WHERE {self._OVERDUE_SQL}",
-                [today_db()],
-            ).fetchone()
-        return {"count": int(row["n"]), "amount": float(row["amount"])}
+    def get_overdue_summary(self, today: Optional[datetime.date] = None) -> Dict[str, Any]:
+        """How many invoices are overdue and how much money is overdue on them in total (for an invoice with a payment plan:
+        the instalments whose date has passed, not the whole balance)."""
+        late = self.get_overdue_invoices(today)
+        return {"count": len(late), "amount": float(_round2(sum(i["overdue_amount"] for i in late)))}
 
-    def get_overdue_invoices(self) -> List[Dict[str, Any]]:
-        """Every overdue invoice (unpaid or part-paid, past its due date), the one that is most overdue first."""
+    def get_overdue_invoices(self, today: Optional[datetime.date] = None) -> List[Dict[str, Any]]:
+        """Every overdue invoice (unpaid or part-paid, past its due date -- or, with a payment plan, with an instalment past
+        its date), the one that is most overdue first. Each carries `overdue_amount` (what is late), `overdue_since` (its
+        oldest passed date) and `overdue_steps` (the instalments that are late: empty for an invoice without a plan)."""
+        day = today or datetime.date.today()
         with closing(self._conn()) as c:
             rows = c.execute(
-                f"SELECT * FROM invoices WHERE {self._OVERDUE_SQL} ORDER BY due_date, invoice_number",
-                [today_db()],
+                f"SELECT * FROM invoices WHERE {self._OVERDUE_SQL} ORDER BY {self._DUE_EXPR}, invoice_number",
+                [day.strftime(DB_DATE_FORMAT)],
             ).fetchall()
-        return [dict(r) for r in rows]
+        late: List[Dict[str, Any]] = []
+        for row in rows:
+            inv = dict(row)
+            dues = invoice_dues(inv, day)
+            if dues["late"] <= 0:
+                continue
+            inv.update(overdue_amount=dues["late"], overdue_since=dues["late_since"], overdue_steps=dues["late_steps"])
+            late.append(inv)
+        return late
 
     def record_reminder(self, invoice_numbers: List[str], day: Optional[str] = None) -> int:
         """Writes down that the client was reminded about these invoices (today, unless `day` is given): the day is kept
@@ -3224,9 +3466,17 @@ class DatabaseManager:
             numbers = [i["invoice_number"] for i in invoices]
             for start in range(0, len(numbers), 500):                    # SQLite takes only so many ? in one statement
                 chunk = numbers[start:start + 500]
-                payments += [dict(r) for r in c.execute(
-                    f"SELECT invoice_number, amount, payment_date, mode, reference, note FROM payments "
-                    f"WHERE invoice_number IN ({','.join('?' * len(chunk))}) ORDER BY payment_date, id", chunk).fetchall()]
+                for r in c.execute(
+                        f"SELECT invoice_number, amount, payment_date, mode, reference, note, tds FROM payments "
+                        f"WHERE invoice_number IN ({','.join('?' * len(chunk))}) ORDER BY payment_date, id", chunk).fetchall():
+                    pay = dict(r)
+                    tds = safe_float(pay.pop("tds", 0))
+                    if safe_float(pay.get("amount")) > 0:
+                        payments.append(pay)
+                    if tds > 0:                  # TDS the customer kept back lowers what they owe, like a payment, but is no money received
+                        payments.append({"kind": "tds", "invoice_number": pay["invoice_number"], "amount": tds,
+                                         "payment_date": pay["payment_date"], "mode": "TDS deducted", "reference": "",
+                                         "note": pay.get("note") or ""})
                 payments += [{"kind": "credit_note", "invoice_number": r["invoice_number"], "amount": r["grand_total"],
                               "payment_date": r["credit_note_date"], "mode": "Credit note", "reference": r["credit_note_number"],
                               "note": r["reason"] or ""} for r in c.execute(
@@ -3302,7 +3552,8 @@ class DatabaseManager:
         "balance": "balance_due",
         "note": "(CASE WHEN notes IS NOT NULL AND TRIM(notes) != '' THEN 1 ELSE 0 END)",
         # invoices without a due date always come last, whichever way the column is sorted
-        "due": "(CASE WHEN due_date IS NULL OR due_date = '' THEN 1 ELSE 0 END), due_date",
+        "due": ("(CASE WHEN COALESCE(NULLIF(next_due, ''), due_date) IS NULL OR COALESCE(NULLIF(next_due, ''), due_date) = '' "
+                "THEN 1 ELSE 0 END), COALESCE(NULLIF(next_due, ''), due_date)"),
     }
 
     def get_invoices_page(self, search_query: str = "", status_filter: str = "All",
@@ -3407,6 +3658,12 @@ class DatabaseManager:
         a refusal has written nothing."""
         data = dict(data)
         data.setdefault("created_ts", time.time())
+        if "event_date" in data:
+            data["event_date"] = str(data["event_date"] or "").strip() if _db_date(data["event_date"]) else ""
+        if "event_venue" in data:
+            data["event_venue"] = " ".join(str(data["event_venue"] or "").split())[:VENUE_MAX]
+        if "plan" in data:                          # (recomputing the figures below makes it add up to the invoice total)
+            data["plan"] = plan_json(data["plan"])
         if is_update:
             nid = data["invoice_number"]
             if nid != original_id and c.execute(
@@ -3600,9 +3857,15 @@ class DatabaseManager:
         has already been made into an invoice is closed for changes. Its status is kept as it was."""
         try:
             number = str(data["invoice_number"])
-            row = {col: data[col] for col in QUOTE_SHARED_COLUMNS if col in data}
+            row = {col: data[col] for col in QUOTE_SHARED_COLUMNS + QUOTE_EVENT_COLUMNS if col in data}
             row.update(quotation_number=number, quotation_date=data.get("invoice_date"), valid_until=data.get("due_date"),
                        grand_total=self.totals_for(data)["grand_total"])
+            if "event_date" in row:
+                row["event_date"] = str(row["event_date"] or "").strip() if _db_date(row["event_date"]) else ""
+            if "event_venue" in row:
+                row["event_venue"] = " ".join(str(row["event_venue"] or "").split())[:VENUE_MAX]
+            if "plan" in row:                       # an offer's plan adds up to the offer's total
+                row["plan"] = plan_json(plan_fit(row["plan"], row["grand_total"]))
             with closing(self._write_conn()) as c:
                 with c:
                     if is_update:
@@ -3690,6 +3953,14 @@ class DatabaseManager:
         if str(template.get("notes") or "").strip():
             note += "\n" + str(template["notes"]).strip()
         data = {col: template.get(col) for col in QUOTE_SHARED_COLUMNS}
+        plan = plan_rows(template.get("plan"))
+        if plan:                                    # an offer's payment plan goes with it: nothing falls due before the invoice
+            for step in plan:
+                step["due"] = max(step["due"], day.strftime(DB_DATE_FORMAT)) if step["due"] else step["due"]
+            data["plan"] = plan_json(plan)
+            due = max([due or ""] + [s["due"] for s in plan]) or None          # the invoice is due when its last instalment is
+        if template.get("event_date") or template.get("event_venue"):
+            data.update(event_date=str(template.get("event_date") or ""), event_venue=str(template.get("event_venue") or ""))
         data.update(
             invoice_number=invoice_number, invoice_date=day.strftime(DB_DATE_FORMAT), due_date=due,
             notes=note, amount_paid=0.0, payment_date=None, status=InvoiceStatus.DUE.value, payment_mode=None,
@@ -4260,7 +4531,8 @@ class DatabaseManager:
                         return False, "This invoice no longer exists."
                     if row["is_cancelled"]:
                         return False, "This invoice is already cancelled."
-                    if c.execute("SELECT 1 FROM payments WHERE invoice_number=? AND amount > 0 LIMIT 1", (number,)).fetchone():
+                    if c.execute("SELECT 1 FROM payments WHERE invoice_number=? AND (amount > 0 OR tds > 0) LIMIT 1",
+                                 (number,)).fetchone():
                         return False, ("Payments are recorded on this invoice, so it cannot simply be cancelled. If the customer "
                                        "is to get their money back, make a credit note for the amount instead.")
                     if c.execute("SELECT 1 FROM credit_notes WHERE invoice_number=? LIMIT 1", (number,)).fetchone():
@@ -4446,6 +4718,7 @@ class DatabaseManager:
                     COALESCE(SUM(CASE WHEN COALESCE(is_cancelled, 0)=1 THEN 1 ELSE 0 END), 0) AS cancelled,
                     COALESCE(SUM(CASE WHEN is_complimentary=0 THEN MAX(grand_total - COALESCE(credit_total, 0), 0) ELSE 0 END), 0) AS total_billed,
                     COALESCE(SUM(CASE WHEN is_complimentary=0 THEN total_paid  ELSE 0 END), 0) AS total_paid,
+                    COALESCE(SUM(CASE WHEN is_complimentary=0 THEN COALESCE(tds_total, 0) ELSE 0 END), 0) AS total_tds,
                     COALESCE(SUM(CASE WHEN is_complimentary=0 THEN balance_due ELSE 0 END), 0) AS balance_due
                 FROM invoices
             """).fetchone()
@@ -4984,12 +5257,15 @@ class PDFGenerator:
     TIGHT_WHEN_LAST_PAGE_BELOW = 0.30
     FILE_PREFIX  = "Invoice"          # what the name of the PDF file starts with (a statement says "Statement")
     CLIENT_LABEL = "BILL TO"          # the small heading above the customer's name
+    EXACT_QR     = True               # the QR code may ask for the exact amount still due (a quotation or a statement never does)
+    PLAN_CAPTION = "Payment Schedule" # the heading of the instalment table
 
     def __init__(self, data: Dict[str, Any], config: Dict[str, Any],
-                 payments: Optional[List[Dict]] = None, out_dir: Optional[Path] = None):
+                 payments: Optional[List[Dict]] = None, out_dir: Optional[Path] = None, sample: bool = False):
         self.data     = data
         self.config   = config
         self.payments = payments or []
+        self.sample   = sample          # True for the made-up invoice of the template preview: it never asks for real money
         self.tpl      = pdf_template_for(config, data)
         font          = ensure_pdf_fonts()
         self.font     = font
@@ -5194,7 +5470,15 @@ class PDFGenerator:
 
     def _build_meta(self, width: float) -> Table:
         """The reference details as a strip of labelled cells (see _meta_cells for what they hold)."""
-        return self._meta_table(self._meta_cells(), width)
+        return self._meta_table(self._meta_cells(), width, self._event_cell())
+
+    def _event_cell(self) -> Optional[Tuple[str, str]]:
+        """(label, value) of the event this invoice is for -- its day and its place -- or None when it is not for an event.
+        It gets a row of its own across the reference strip, because a venue can be long."""
+        when = day_text(self.data.get("event_date")) if _db_date(self.data.get("event_date")) else ""
+        where = safe_markup(" ".join(str(self.data.get("event_venue") or "").split()))
+        text = "  ·  ".join(part for part in (when, where) if part)
+        return ("Event", text) if text else None
 
     def _meta_cells(self) -> List[Tuple[str, str]]:
         """(label, value) of every cell of the reference strip: invoice number and date, due date, payment terms and,
@@ -5215,8 +5499,9 @@ class PDFGenerator:
                 cells.append(("Reverse Charge", "Yes"))
         return cells
 
-    def _meta_table(self, cells: List[Tuple[str, str]], width: float) -> Table:
-        """The strip itself: the cells in one row (or two even rows when there are many), in the template's colours."""
+    def _meta_table(self, cells: List[Tuple[str, str]], width: float, wide: Optional[Tuple[str, str]] = None) -> Table:
+        """The strip itself: the cells in one row (or two even rows when there are many), in the template's colours. `wide` is
+        one more (label, value) that gets a row of its own across the whole strip."""
         t = self.tpl
         count = len(cells)
         per_row = count if count <= 4 else (3 if count <= 6 else 4)        # 5-6 cells: two even rows of three
@@ -5227,6 +5512,10 @@ class PDFGenerator:
                    for label, value in chunk]
             rows.append(row + [""] * (per_row - len(row)))
         style: List[Tuple] = []
+        if wide:
+            rows.append([Paragraph(f"<font size='7' color='{t.label_color}'>{wide[0]}</font><br/><b>{wide[1]}</b>", self.styles["NC"])]
+                        + [""] * (per_row - 1))
+            style.append(("SPAN",(0,len(rows) - 1),(-1,len(rows) - 1)))
         if t.meta_border:
             style.append(("BOX",(0,0),(-1,-1),1,colors.HexColor(t.meta_border)))
         if t.meta_bg:
@@ -5450,12 +5739,24 @@ class PDFGenerator:
             rows.append([Paragraph("Round Off", right), Paragraph(f"{sign} {fmt_money(abs(totals['round_off']))}", right)])
         return rows
 
+    def _position(self, grand_total: float) -> Dict[str, Any]:
+        """What has been settled on this invoice and what is left: the money received (`paid`), the TDS the customer kept
+        back (`tds`) and what credit notes took off (`credit`), then the status, the `balance` still to pay and the `advance`
+        paid beyond it. It is worked out by the rule the database and the invoice screen use (DatabaseManager.settle_invoice),
+        so the printed invoice can never disagree with them."""
+        paid = sum(safe_float(p.get("amount")) for p in self.payments)
+        tds = sum(safe_float(p.get("tds")) for p in self.payments)
+        status, balance, advance, credit = DatabaseManager.settle_invoice(grand_total, safe_float(self.data.get("credit_total")),
+                                                                          paid, tds)
+        return {"paid": paid, "tds": tds, "credit": credit, "status": status, "balance": balance, "advance": advance}
+
     def _build_totals(self, width: float, totals: Dict[str, Any]) -> Table:
         """The totals box. GST is always one CGST and one SGST line (or one IGST line) -- however many rates the
         invoice has; the rate-wise split goes into the GST summary beside it."""
         right = self.styles["Right"]
-        total_paid = sum(safe_float(p.get("amount")) for p in self.payments)
-        _status, balance, credit = DatabaseManager.compute_payment_status(totals["grand_total"], total_paid)
+        # credit notes and TDS count as settled, like the money paid: the same rule as the database and the invoice screen
+        pos = self._position(totals["grand_total"])
+        total_paid, balance, credit = pos["paid"], pos["balance"], pos["advance"]
 
         rows = self._totals_top_rows(totals)
         t = self.tpl
@@ -5466,8 +5767,12 @@ class PDFGenerator:
         else:
             rows.append([Paragraph("<b>Invoice Total</b>", right),
                          Paragraph(f"<b>{fmt_money(totals['grand_total'])}</b>", right)])
+        if pos["credit"] > 0:
+            rows.append([Paragraph("Credit Notes", right), Paragraph(f"- {fmt_money(pos['credit'])}", right)])
         if total_paid > 0:
             rows.append([Paragraph("Total Paid", right), Paragraph(f"- {fmt_money(total_paid)}", right)])
+        if pos["tds"] > 0:
+            rows.append([Paragraph("TDS Deducted", right), Paragraph(f"- {fmt_money(pos['tds'])}", right)])
 
         # Balance Due is never negative -- an overpayment prints as
         # "Advance / Credit" instead, in green, the same way the
@@ -5589,7 +5894,11 @@ class PDFGenerator:
         head = [Paragraph("<b>DATE</b>", hs), Paragraph("<b>MODE</b>", hs)]
         if with_ref:
             head.append(Paragraph("<b>REFERENCE</b>", hs))
-        head += [Paragraph("<b>NOTE</b>", hs), Paragraph("<b>AMOUNT</b>", ParagraphStyle("PHSR", parent=hs, alignment=TA_RIGHT))]
+        with_tds = any(safe_float(p.get("tds")) > 0 for p in self.payments)       # a TDS column appears only when some was kept back
+        head.append(Paragraph("<b>NOTE</b>", hs))
+        if with_tds:
+            head.append(Paragraph("<b>TDS</b>", ParagraphStyle("PHSR", parent=hs, alignment=TA_RIGHT)))
+        head.append(Paragraph("<b>AMOUNT</b>", ParagraphStyle("PHSR", parent=hs, alignment=TA_RIGHT)))
         rows = [head]
         for p in sorted(self.payments, key=lambda x: x.get("payment_date") or ""):
             date_txt = parse_date(p.get("payment_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)
@@ -5597,10 +5906,16 @@ class PDFGenerator:
                    Paragraph(safe_markup(p.get("mode") or "-"), self.styles["Small"])]
             if with_ref:
                 row.append(Paragraph(safe_markup(str(p.get("reference") or "").strip() or "-"), self.styles["Small"]))
-            row += [Paragraph(safe_markup(p.get("note") or "-"), self.styles["Small"]),
-                    Paragraph(f"{CURRENCY_SYMBOL}{safe_float(p.get('amount')):,.2f}", self.styles["SmallRight"])]
+            amount, tds = safe_float(p.get("amount")), safe_float(p.get("tds"))
+            row.append(Paragraph(safe_markup(p.get("note") or "-"), self.styles["Small"]))
+            if with_tds:
+                row.append(Paragraph(f"{CURRENCY_SYMBOL}{tds:,.2f}" if tds > 0 else "-", self.styles["SmallRight"]))
+            row.append(Paragraph("-" if (amount <= 0 and tds > 0) else f"{CURRENCY_SYMBOL}{amount:,.2f}", self.styles["SmallRight"]))
             rows.append(row)
-        shares = [0.19, 0.15, 0.24, 0.24, 0.18] if with_ref else [0.22, 0.20, 0.33, 0.25]
+        if with_tds:
+            shares = [0.14, 0.15, 0.17, 0.18, 0.16, 0.20] if with_ref else [0.18, 0.15, 0.27, 0.20, 0.20]
+        else:
+            shares = [0.19, 0.15, 0.24, 0.24, 0.18] if with_ref else [0.22, 0.20, 0.33, 0.25]
         return Table(rows, colWidths=[width * s_ for s_ in shares], repeatRows=1,
                      style=TableStyle([
             ("BACKGROUND",(0,0),(-1,0),colors.HexColor(self.tpl.pay_head_bg)),
@@ -5610,6 +5925,84 @@ class PDFGenerator:
             ("TOPPADDING",(0,0),(-1,-1),self._g(3)),   ("BOTTOMPADDING",(0,0),(-1,-1),self._g(3)),
             ("LEFTPADDING",(0,0),(-1,-1),6),  ("RIGHTPADDING",(0,0),(-1,-1),6),
         ]))
+
+    def _build_payment_plan(self, width: float) -> Optional[Table]:
+        """The payment plan as a table -- each instalment with its due date and amount and, once something has been paid,
+        whether it is paid. None when the document has no plan (or is free or cancelled)."""
+        d = self.data
+        if d.get("is_complimentary") or d.get("is_cancelled"):
+            return None
+        totals = DatabaseManager.totals_for(d, self._items())
+        plan = plan_fit(d.get("plan"), totals["grand_total"])
+        if not plan:
+            return None
+        pos = self._position(totals["grand_total"])
+        settled = pos["paid"] + pos["tds"] + pos["credit"]
+        started = settled > 0.004                           # the status column appears once something has been paid
+        steps = plan_progress(plan, settled)
+        hs = ParagraphStyle("PHS", parent=self.styles["Small"], textColor=colors.HexColor(self.tpl.pay_head_fg))
+        hsr = ParagraphStyle("PHSR", parent=hs, alignment=TA_RIGHT)
+        head = [Paragraph("<b>INSTALMENT</b>", hs), Paragraph("<b>DUE DATE</b>", hs), Paragraph("<b>AMOUNT</b>", hsr)]
+        if started:
+            head.append(Paragraph("<b>STATUS</b>", hsr))
+        done = "Settled" if pos["credit"] > 0 else "Paid"      # (credit notes count too, so "Paid" would not be quite right)
+        rows = [head]
+        for number, step in enumerate(steps, start=1):
+            row = [Paragraph(safe_markup(step["label"] or f"Instalment {number}"), self.styles["Small"]),
+                   Paragraph(day_text(step["due"]) or "-", self.styles["Small"]),
+                   Paragraph(fmt_money(step["amount"]), self.styles["SmallRight"])]
+            if started:
+                word = done if step["open"] <= 0.004 else ("Part paid" if step["paid"] > 0.004 else "To pay")
+                row.append(Paragraph(word, self.styles["SmallRight"]))
+            rows.append(row)
+        shares = [0.34, 0.22, 0.22, 0.22] if started else [0.46, 0.27, 0.27]
+        return Table(rows, colWidths=[width * s_ for s_ in shares], repeatRows=1,
+                     style=TableStyle([
+            ("BACKGROUND",(0,0),(-1,0),colors.HexColor(self.tpl.pay_head_bg)),
+            ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+            ("LINEBELOW",(0,0),(-1,-2),0.5,colors.HexColor("#F3F4F6")),
+            ("LINEBELOW",(0,-1),(-1,-1),0.8,colors.HexColor("#E5E7EB")),
+            ("TOPPADDING",(0,0),(-1,-1),self._g(3)),   ("BOTTOMPADDING",(0,0),(-1,-1),self._g(3)),
+            ("LEFTPADDING",(0,0),(-1,-1),6),  ("RIGHTPADDING",(0,0),(-1,-1),6),
+        ]))
+
+    def _exact_qr(self) -> Optional[List[Any]]:
+        """The QR code that asks for an exact amount -- the code with a line under it saying how much (and, under a payment
+        plan, for which instalment) -- as flowables for the payment box. The amount is what is still to pay when the invoice is
+        printed: all that has fallen due under a payment plan (the next instalment when none has), or the whole balance.
+        The code holds the UPI ID, the business name, that amount and the invoice number, so the customer's UPI app fills
+        them in and nothing can be mistyped.
+
+        None when it does not apply: Settings has it off, the UPI ID is missing or not a real one, the amounts are not in
+        rupees, nothing is left to pay, or the invoice prints no QR code at all (the picture of a QR code added in Settings is
+        then printed as before)."""
+        d = self.data
+        if (not self.EXACT_QR or self.sample or str(CURRENCY_SYMBOL).strip().casefold() not in RUPEE_SYMBOLS
+                or not self.config.get("pdf_settings", {}).get("exact_upi_qr", True) or not self._should_show_qr()):
+            return None
+        upi_id = _real_value(self.config.get("payment_details", {}).get("upi_id"), _SAMPLE_UPI_ID)
+        if not is_valid_upi_id(upi_id):
+            return None
+        totals = DatabaseManager.totals_for(d, self._items())
+        pos = self._position(totals["grand_total"])
+        if pos["balance"] <= 0:
+            return None
+        dues = invoice_dues(dict(d, balance_due=pos["balance"], total_paid=pos["paid"], tds_total=pos["tds"],
+                                 credit_total=pos["credit"], plan=plan_json(plan_fit(d.get("plan"), totals["grand_total"]))))
+        amount = min(pos["balance"], dues["now"])
+        if amount <= 0:
+            return None
+        drawing = pay_qr_drawing(upi_pay_link(upi_id, d.get("your_name") or compose_your_name(self.config), amount,
+                                              f"Invoice {d.get('invoice_number') or ''}"), 2.4 * cm)
+        if drawing is None:
+            return None
+        caption = f"Scan to pay<br/><b>{fmt_money(amount)}</b>"
+        steps = dues["now_steps"]
+        if steps and amount < pos["balance"] - 0.005:       # under a payment plan the code asks for what is due now, not all of it
+            names = [step["label"] for step in steps if step["label"]]
+            caption += "<br/>" + safe_markup(names[0] if (len(steps) == 1 and names) else "Instalments due now")
+        style = ParagraphStyle("QRAsk", parent=self.styles["Small"], alignment=TA_CENTER, fontSize=7, leading=8.5)
+        return [drawing, Spacer(1, 2), Paragraph(caption, style)]
 
     def _invoice_needs_payment(self) -> bool:
         """Whether there's still money owed on this invoice -- the shared
@@ -5661,12 +6054,13 @@ class PDFGenerator:
     def _build_payment_box(self, width: float) -> Optional[Table]:
         """PAYMENT DETAILS: bank / UPI lines, with the UPI QR code beside them when it prints."""
         rows = self._payment_rows()
-        qr = self._asset("upi_qr_code") if self._should_show_qr() else None
-        if not rows and not qr:
+        ask = self._exact_qr()                  # the QR code that holds the amount still to pay (else the picture added in Settings)
+        qr = None if ask else (self._asset("upi_qr_code") if self._should_show_qr() else None)
+        if not rows and not qr and not ask:
             return None
         if not rows:
             rows = [("", "Scan to pay.")]
-        qr_w = 2.6 * cm if qr else 0.0
+        qr_w = 3.0 * cm if ask else (2.6 * cm if qr else 0.0)
         inner_w = width - qr_w - 20                                  # the box's own padding
         label_w = 1.9 * cm
         # a row without a label (the payment notes) is one cell across both columns -- a span shows its FIRST cell
@@ -5679,14 +6073,17 @@ class PDFGenerator:
                                        [("SPAN",(0,i),(1,i)) for i, (label, _v) in enumerate(rows) if not label]))
         cells: List[Any] = [[Paragraph("PAYMENT DETAILS", self.styles["Caption"]), Spacer(1, 3), lines]]
         col_widths = [inner_w + 20 - qr_w]
-        if qr:
+        if ask:
+            cells.append(ask)
+            col_widths.append(qr_w)
+        elif qr:
             cells.append(Image(str(qr), 2.2*cm, 2.2*cm, kind="proportional"))
             col_widths.append(qr_w)
         t = self.tpl
         style: List[Tuple] = [("VALIGN",(0,0),(-1,-1),"TOP"), ("LEFTPADDING",(0,0),(-1,-1),10), ("RIGHTPADDING",(0,0),(-1,-1),10),
                               ("TOPPADDING",(0,0),(-1,-1),self._g(8)), ("BOTTOMPADDING",(0,0),(-1,-1),self._g(8)),
                               ("BOX",(0,0),(-1,-1),0.8,colors.HexColor(t.meta_border or "#E5E7EB"))]
-        if qr:
+        if qr or ask:
             style += [("ALIGN",(1,0),(1,0),"CENTER"), ("LEFTPADDING",(1,0),(1,0),0)]
         if t.meta_bg:
             style.append(("BACKGROUND",(0,0),(-1,-1),colors.HexColor(t.meta_bg)))
@@ -5919,6 +6316,9 @@ class PDFGenerator:
         if history := self._build_payment_history(width):
             story += [Spacer(1, gap(0.35*cm)), CondPageBreak(2.5*cm), Paragraph("Payment History", self.styles["Caption"]),
                       Spacer(1, gap(0.12*cm)), history]
+        if schedule := self._build_payment_plan(width):
+            story += [Spacer(1, gap(0.35*cm)), CondPageBreak(2.5*cm), Paragraph(self.PLAN_CAPTION, self.styles["Caption"]),
+                      Spacer(1, gap(0.12*cm)), schedule]
         if footer := self._build_footer_section(width):
             story += [Spacer(1, gap(0.4*cm)), KeepTogether([footer])]
         # Internal notes (self.data["notes"]) are intentionally never printed
@@ -6078,12 +6478,13 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
     into age groups.
 
     A credit note (a `payments` row with kind "credit_note": see DatabaseManager.get_client_ledger_rows) lowers the balance
-    like a payment does, and is counted apart as "credited".
+    like a payment does, and is counted apart as "credited". So is the TDS a customer kept back (kind "tds"): it lowers the
+    balance but is no money received, and is counted apart as "tds".
 
-    Returns: start, end, as_at, today, opening, billed, received, credited, closing, entries, open_items, open_total, credit,
-    ageing [(heading, paise)], invoice_count, payment_count and credit_note_count. An entry is a dict: date, kind ("invoice",
-    "payment" or "credit_note"), number (of the invoice), debit, credit, balance, due_date, mode, reference and note.
-    Closing always equals open_total - credit."""
+    Returns: start, end, as_at, today, opening, billed, received, credited, tds, closing, entries, open_items, open_total,
+    credit, ageing [(heading, paise)], invoice_count, payment_count, credit_note_count and tds_count. An entry is a dict:
+    date, kind ("invoice", "payment", "credit_note" or "tds"), number (of the invoice), debit, credit, balance, due_date,
+    mode, reference and note. Closing always equals open_total - credit."""
     today = today or datetime.date.today()
     as_at = min(end, today)
     unknown_day = datetime.date.min                      # a date that cannot be read counts as "long ago"
@@ -6095,7 +6496,7 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
         day = _db_date(inv.get("invoice_date")) or unknown_day
         total = _paise(inv.get("grand_total"))
         due = _db_date(inv.get("due_date"))
-        info[number] = {"number": number, "date": day, "due": due, "total": total, "paid": 0, "credited": 0}
+        info[number] = {"number": number, "date": day, "due": due, "total": total, "paid": 0, "credited": 0, "tds": 0}
         if day <= end:
             docs.append((day, 0, number, seq, {"kind": "invoice", "number": number, "debit": total, "credit": 0,
                                                "due_date": due, "mode": "", "reference": "", "note": ""}))
@@ -6105,12 +6506,12 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
         amount = _paise(pay.get("amount"))
         if day > end:
             continue
-        is_credit = pay.get("kind") == "credit_note"                 # a credit note lowers the balance like a payment does
+        kind = {"credit_note": "credit_note", "tds": "tds"}.get(pay.get("kind"), "payment")   # credit notes and TDS lower the balance like a payment
         if number in info:
-            info[number]["credited" if is_credit else "paid"] += amount
+            info[number]["paid" if kind == "payment" else "credited" if kind == "credit_note" else "tds"] += amount
         else:
             unplaced += amount
-        docs.append((day, 1, number, seq, {"kind": "credit_note" if is_credit else "payment", "number": number, "debit": 0,
+        docs.append((day, 1, number, seq, {"kind": kind, "number": number, "debit": 0,
                                            "credit": amount, "due_date": None, "mode": str(pay.get("mode") or "").strip(),
                                            "reference": str(pay.get("reference") or "").strip(),
                                            "note": str(pay.get("note") or "").strip()}))
@@ -6126,14 +6527,15 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
     billed = sum(e["debit"] for e in entries)
     received = sum(e["credit"] for e in entries if e["kind"] == "payment")
     credited = sum(e["credit"] for e in entries if e["kind"] == "credit_note")
+    tds = sum(e["credit"] for e in entries if e["kind"] == "tds")
 
     open_items: List[Dict[str, Any]] = []
     open_total, credit = 0, unplaced
     for item in info.values():
         if item["date"] > end:
-            credit += item["paid"] + item["credited"]    # paid before the date the invoice carries
+            credit += item["paid"] + item["credited"] + item["tds"]    # paid before the date the invoice carries
             continue
-        owing = item["total"] - item["paid"] - item["credited"]
+        owing = item["total"] - item["paid"] - item["credited"] - item["tds"]
         if owing > 0:
             late = max(0, (as_at - item["due"]).days) if item["due"] else 0
             open_items.append({**item, "balance": owing, "days_late": late})
@@ -6144,11 +6546,12 @@ def build_statement(invoices: List[Dict[str, Any]], payments: List[Dict[str, Any
     ageing = [(heading, sum(i["balance"] for i in open_items if low <= i["days_late"] <= high))
               for heading, low, high in STATEMENT_AGE_GROUPS]
     return {"start": start, "end": end, "as_at": as_at, "today": today, "opening": opening, "billed": billed,
-            "received": received, "credited": credited, "closing": opening + billed - received - credited,
+            "received": received, "credited": credited, "tds": tds, "closing": opening + billed - received - credited - tds,
             "entries": entries, "open_items": open_items, "open_total": open_total, "credit": credit, "ageing": ageing,
             "invoice_count": sum(1 for e in entries if e["kind"] == "invoice"),
             "payment_count": sum(1 for e in entries if e["kind"] == "payment"),
-            "credit_note_count": sum(1 for e in entries if e["kind"] == "credit_note")}
+            "credit_note_count": sum(1 for e in entries if e["kind"] == "credit_note"),
+            "tds_count": sum(1 for e in entries if e["kind"] == "tds")}
 
 
 class StatementGenerator(PDFGenerator):
@@ -6161,6 +6564,7 @@ class StatementGenerator(PDFGenerator):
 
     FILE_PREFIX  = "Statement"
     CLIENT_LABEL = "CUSTOMER"
+    EXACT_QR     = False                       # it covers many invoices: the picture from Settings is printed
     _RED, _GREEN = "#DC2626", "#059669"
 
     def __init__(self, client: Dict[str, str], statement: Dict[str, Any], config: Dict[str, Any],
@@ -6234,6 +6638,8 @@ class StatementGenerator(PDFGenerator):
         figures = [("Opening Balance", s["opening"]), ("Invoiced", s["billed"]), ("Payments Received", s["received"])]
         if s.get("credited"):                                   # credit notes get a figure of their own when there are any
             figures.append(("Credit Notes", s["credited"]))
+        if s.get("tds"):                                        # so does the TDS the customer kept back
+            figures.append(("TDS Deducted", s["tds"]))
         figures.append(("Amount Due" if closing >= 0 else "Advance / Credit", abs(closing)))
         last = len(figures) - 1
         cells = [[Paragraph(label, end_label if n == last else label_style),
@@ -6271,20 +6677,23 @@ class StatementGenerator(PDFGenerator):
                 if e["kind"] == "credit_note":
                     title = f"Credit note {safe_markup(e['reference'])}" if e["reference"] else "Credit note"
                     about = [f"Against invoice {safe_markup(e['number'])}"]
+                elif e["kind"] == "tds":
+                    title = "TDS deducted by the customer"
+                    about = [f"For invoice {safe_markup(e['number'])}"]
                 else:
                     title = "Payment received" + (f" ({safe_markup(e['mode'])})" if e["mode"] else "")
                     about = [f"For invoice {safe_markup(e['number'])}"]
-                if e["reference"] and e["kind"] != "credit_note":
+                if e["reference"] and e["kind"] == "payment":
                     about.append(f"Ref: {safe_markup(e['reference'])}")
                 if e["note"]:
                     about.append(safe_markup(e["note"]))
                 details = [Paragraph(f"<b>{title}</b>", normal), Paragraph("  ·  ".join(about), small)]
                 lines.append((self._day(e["date"]), details, "", _paise_text(e["credit"]), _paise_text(e["balance"]), False))
         lines.append(("", [Paragraph("<b>Closing balance</b>", normal)], _paise_text(s["billed"]),
-                      _paise_text(s["received"] + s.get("credited", 0)), _paise_text(s["closing"]), True))
+                      _paise_text(s["received"] + s.get("credited", 0) + s.get("tds", 0)), _paise_text(s["closing"]), True))
 
         date_w = max(2.2 * cm, max(self._text_width(line[0], 9) for line in lines) + 16)
-        paid_head = "PAID / CREDITED" if s.get("credited") else "PAID"
+        paid_head = "PAID / CREDITED" if (s.get("credited") or s.get("tds")) else "PAID"
         money_w = [self._fit_column([line[i] for line in lines], head, 2.3 * cm)
                    for i, head in ((2, "INVOICED"), (3, paid_head), (4, "BALANCE"))]
         fixed = date_w + sum(money_w)
@@ -6318,8 +6727,9 @@ class StatementGenerator(PDFGenerator):
         head_right = ParagraphStyle("PHSR", parent=head, alignment=TA_RIGHT)
         cell = ParagraphStyle("UnpaidCell", parent=self.styles["NC"], fontSize=8.5, leading=10.5)
         cell_right = ParagraphStyle("UnpaidCellR", parent=cell, alignment=TA_RIGHT)
-        paid_head = "PAID / CREDITED" if any(i.get("credited") for i in items) else "PAID"
-        texts = [[_paise_text(i["total"]) for i in items], [_paise_text(i["paid"] + i.get("credited", 0)) for i in items],
+        paid_head = "PAID / CREDITED" if any(i.get("credited") or i.get("tds") for i in items) else "PAID"
+        texts = [[_paise_text(i["total"]) for i in items],
+                 [_paise_text(i["paid"] + i.get("credited", 0) + i.get("tds", 0)) for i in items],
                  [_paise_text(i["balance"]) for i in items]]
         money_w = [self._fit_column(col, heading, 2.3 * cm, 8.5) for col, heading in
                    zip(texts, ("INVOICE TOTAL", paid_head, "BALANCE DUE"))]
@@ -6983,6 +7393,8 @@ class QuotationGenerator(PDFGenerator):
     FILE_PREFIX  = "Quotation"
     CLIENT_LABEL = "PREPARED FOR"
     TOTAL_LABEL  = "Quotation Total"           # the last line of the totals box
+    EXACT_QR     = False                       # an offer asks for no money yet
+    PLAN_CAPTION = "Proposed Payment Schedule"
 
     def __init__(self, data: Dict[str, Any], config: Dict[str, Any], out_dir: Optional[Path] = None):
         super().__init__(data, config, payments=[], out_dir=out_dir or QUOTATIONS_DIR)
@@ -10592,17 +11004,44 @@ class RecordPaymentDialog(_EditDialog):
         self.invoice_number = number
         self.on_saved = on_saved
         self.balance = max(0.0, safe_float(invoice.get("balance_due")))
+        dues = invoice_dues(invoice)
+        self.due_now = dues["now"]                          # all that has fallen due; with a payment plan, the next instalment
+        self._amount_touched = False
 
         who = str(invoice.get("bill_to") or "").strip()
-        self._root.insertWidget(1, make_label(f"{who}  •  Still to pay: {fmt_money(self.balance)}" if who
-                                              else f"Still to pay: {fmt_money(self.balance)}", "muted", wrap=True))
+        info = f"{who}  •  Still to pay: {fmt_money(self.balance)}" if who else f"Still to pay: {fmt_money(self.balance)}"
+        if dues["steps"] and abs(self.due_now - self.balance) > 0.004:
+            names = ", ".join(s["label"] or "next instalment" for s in dues["now_steps"])
+            info += f"  •  Due now: {fmt_money(self.due_now)} ({names})"
+        self._root.insertWidget(1, make_label(info, "muted", wrap=True))
 
         self.date_edit = make_date_edit()
         advance_on_enter(self.date_edit)
         self._add_field("Date received", self.date_edit)
 
-        self.amount_edit = make_money_edit(self.balance, 180, "How much money you received")
-        self._add_field("Amount received", self.amount_edit)
+        self.amount_edit = make_money_edit(self.due_now, 180, "How much money you received")
+        self.amount_edit.textEdited.connect(self._amount_typed)
+        self._add_field("Amount received", self.amount_edit, space_after=6)
+
+        # TDS: a customer may keep back tax and pay the rest. It settles part of the invoice but is no money received, so it
+        # has its own box (shown at once for an invoice that has TDS on it, else after a click, so most payments stay simple)
+        self.tds_link = make_button("The customer deducted TDS…", "link", self._show_tds,
+                                    tooltip="Some customers keep back tax (TDS) and pay you the rest. Click to write it down.")
+        self.tds_link.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        link_row = QHBoxLayout()
+        link_row.addWidget(self.tds_link)
+        link_row.addStretch()
+        self._root.addLayout(link_row)
+        self.tds_caption = make_label("TDS deducted by the customer", "h3")
+        self.tds_edit = make_money_edit(0.0, 180, "The tax the customer kept back. It counts towards the invoice but is not money you received.")
+        self.tds_edit.textEdited.connect(self._tds_typed)
+        self.tds_edit.setAccessibleName("TDS deducted by the customer")
+        self.tds_caption.setBuddy(self.tds_edit)
+        self._root.addWidget(self.tds_caption)
+        self._root.addSpacing(4)
+        self._root.addWidget(self.tds_edit)
+        self._root.addSpacing(12)
+        self._set_tds_visible(safe_float(invoice.get("tds_total")) > 0)
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(payment_mode_names())
@@ -10644,6 +11083,26 @@ class RecordPaymentDialog(_EditDialog):
         self.amount_edit.setFocus()
         self.amount_edit.selectAll()
 
+    def _set_tds_visible(self, visible: bool) -> None:
+        self.tds_link.setVisible(not visible)
+        self.tds_caption.setVisible(visible)
+        self.tds_edit.setVisible(visible)
+        if self.isVisible():
+            self.adjustSize()
+
+    def _show_tds(self) -> None:
+        self._set_tds_visible(True)
+        self.tds_edit.setFocus()
+        self.tds_edit.selectAll()
+
+    def _amount_typed(self, _text: str = "") -> None:
+        self._amount_touched = True
+
+    def _tds_typed(self, text: str = "") -> None:
+        """While the amount received is still the one that was offered, it follows the TDS: what is paid is what is due less the TDS."""
+        if not self._amount_touched:
+            self.amount_edit.setText(f"{max(0.0, self.due_now - safe_float(text)):.2f}")
+
     def _on_mode_changed(self, mode: str) -> None:
         """The reference box asks for what the chosen payment method has: a UTR, a cheque number, a reference ..."""
         spec = payment_reference_spec(mode)
@@ -10675,30 +11134,333 @@ class RecordPaymentDialog(_EditDialog):
 
     def _save(self):
         amount = safe_float(self.amount_edit.text())
-        if amount <= 0:
-            Messagebox.show_error("Check the amount", "Please enter how much money was received (more than zero).", parent=self)
+        tds = safe_float(self.tds_edit.text()) if self.tds_edit.isVisible() else 0.0
+        if amount <= 0 and tds <= 0:
+            Messagebox.show_error("Check the amount", "Please enter how much money was received (more than zero)"
+                                  + (", or the TDS the customer deducted." if self.tds_edit.isVisible() else "."), parent=self)
             self.amount_edit.setFocus()
             return
         mode = self.mode_combo.currentText()
         reference = self.reference_edit.text().strip() if payment_reference_spec(mode) is not None else ""
-        if problem := payment_reference_problem(mode, reference):
+        if amount > 0 and (problem := payment_reference_problem(mode, reference)):
             Messagebox.show_error("Check the reference", problem, parent=self)
             self.reference_edit.setFocus()
             return
-        if amount - self.balance > 0.005 and not Messagebox.yesno(
+        if amount + tds - self.balance > 0.005 and not Messagebox.yesno(
                 "More than is owed",
-                f"{fmt_money(amount)} is more than the {fmt_money(self.balance)} still to pay on this invoice.\n"
+                f"{fmt_money(amount + tds)} is more than the {fmt_money(self.balance)} still to pay on this invoice.\n"
                 "The extra will be shown as an advance (credit).\n\nRecord it anyway?", parent=self):
             self.amount_edit.setFocus()
             return
         payment = {"amount": amount, "payment_date": date_edit_db(self.date_edit), "mode": mode,
-                   "reference": reference, "note": self.note_edit.text().strip()}
+                   "reference": reference if amount > 0 else "", "note": self.note_edit.text().strip(), "tds": tds}
         ok, why = self.db_manager.add_payment(self.invoice_number, payment)
         if not ok:
             Messagebox.show_error("The payment could not be saved", why or "Something went wrong.", parent=self)
             return
         self.accept()
         self.on_saved(payment)
+
+
+_PLAN_SHARE_W, _PLAN_AMOUNT_W = 84, 124       # the widths of the share and amount boxes in the payment plan window
+
+
+class _PlanRow(QWidget):
+    """One instalment in the payment plan window: its name, its share of the total (percent), its amount and the day it is due."""
+    changed = Signal()
+    remove_requested = Signal(object)
+
+    def __init__(self, total: float, label: str = "", amount: float = 0.0, due: Optional[str] = None,
+                 share: Optional[float] = None, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.total = float(total)
+        self.share: Optional[float] = share           # the share it was given (None: it was given an amount)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 3, 0, 3)
+        lay.setSpacing(_ROW_GAP)
+        self.name_edit = QLineEdit(label)
+        self.name_edit.setMaxLength(PLAN_LABEL_MAX)
+        self.name_edit.setPlaceholderText("Name, for example Booking deposit")
+        self.name_edit.setAccessibleName("Name of the instalment")
+        advance_on_enter(self.name_edit)
+        lay.addWidget(self.name_edit, 1)
+        self.share_edit = QLineEdit()
+        self.share_edit.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.share_edit.setFixedWidth(_PLAN_SHARE_W)
+        self.share_edit.setAccessibleName("Share of the total, in percent")
+        self.share_edit.setToolTip("Its share of the total, in percent. Type a percent and the amount follows.")
+        restrict_to_decimal(self.share_edit, 2)
+        advance_on_enter(self.share_edit)
+        lay.addWidget(self.share_edit)
+        self.amount_edit = make_money_edit(amount, _PLAN_AMOUNT_W, "How much is paid in this instalment")
+        self.amount_edit.setAccessibleName("Amount of the instalment")
+        lay.addWidget(self.amount_edit)
+        self.due_edit = make_date_edit()
+        if due:
+            set_date_edit_from_db(self.due_edit, due)
+        self.due_edit.setFixedWidth(_DATE_W)
+        self.due_edit.setAccessibleName("Date the instalment is due")
+        advance_on_enter(self.due_edit)
+        lay.addWidget(self.due_edit)
+        self.remove_btn = make_button("✕", "danger-outline", tooltip="Remove this instalment")
+        self.remove_btn.setFixedWidth(_REMOVE_W)
+        set_flag(self.remove_btn, "glyph", True)
+        self.remove_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.remove_btn.clicked.connect(self._on_remove)
+        lay.addWidget(self.remove_btn)
+        self._show_share()
+        self.amount_edit.textEdited.connect(self._amount_typed)
+        self.share_edit.textEdited.connect(self._share_typed)
+        self.due_edit.dateChanged.connect(self._date_changed)
+
+    def _show_share(self) -> None:
+        amount = safe_float(self.amount_edit.text())
+        percent = self.share if self.share is not None else (amount / self.total * 100.0 if self.total > 0 else 0.0)
+        self.share_edit.setText(f"{percent:.2f}")
+
+    def _amount_typed(self, _text: str = "") -> None:
+        self.share = None                                 # an amount was typed: the share follows from it
+        self._show_share()
+        self.changed.emit()
+
+    def _share_typed(self, text: str = "") -> None:
+        self.share = min(100.0, max(0.0, safe_float(text)))      # a share was typed: the amount follows from it
+        amount = _round2(Decimal(str(self.total)) * Decimal(str(self.share)) / 100)
+        self.amount_edit.setText(f"{amount:.2f}")
+        self.changed.emit()
+
+    def _date_changed(self, _date=None) -> None:
+        self.changed.emit()
+
+    def _on_remove(self, _checked: bool = False) -> None:
+        self.remove_requested.emit(self)
+
+    def set_amount(self, amount: float) -> None:
+        self.share = None
+        self.amount_edit.setText(f"{amount:.2f}")
+        self._show_share()
+        self.changed.emit()
+
+    def amount(self) -> float:
+        return float(_round2(safe_float(self.amount_edit.text())))
+
+    def focus_widgets(self) -> List[QWidget]:
+        return [self.name_edit, self.share_edit, self.amount_edit, self.due_edit]
+
+    def values(self) -> Dict[str, Any]:
+        amount = self.amount()
+        percent = self.share if self.share is not None else (amount / self.total * 100.0 if self.total > 0 else 0.0)
+        return {"label": " ".join(self.name_edit.text().split()), "pct": round(percent, 6), "amount": amount,
+                "due": date_edit_db(self.due_edit)}
+
+
+class PaymentPlanDialog(_EditDialog):
+    """A window to share what an invoice (or a quotation) comes to over instalments: a booking deposit, then the rest on the
+    dates the person agreed with the customer. Quick plans (50 / 50, 50 / 40 / 10 ...) fill it in; every name, share, amount
+    and date can be changed, and the instalments must add up to the total. After the window was accepted `self.plan` holds
+    the plan (as plan_rows() gives it: in the order the dates fall due)."""
+
+    QUICK_PLANS: Tuple[Tuple[str, Tuple[float, ...]], ...] = (("50 / 50", (50, 50)), ("50 / 40 / 10", (50, 40, 10)),
+                                                              ("30 / 40 / 30", (30, 40, 30)))
+
+    def __init__(self, parent, total: float, invoice_date: str, event_date: str = "", plan: Any = None, noun: str = "invoice"):
+        super().__init__(parent, "Payment Plan", f"Payment plan for this {noun}", width=730)
+        self.total = float(_round2(total))
+        self.noun = noun
+        self.invoice_date = str(invoice_date or "")
+        self.event_date = str(event_date or "")
+        self.plan: List[Dict[str, Any]] = []
+        self._rows: List[_PlanRow] = []
+        self._root.addWidget(make_label(
+            f"The {noun} comes to {fmt_money(self.total)}. Share it over the dates you agreed with your customer: for example a "
+            "booking deposit now and the rest closer to the event. The instalments must add up to the total.", "muted", wrap=True))
+        self._root.addSpacing(10)
+
+        quick = QHBoxLayout()
+        quick.setSpacing(8)
+        quick.addWidget(make_label("Quick plans:", "h3"))
+        self._quick_buttons: List[QPushButton] = []
+        for caption, shares in self.QUICK_PLANS:
+            button = make_button(caption, "secondary-outline", lambda s=shares: self._apply_shares(s),
+                                 tooltip=f"Share the total as {caption} (in percent), with dates to start from")
+            self._quick_buttons.append(button)
+            quick.addWidget(button)
+        quick.addSpacing(8)
+        quick.addWidget(make_label("or", "muted"))
+        self.parts_spin = QSpinBox()
+        self.parts_spin.setRange(2, PLAN_MAX_ROWS)
+        self.parts_spin.setValue(3)
+        self.parts_spin.setAccessibleName("Number of equal parts")
+        guard_wheel(self.parts_spin)
+        quick.addWidget(self.parts_spin)
+        quick.addWidget(make_label("equal parts", "muted"))
+        self.equal_btn = make_button("Split", "secondary-outline", self._apply_equal,
+                                     tooltip="Share the total into this many equal parts")
+        quick.addWidget(self.equal_btn)
+        quick.addStretch()
+        self._root.addLayout(quick)
+        self._root.addSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(_ROW_GAP)
+        head.addWidget(make_label("NAME", "section"), 1)
+        share_hdr = make_label("SHARE %", "section", align=Qt.AlignmentFlag.AlignCenter)
+        share_hdr.setFixedWidth(_PLAN_SHARE_W)
+        head.addWidget(share_hdr)
+        amount_hdr = make_label("AMOUNT", "section", align=Qt.AlignmentFlag.AlignCenter)
+        amount_hdr.setFixedWidth(_PLAN_AMOUNT_W)
+        head.addWidget(amount_hdr)
+        due_hdr = make_label("DUE DATE", "section")
+        due_hdr.setFixedWidth(_DATE_W)
+        head.addWidget(due_hdr)
+        head.addSpacing(_REMOVE_W)
+        self._root.addLayout(head)
+        self._root.addSpacing(4)
+        self._root.addWidget(hline())
+        self.rows_layout = QVBoxLayout()
+        self.rows_layout.setSpacing(0)
+        self._root.addLayout(self.rows_layout)
+        self._root.addSpacing(8)
+
+        tools = QHBoxLayout()
+        self.add_btn = make_button("＋  Add Instalment", "secondary-outline", self._add_clicked)
+        tools.addWidget(self.add_btn)
+        self.balance_btn = make_button("Balance the last row", "secondary-outline", self._balance_last,
+                                       tooltip="Put whatever is still missing from the total into the last instalment")
+        tools.addWidget(self.balance_btn)
+        tools.addStretch()
+        self._root.addLayout(tools)
+        self._root.addSpacing(8)
+        self.left_lbl = make_label("", "h3", wrap=True)
+        self._root.addWidget(self.left_lbl)
+        self._root.addSpacing(14)
+        self._add_buttons("💾  Save Plan", self._save)
+        self.save_btn.setToolTip("Keep this payment plan")
+
+        existing = plan_fit(plan, self.total) if plan else []
+        if existing:
+            for step in existing:
+                self._add_row(step["label"], step["amount"], step["due"])
+        else:
+            self._apply_shares(self.QUICK_PLANS[0][1])          # a new plan starts as a booking deposit and the balance
+        self._rows[0].amount_edit.setFocus()
+
+    # ---- the rows ------------------------------------------------------------------------------------------------ #
+    def _start(self) -> datetime.date:
+        return _db_date(self.invoice_date) or datetime.date.today()
+
+    def _add_row(self, label: str = "", amount: float = 0.0, due: Optional[str] = None, share: Optional[float] = None) -> _PlanRow:
+        row = _PlanRow(self.total, label, amount, due or self._start().strftime(DB_DATE_FORMAT), share)
+        row.changed.connect(self._refresh)
+        row.remove_requested.connect(self._remove_row)
+        self.rows_layout.addWidget(row)
+        self._rows.append(row)
+        self._refresh()
+        self._restore_tab_order()
+        return row
+
+    def _clear_rows(self) -> None:
+        for row in list(self._rows):
+            self.rows_layout.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+        self._rows.clear()
+
+    def _remove_row(self, row: _PlanRow) -> None:
+        if row not in self._rows or len(self._rows) <= 1:
+            return
+        self._rows.remove(row)
+        self.rows_layout.removeWidget(row)
+        row.setParent(None)
+        row.deleteLater()
+        self._refresh()
+        self._restore_tab_order()
+
+    def _add_clicked(self) -> None:
+        if len(self._rows) >= PLAN_MAX_ROWS:
+            return
+        left = _round2(self.total) - sum((_round2(r.amount()) for r in self._rows), Decimal("0"))
+        last = _db_date(self._rows[-1].values()["due"]) if self._rows else None
+        due = ((last or self._start()) + datetime.timedelta(days=15)).strftime(DB_DATE_FORMAT)
+        row = self._add_row("", float(left) if left > 0 else 0.0, due)
+        row.name_edit.setFocus()
+
+    def _apply_shares(self, shares: Iterable[float]) -> None:
+        """Starts the plan again from shares of the total (50, 40, 10 ...): names, amounts and dates to start from."""
+        shares = list(shares)
+        count = len(shares)
+        amounts = _allocate_2dp(_round2(self.total), [Decimal(str(s)) for s in shares])
+        dates = plan_default_dates(count, self._start(), _db_date(self.event_date))
+        names = plan_default_labels(count)
+        self._clear_rows()
+        for n in range(count):
+            self._add_row(names[n], float(amounts[n]), dates[n], share=float(shares[n]))
+
+    def _apply_equal(self) -> None:
+        count = self.parts_spin.value()
+        self._apply_shares([100.0 / count] * count)
+
+    def _balance_last(self) -> None:
+        if not self._rows:
+            return
+        others = sum((_round2(r.amount()) for r in self._rows[:-1]), Decimal("0"))
+        self._rows[-1].set_amount(float(max(Decimal("0"), _round2(self.total) - others)))
+
+    def _refresh(self) -> None:
+        placed = sum((_round2(r.amount()) for r in self._rows), Decimal("0"))
+        gap = _round2(self.total) - placed
+        if abs(gap) < Decimal("0.005"):
+            self.left_lbl.setText("✓  The instalments add up to the total.")
+            _retone(self.left_lbl, "success")
+        elif gap > 0:
+            self.left_lbl.setText(f"{fmt_money(gap)} of the total is not in the plan yet. Change an amount, or press "
+                                  "\u201cBalance the last row\u201d.")
+            _retone(self.left_lbl, "danger")
+        else:
+            self.left_lbl.setText(f"The instalments are {fmt_money(-gap)} more than the total. Change an amount, or press "
+                                  "\u201cBalance the last row\u201d.")
+            _retone(self.left_lbl, "danger")
+        self.add_btn.setEnabled(len(self._rows) < PLAN_MAX_ROWS)
+        for row in self._rows:
+            row.remove_btn.setEnabled(len(self._rows) > 1)
+
+    def _restore_tab_order(self) -> None:
+        chain: List[QWidget] = list(self._quick_buttons) + [self.parts_spin, self.equal_btn]
+        for row in self._rows:
+            chain.extend(row.focus_widgets())
+        chain.extend([self.add_btn, self.balance_btn, self.save_btn, self.cancel_btn])
+        for first, second in zip(chain, chain[1:]):
+            QWidget.setTabOrder(first, second)
+
+    # ---- saving -------------------------------------------------------------------------------------------------- #
+    def _save(self) -> None:
+        rows = [r.values() for r in self._rows]
+        start = self._start().strftime(DB_DATE_FORMAT)
+        names = plan_default_labels(len(rows))
+        for number, (row, values) in enumerate(zip(self._rows, rows), start=1):
+            if values["amount"] <= 0:
+                Messagebox.show_error("Check the amount", f"Instalment {number} needs an amount above zero.", parent=self)
+                row.amount_edit.setFocus()
+                return
+            if values["due"] < start:
+                Messagebox.show_error(
+                    "Check the date",
+                    f"Instalment {number} falls due on {day_text(values['due'])}, before the {self.noun} date "
+                    f"({day_text(start)}). Please pick a later date.", parent=self)
+                row.due_edit.setFocus()
+                return
+        placed = sum((_round2(v["amount"]) for v in rows), Decimal("0"))
+        if abs(placed - _round2(self.total)) >= Decimal("0.005"):
+            Messagebox.show_error(
+                "The plan does not add up",
+                f"The instalments add up to {fmt_money(placed)}, but the {self.noun} comes to {fmt_money(self.total)}.\n\n"
+                "Change an amount, or press \u201cBalance the last row\u201d.", parent=self)
+            self._rows[-1].amount_edit.setFocus()
+            return
+        for values, default in zip(rows, names):
+            values["label"] = values["label"] or default
+        self.plan = plan_rows(rows)
+        self.accept()
 
 
 # -----------------------------------------------------------------------------
@@ -10736,10 +11498,24 @@ def whatsapp_number(text: Any) -> str:
     return digits
 
 
+def late_since(invoice: Mapping[str, Any]) -> str:
+    """The date ('YYYY-MM-DD') an overdue invoice has been late since: with a payment plan the date of the oldest instalment that
+    is late (`overdue_since`, which DatabaseManager.get_overdue_invoices works out), otherwise its due date."""
+    return str(invoice.get("overdue_since") or invoice.get("due_date") or "")
+
+
+def late_amount(invoice: Mapping[str, Any]) -> float:
+    """What is late on an overdue invoice: with a payment plan only the instalments that have fallen due (`overdue_amount`),
+    otherwise all that is still to pay."""
+    value = invoice.get("overdue_amount")
+    return max(0.0, safe_float(value if value is not None else invoice.get("balance_due")))
+
+
 def days_overdue(invoice: Dict[str, Any], today: Optional[datetime.date] = None) -> int:
-    """How many days past its due date an invoice is (0 when it is not late, or has no readable due date)."""
+    """How many days past its due date an invoice is (0 when it is not late, or has no readable due date). With a payment plan
+    the days are counted from the oldest instalment that is late."""
     try:
-        due = datetime.datetime.strptime(str(invoice.get("due_date") or ""), DB_DATE_FORMAT).date()
+        due = datetime.datetime.strptime(late_since(invoice), DB_DATE_FORMAT).date()
     except ValueError:
         return 0
     return max(0, ((today or datetime.date.today()) - due).days)
@@ -10751,7 +11527,8 @@ def _days_text(days: int) -> str:
 
 def group_overdue_by_client(invoices: List[Dict[str, Any]], today: Optional[datetime.date] = None) -> List[Dict[str, Any]]:
     """The overdue invoices grouped by client, the client who is most overdue first. Every group holds: name, key,
-    invoices (the most overdue first), count, amount (still to pay on all of them), days_late (of the oldest one),
+    invoices (the most overdue first), count, amount (what is late on all of them: with a payment plan only the instalments
+    that have fallen due), days_late (of the oldest one),
     last_reminder ('YYYY-MM-DD', or "" when the client was never reminded) and reminder_count (how many reminders the
     most reminded invoice has had)."""
     today = today or datetime.date.today()
@@ -10763,10 +11540,10 @@ def group_overdue_by_client(invoices: List[Dict[str, Any]], today: Optional[date
         group["invoices"].append(inv)
     result = []
     for group in groups.values():
-        items = sorted(group["invoices"], key=lambda i: (str(i.get("due_date") or ""), str(i.get("invoice_number") or "")))
+        items = sorted(group["invoices"], key=lambda i: (late_since(i), str(i.get("invoice_number") or "")))
         group["invoices"] = items
         group["count"] = len(items)
-        group["amount"] = sum(max(0.0, safe_float(i.get("balance_due"))) for i in items)
+        group["amount"] = sum(late_amount(i) for i in items)
         group["days_late"] = max((days_overdue(i, today) for i in items), default=0)
         group["last_reminder"] = max((str(i.get("last_reminder") or "") for i in items), default="")
         group["reminder_count"] = max((int(safe_float(i.get("reminder_count"))) for i in items), default=0)
@@ -10797,25 +11574,30 @@ def build_reminder_message(client: Dict[str, Any], config: Dict[str, Any],
     how much, since when and how to pay. `client` is one group from group_overdue_by_client()."""
     today = today or datetime.date.today()
     invoices = list(client["invoices"])
-    total = sum(max(0.0, safe_float(i.get("balance_due"))) for i in invoices)
+    total = sum(late_amount(i) for i in invoices)
     business = compose_your_name(config)
     if business in ("Your Name/Company", APP_NAME):        # nothing set up yet (the program's own name is no business): no name to sign with
         business = ""
 
     def when(inv: Dict[str, Any]) -> str:
-        return (f"due on {parse_date(inv.get('due_date'), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)} "
+        return (f"due on {parse_date(late_since(inv), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)} "
                 f"({_days_text(days_overdue(inv, today))} ago)")
+
+    def part(inv: Dict[str, Any]) -> str:
+        """' (Booking deposit, Second payment)': the instalments that are late, for an invoice with a payment plan."""
+        names = [n for n in (str(s.get("label") or "").strip() for s in inv.get("overdue_steps") or []) if n]
+        return f" ({', '.join(names)})" if names else ""
 
     lines = [f"Hello {client['name']},", ""]
     if len(invoices) == 1:
         inv = invoices[0]
-        lines.append(f"This is a friendly reminder that {fmt_money(inv.get('balance_due'))} is still to pay on Invoice "
-                     f"{inv['invoice_number']}, which was {when(inv)}.")
+        lines.append(f"This is a friendly reminder that {fmt_money(late_amount(inv))} is still to pay on Invoice "
+                     f"{inv['invoice_number']}{part(inv)}, which was {when(inv)}.")
         what = f"Invoice {inv['invoice_number']}"
     else:
         lines += ["This is a friendly reminder that these invoices are overdue:", ""]
         for inv in invoices[:REMINDER_MAX_LISTED]:
-            lines.append(f"- Invoice {inv['invoice_number']}: {fmt_money(inv.get('balance_due'))} still to pay, {when(inv)}")
+            lines.append(f"- Invoice {inv['invoice_number']}{part(inv)}: {fmt_money(late_amount(inv))} still to pay, {when(inv)}")
         if len(invoices) > REMINDER_MAX_LISTED:
             lines.append(f"- ...and {len(invoices) - REMINDER_MAX_LISTED} more")
         lines += ["", f"Total still to pay: {fmt_money(total)}"]
@@ -11181,14 +11963,14 @@ class StatementDialog(_EditDialog):
             return
         statement = build_statement(*self._ledger(), start, end, self.today)
         invoices, payments, closing = statement["invoice_count"], statement["payment_count"], statement["closing"]
-        notes = statement.get("credit_note_count", 0)
+        notes, deductions = statement.get("credit_note_count", 0), statement.get("tds_count", 0)
+        parts = [f"{invoices} invoice{'s' if invoices != 1 else ''}", f"{payments} payment{'s' if payments != 1 else ''}"]
         if notes:
-            counted = (f"{invoices} invoice{'s' if invoices != 1 else ''}, {payments} payment{'s' if payments != 1 else ''} "
-                       f"and {notes} credit note{'s' if notes != 1 else ''} in this period.")
-        else:
-            counted = (f"{invoices} invoice{'s' if invoices != 1 else ''} and {payments} payment{'s' if payments != 1 else ''} "
-                       f"in this period.")
-        lines = [counted if (invoices or payments or notes) else "Nothing was billed or paid in this period.",
+            parts.append(f"{notes} credit note{'s' if notes != 1 else ''}")
+        if deductions:
+            parts.append(f"{deductions} TDS deduction{'s' if deductions != 1 else ''}")
+        counted = f"{', '.join(parts[:-1])} and {parts[-1]} in this period."
+        lines = [counted if (invoices or payments or notes or deductions) else "Nothing was billed or paid in this period.",
                  f"Amount due at the end: {_paise_text(closing)}" if closing > 0 else
                  f"Advance / credit at the end: {_paise_text(-closing)}" if closing < 0 else "Nothing is due at the end."]
         self.summary_lbl.setText("\n".join(lines))
@@ -11680,6 +12462,29 @@ class HelpDialog(QDialog):
          "were paid. For UPI, a bank transfer, a card or a cheque you can also add the reference (such as the UPI "
          "transaction ID or the cheque number) so the payment is easy to find later. The invoice changes to Paid or "
          "Partly Paid by itself.",
+         "", ""),
+        ("Take a deposit and ask for money in parts",
+         "For event work you can ask for the money in instalments. On an invoice or a quotation, press Set Up Payment "
+         "Plan, pick a ready-made plan (50 / 50, 50 / 40 / 10 or 30 / 40 / 30) or make your own, and give each part a "
+         "name (such as Booking deposit), a share and a date. If the invoice is for an event, switch on \u201cThis invoice "
+         "is for an event\u201d and add the day and the place: both are printed. The printed invoice lists the plan, "
+         "Record Payment suggests what is due now, and reminders and the Overdue list go instalment by instalment: only a "
+         "part whose date has passed counts as overdue. The parts follow the invoice total, so adding an item changes "
+         "them to match.",
+         "", ""),
+        ("Record TDS that a customer keeps back",
+         "Many business customers pay the invoice minus TDS. When you write down the payment, press \u201cThe customer "
+         "deducted TDS\u201d, type the TDS, and the invoice closes at the net amount: the money you received plus the "
+         "TDS. In the invoice form, switch on \u201cThe customer deducts TDS from payments\u201d to get a TDS box on every "
+         "payment. TDS is printed on the invoice and on the customer's statement as a line of its own, never as money "
+         "received. On the Invoices page, “Received So Far” leaves TDS out and says underneath how much TDS "
+         "customers have kept back.",
+         "", ""),
+        ("Let the QR code ask for the exact amount",
+         "When your UPI ID is filled in (Settings, Payment), each invoice prints its own QR code that already holds the "
+         "amount still to pay and the invoice number, so the customer cannot mistype them. With a payment plan it asks "
+         "for the part that is due. The amount is the one due on the day the invoice is printed. You can turn this off "
+         "in Settings: the QR code picture you added there is then printed as it is.",
          "", ""),
         ("Remind a customer to pay",
          "When an invoice is past its due date, a red bar appears above your Invoices list. Press Send Reminders, pick a "
@@ -12857,9 +13662,16 @@ class SettingsFrame(QWidget):
         page.add(card)
 
         card = _SettingsCard("UPI", "Customers can pay from any UPI app: the UPI ID is printed on the invoice, and so "
-                                    "is the QR code when you add one.")
+                                    "is a QR code for them to scan.")
         self.upi_id = self._entry("company@upi")
         card.add(self._field("UPI ID", self.upi_id))
+        self.exact_qr_check = ToggleSwitch("Make the QR code ask for the exact amount")
+        self._track(self.exact_qr_check)
+        card.add(self._toggle_row(
+            self.exact_qr_check,
+            "On: every invoice gets its own QR code that already holds the amount still to pay and the invoice number, so "
+            "the customer cannot mistype them. It needs your UPI ID above, and it holds the amount due on the day the "
+            "invoice is printed. Off (or without a UPI ID): the picture you add below is printed as it is."))
         qr_row = _AssetRow("upi_qr_code", "UPI QR code", "upi_qr.png", "The code a customer scans to pay you.")
         self._add_asset_row(qr_row)
         card.add(qr_row)
@@ -13032,7 +13844,7 @@ class SettingsFrame(QWidget):
             folder = Path(tempfile.mkdtemp(prefix="vyaprix-template-"))
             self._preview_dirs.append(folder)
             data, payments = sample_invoice_data(cfg)
-            path = PDFGenerator(data, cfg, payments=payments, out_dir=folder).generate()
+            path = PDFGenerator(data, cfg, payments=payments, out_dir=folder, sample=True).generate()
         except Exception as exc:
             logger.exception("Could not make the sample invoice")
             return Messagebox.show_error("Preview Failed", f"The sample invoice could not be made:\n{_friendly_any(exc)}", parent=self)
@@ -13242,6 +14054,7 @@ class SettingsFrame(QWidget):
         pdf = c.get("pdf_settings", {})
         self.footer_text.setPlainText(pdf.get("footer_message", ""))
         self.always_show_qr_check.setChecked(bool(pdf.get("always_show_qr_code", False)))
+        self.exact_qr_check.setChecked(bool(pdf.get("exact_upi_qr", True)))
         self.amount_words_check.setChecked(bool(pdf.get("amount_in_words", False)))
         self.watermark_check.setChecked(bool(pdf.get("status_watermark", True)))
         self.default_terms_text.setPlainText(pdf.get("default_terms", ""))
@@ -13295,6 +14108,7 @@ class SettingsFrame(QWidget):
             "pdf_settings": {
                 "footer_message": self.footer_text.toPlainText().strip(),
                 "always_show_qr_code": self.always_show_qr_check.isChecked(),
+                "exact_upi_qr": self.exact_qr_check.isChecked(),
                 "amount_in_words": self.amount_words_check.isChecked(),
                 "status_watermark": self.watermark_check.isChecked(),
                 "default_terms": self.default_terms_text.toPlainText().strip(),
@@ -17019,6 +17833,9 @@ class DashboardFrame(QWidget):
                     elif c in (4, 6) and not is_gone:
                         if tip := self._credit_tip(row):
                             it.setToolTip(tip)
+                    elif c == 5 and not is_gone:
+                        if tip := self._paid_tip(row):
+                            it.setToolTip(tip)
                     if is_gone and c == 4:     # the amount of a cancelled invoice is struck through
                         gone_font = it.font()
                         gone_font.setStrikeOut(True)
@@ -17048,10 +17865,15 @@ class DashboardFrame(QWidget):
 
     @staticmethod
     def _due_cell(row: Dict[str, Any], free: bool, today: datetime.date) -> Tuple[str, str, bool]:
-        """What the "Due On" column shows for one invoice: (text, tooltip, is it overdue)."""
+        """What the "Due On" column shows for one invoice: (text, tooltip, is it overdue). With a payment plan it is the date
+        the next instalment falls due."""
         raw = str(row.get("due_date") or "").strip()
         if free:
             return "-", "This invoice is free of charge, so nothing is due.", False
+        planned = safe_float(row.get("balance_due")) > 0 and not row.get("is_cancelled") and bool(plan_rows(row.get("plan")))
+        dues = invoice_dues(row, today) if planned else {}
+        if planned:
+            raw = str(dues.get("next_date") or raw).strip()
         if not raw:
             return "-", "No due date was set for this invoice.", False
         try:
@@ -17062,16 +17884,24 @@ class DashboardFrame(QWidget):
         if safe_float(row.get("balance_due")) <= 0:
             return text, "Nothing is left to pay on this invoice.", False
         days = (due - today).days
+        coming = next((s for s in dues.get("steps", []) if s["open"] > 0.004), None) if planned else None
+        what = ""                                               # under a payment plan: how much, and for which instalment
+        if coming:
+            what = f"{fmt_money(coming['open'])}" + (f" ({coming['label']})" if coming["label"] else "")
         if days < 0:
             tip = f"Overdue by {-days} day{'s' if days != -1 else ''}"
+            if planned and dues.get("late_steps"):
+                names = ", ".join(s["label"] for s in dues["late_steps"] if s["label"])
+                tip += f"\n{fmt_money(dues['late'])} is overdue" + (f": {names}" if names else "")
             if last := str(row.get("last_reminder") or ""):        # when the client was last asked to pay
                 times = int(safe_float(row.get("reminder_count")))
                 tip += (f"\nLast reminded on {parse_date(last, DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)}"
                         + (f"  ({times} reminders sent)" if times > 1 else ""))
             return text, tip, True
         if days == 0:
-            return text, "Due today", False
-        return text, f"Due in {days} day{'s' if days != 1 else ''}", False
+            return text, ("Due today" if not what else f"Next payment: {what}, due today"), False
+        return text, (f"Due in {days} day{'s' if days != 1 else ''}" if not what else
+                      f"Next payment: {what}, due in {days} day{'s' if days != 1 else ''}"), False
 
     @classmethod
     def _is_overdue(cls, row: Optional[Dict[str, Any]]) -> bool:
@@ -17094,15 +17924,27 @@ class DashboardFrame(QWidget):
         credit = safe_float(row.get("credit_total"))
         if credit <= 0 or row.get("is_complimentary"):
             return ""
-        grand, paid = safe_float(row.get("grand_total")), safe_float(row.get("total_paid"))
+        grand, paid, tds = safe_float(row.get("grand_total")), safe_float(row.get("total_paid")), safe_float(row.get("tds_total"))
         net = grand - credit
         lines = [f"Invoice amount: {fmt_money(grand)}", f"Credit notes: −{fmt_money(credit)}",
                  f"Now comes to: {fmt_money(net)}"]
-        if paid > net + 0.004:
-            lines.append(f"Owed back to the customer: {fmt_money(paid - net)}")
-        elif net - paid > 0.004:
-            lines.append(f"Still to pay: {fmt_money(net - paid)}")
+        if tds > 0:
+            lines.append(f"TDS kept back by the customer: {fmt_money(tds)}")
+        _status, balance, advance, _used = DatabaseManager.settle_invoice(grand, credit, paid, tds)   # the one rule everything uses
+        if advance > 0.004:
+            lines.append(f"Owed back to the customer: {fmt_money(advance)}")
+        elif balance > 0.004:
+            lines.append(f"Still to pay: {fmt_money(balance)}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _paid_tip(row: Dict[str, Any]) -> str:
+        """For an invoice the customer kept TDS back from: the money received and the TDS, which both count towards it."""
+        tds = safe_float(row.get("tds_total"))
+        if tds <= 0 or row.get("is_complimentary"):
+            return ""
+        return (f"Money received: {fmt_money(row.get('total_paid'))}\nTDS kept back by the customer: {fmt_money(tds)}\n"
+                "Both count towards what this invoice came to.")
 
     def _update_pagination_controls(self, total: int, start: int, shown: int):
         if total == 0:
@@ -17126,6 +17968,8 @@ class DashboardFrame(QWidget):
         count_to(self.s_received, s["total_paid"],   fmt_money)
         count_to(self.s_due,      s["balance_due"],  fmt_money)
         count_to(self.s_count,    s["total"])
+        tds = safe_float(s.get("total_tds"))      # tax that customers kept back: it settles invoices but is no money received
+        self.s_received.note_label.setText(f"Plus {fmt_money(tds)} TDS kept back" if tds > 0.004 else "Payments you have collected")
         late = self.db_manager.get_overdue_summary()
         self.s_due.note_label.setText(f"{fmt_money(late['amount'])} is overdue" if late["count"] else "Nothing is overdue")
         self._update_reminder_bar(late)
@@ -17191,7 +18035,8 @@ class DashboardFrame(QWidget):
 
         new_data = {k: row[k] for k in row.keys() if k not in
                     ("grand_total", "total_paid", "balance_due", "created_ts", "last_reminder", "reminder_count",
-                     "is_cancelled", "cancel_reason", "cancelled_on", "credit_total")}     # a copy is never cancelled or credited
+                     "is_cancelled", "cancel_reason", "cancelled_on", "credit_total", "tds_total", "next_due",
+                     "event_date", "event_venue")}     # a copy is never cancelled, credited or paid, and is for no event yet
         new_data["invoice_number"] = self.db_manager.get_next_invoice_number()
         new_data["invoice_date"]   = datetime.date.today().strftime(DB_DATE_FORMAT)
         new_data["status"]         = InvoiceStatus.DUE.value
@@ -17206,6 +18051,16 @@ class DashboardFrame(QWidget):
                 new_data["due_date"] = (datetime.date.today() + span).strftime(DB_DATE_FORMAT)
             except (TypeError, ValueError):
                 new_data["due_date"] = None
+        if plan_rows(row["plan"]):                # a payment plan moves with the copy: every instalment falls as long after its date as before
+            try:
+                shift = datetime.date.today() - datetime.datetime.strptime(row["invoice_date"], DB_DATE_FORMAT).date()
+            except (TypeError, ValueError):
+                shift = None
+            moved = []
+            for step in plan_rows(row["plan"]):
+                day = _db_date(step["due"])
+                moved.append(dict(step, due=(day + shift).strftime(DB_DATE_FORMAT) if (day and shift is not None) else ""))
+            new_data["plan"] = plan_json(moved)
 
         ok, err = self.db_manager.save_invoice(new_data, is_update=False, payments=[])
         if ok:
@@ -17235,7 +18090,12 @@ class DashboardFrame(QWidget):
 
         def saved(payment: Dict[str, Any]) -> None:
             self.on_show()
-            notify(self.controller, f"Recorded {fmt_money(payment['amount'])} for Invoice {inv_id}.")
+            if payment.get("tds", 0) > 0:
+                what = (f"{fmt_money(payment['amount'])} and {fmt_money(payment['tds'])} TDS" if payment["amount"] > 0
+                        else f"{fmt_money(payment['tds'])} TDS")
+            else:
+                what = fmt_money(payment["amount"])
+            notify(self.controller, f"Recorded {what} for Invoice {inv_id}.")
 
         run_dialog(RecordPaymentDialog(self.controller, self.db_manager, row, saved))
 
@@ -17282,6 +18142,9 @@ class DashboardFrame(QWidget):
             return f"Invoice {number} is already cancelled."
         if safe_float(row.get("total_paid")) > 0:
             return (f"Payments are recorded on invoice {number}, so it cannot simply be cancelled.\n\n"
+                    "If the customer is to get their money back, make a credit note for the amount instead.")
+        if safe_float(row.get("tds_total")) > 0:
+            return (f"TDS is recorded on invoice {number}, so it cannot simply be cancelled.\n\n"
                     "If the customer is to get their money back, make a credit note for the amount instead.")
         if safe_float(row.get("credit_total")) > 0:
             return (f"Credit notes were made for invoice {number}, so it cannot be cancelled.\n\n"
@@ -17721,6 +18584,7 @@ _DATE_W    = 138
 _MODE_W    = 140
 _REF_W     = 178      # a payment's reference (UTR, cheque number ...)
 _REMOVE_W  = 34
+_TDS_W     = 100      # a payment's TDS (when the customer deducts it)
 
 
 def _num_text(value: Any) -> str:
@@ -18280,7 +19144,8 @@ class _PaymentRow(QWidget):
     lists_changed = Signal()                 # the person changed their payment methods from this row (right-click menu)
 
     def __init__(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: Optional[str] = None, note: str = "",
-                 payment_id: Optional[int] = None, parent: Optional[QWidget] = None, reference: str = ""):
+                 payment_id: Optional[int] = None, parent: Optional[QWidget] = None, reference: str = "", tds: float = 0.0,
+                 show_tds: bool = False):
         super().__init__(parent)
         self.payment_id = payment_id
         # A payment that was saved with a reference keeps showing it, even when its payment method no longer asks for one
@@ -18302,6 +19167,16 @@ class _PaymentRow(QWidget):
         self.amount_edit = make_money_edit(amount, _AMOUNT_W)
         self.amount_edit.textChanged.connect(self.changed)
         row.addWidget(self.amount_edit)
+
+        # The TDS the customer kept back from this payment: it settles part of the invoice but is no money received. The box
+        # shows only while the invoice has TDS on it (the form's "customer deducts TDS" switch), or this payment has some.
+        self.tds_edit = make_money_edit(tds, _TDS_W, "The TDS (tax) the customer kept back from this payment. It counts towards "
+                                                      "the invoice but is not money you received.")
+        self.tds_edit.setAccessibleName("TDS deducted")
+        self.tds_edit.textChanged.connect(self.changed)
+        self._tds_on = bool(show_tds or tds > 0)
+        self.tds_edit.setVisible(self._tds_on)
+        row.addWidget(self.tds_edit)
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(payment_mode_names())
@@ -18399,19 +19274,26 @@ class _PaymentRow(QWidget):
     def _on_remove(self, _checked: bool = False):
         self.remove_requested.emit(self)
 
+    def set_tds_visible(self, visible: bool) -> None:
+        """Shows or hides the TDS box (what is in it is kept; a hidden box counts as no TDS)."""
+        self._tds_on = bool(visible)
+        self.tds_edit.setVisible(self._tds_on)
+
     def focus_widgets(self) -> List[QWidget]:
-        chain = [self.date_edit, self.amount_edit, self.mode_combo]
+        chain = [self.date_edit, self.amount_edit] + ([self.tds_edit] if self._tds_on else []) + [self.mode_combo]
         if self._has_reference():
             chain.append(self.reference_edit)
         return chain + [self.note_edit]
 
     def set_editable(self, editable: bool) -> None:
-        for w in (self.date_edit, self.amount_edit, self.mode_combo, self.reference_edit, self.note_edit, self.remove_btn):
+        for w in (self.date_edit, self.amount_edit, self.tds_edit, self.mode_combo, self.reference_edit, self.note_edit,
+                  self.remove_btn):
             w.setEnabled(editable)
 
     def values(self) -> Dict[str, Any]:
         return {
             "amount": safe_float(self.amount_edit.text()),
+            "tds": safe_float(self.tds_edit.text()) if self._tds_on else 0.0,
             "payment_date": date_edit_db(self.date_edit),
             "mode": self.mode_combo.currentText(),
             "reference": self.reference_edit.text().strip() if self._has_reference() else "",
@@ -18459,6 +19341,8 @@ class InvoiceFormFrame(QWidget):
     TERMS_SET_DUE_DATE = True       # a payment term from the person's list that has a number of days sets the due date
     SERIES_KIND: Optional[str] = SERIES_INVOICE     # the kind of number series its numbers come from (None: it has none)
     GST_NUMBER_RULE = True          # a number longer than GST allows is warned about (an invoice, a credit note: not an offer)
+    HAS_EVENT_AND_PLAN = True       # it has the event and payment plan card (an invoice, an offer: not a recurring invoice or a credit note)
+    TAKES_CREDIT_NOTES = True       # the document being changed can have credit notes against it (an invoice only)
 
     def __init__(self, parent, controller):
         super().__init__(parent)
@@ -18478,6 +19362,10 @@ class InvoiceFormFrame(QWidget):
         self._due_days: Optional[int] = None       # the due date was set as "n days after the invoice date" (None: by hand)
         self._setting_due = False
         self._loading = False            # True while the fields are being (re)filled: no live recalculation, no "dirty" checks
+        self._plan: List[Dict[str, Any]] = []     # the payment plan: instalments as shares of the total (it follows the total)
+        self._credit_total = 0.0         # what credit notes have taken off the invoice that is being changed
+        self._grand_total_now = 0.0      # what the form comes to as it stands
+        self._event_date_set = False     # the event date was chosen (not just the date the box started with)
         self._build()
 
     # ------------------------------------------------------------------ #
@@ -18521,6 +19409,7 @@ class InvoiceFormFrame(QWidget):
         self._section_billing(self.body_layout)
         self._section_details(self.body_layout)
         self._section_items(self.body_layout)
+        self._section_event_plan(self.body_layout)
         self._section_payments(self.body_layout)
         self._section_print_notes(self.body_layout)
         self._section_notes(self.body_layout)
@@ -19003,6 +19892,7 @@ class InvoiceFormFrame(QWidget):
         self._tax_rate_row.label.setText("Default GST Rate (%)" if self.tax_mode_combo.currentData() == TAX_MODE_PER_ITEM
                                          else "GST / Tax Rate (%)")
         self.add_payment_btn.setEnabled(not no_charge)
+        self.tds_toggle.setEnabled(not no_charge)
         for row in self.payment_rows:
             row.set_editable(not no_charge)
         self._restore_tab_order()
@@ -19104,6 +19994,12 @@ class InvoiceFormFrame(QWidget):
         card, lay = self._card("Payment History")
         self._payments_card = card
         lay.addWidget(make_label("Log each payment received. Status updates automatically.", "muted"))
+        lay.addSpacing(6)
+        self.tds_toggle = ToggleSwitch("The customer deducts TDS from payments")
+        self.tds_toggle.setToolTip("Some customers keep back tax (TDS) and pay the rest. Switch this on to write the TDS down with "
+                                   "each payment: it counts towards the invoice, so the invoice closes at the amount you really get.")
+        self.tds_toggle.clicked.connect(self._on_tds_toggled)
+        lay.addWidget(self.tds_toggle)
         lay.addSpacing(8)
         header = QHBoxLayout()
         header.setSpacing(_ROW_GAP)
@@ -19111,6 +20007,10 @@ class InvoiceFormFrame(QWidget):
         date_hdr.setFixedWidth(_DATE_W)
         amount_hdr = make_label("AMOUNT", "section", align=Qt.AlignmentFlag.AlignCenter)
         amount_hdr.setFixedWidth(_AMOUNT_W)
+        self.tds_hdr = make_label("TDS", "section", align=Qt.AlignmentFlag.AlignCenter)
+        self.tds_hdr.setFixedWidth(_TDS_W)
+        self.tds_hdr.setToolTip("The tax (TDS) the customer kept back from the payment")
+        self.tds_hdr.setVisible(False)
         mode_hdr = make_label("MODE", "section")
         mode_hdr.setFixedWidth(_MODE_W)
         ref_hdr = make_label("REFERENCE", "section")
@@ -19118,6 +20018,7 @@ class InvoiceFormFrame(QWidget):
         ref_hdr.setToolTip("UPI: the 12-digit UTR number. Cheque: the cheque number. Bank transfer or card: the reference number.")
         header.addWidget(date_hdr)
         header.addWidget(amount_hdr)
+        header.addWidget(self.tds_hdr)
         header.addWidget(mode_hdr)
         header.addWidget(ref_hdr)
         header.addWidget(make_label("NOTE", "section"), 1)
@@ -19145,8 +20046,14 @@ class InvoiceFormFrame(QWidget):
         self._add_payment_row()
 
     def _add_payment_row(self, amount: float = 0.0, payment_date: Optional[str] = None, mode: Optional[str] = None,
-                         note: str = "", payment_id: Optional[int] = None, reference: str = "") -> _PaymentRow:
-        row = _PaymentRow(amount, payment_date, mode, note, payment_id, reference=reference)
+                         note: str = "", payment_id: Optional[int] = None, reference: str = "", tds: float = 0.0) -> _PaymentRow:
+        if tds > 0 and not self.tds_toggle.isChecked():
+            self.tds_toggle.setChecked(True)                  # a payment that has TDS shows the TDS boxes
+            self.tds_hdr.setVisible(True)
+            for other in self.payment_rows:
+                other.set_tds_visible(True)
+        row = _PaymentRow(amount, payment_date, mode, note, payment_id, reference=reference, tds=tds,
+                          show_tds=self.tds_toggle.isChecked())
         row.changed.connect(self._recalc_totals)
         row.remove_requested.connect(self._remove_payment_row)
         row.lists_changed.connect(self._refresh_row_lists)
@@ -19164,6 +20071,136 @@ class InvoiceFormFrame(QWidget):
         self.payments_layout.removeWidget(row)
         row.setParent(None)
         row.deleteLater()
+        self._restore_tab_order()
+        self._recalc_totals()
+
+    # ---- Event & payment plan ------------------------------------------------------------------------------------ #
+    def _section_event_plan(self, parent: QVBoxLayout):
+        card, lay = self._card("Event & Payment Plan")
+        self._event_card = card
+        lay.setSpacing(8)
+        self.event_toggle = ToggleSwitch(f"This {self.NOUN} is for an event")
+        self.event_toggle.setToolTip("Print the day and the place of the event on the document.")
+        self.event_toggle.clicked.connect(self._on_event_toggled)
+        lay.addWidget(self.event_toggle)
+        self._event_fields = QWidget()
+        fields = QHBoxLayout(self._event_fields)
+        fields.setContentsMargins(0, 0, 0, 0)
+        fields.setSpacing(16)
+        self.event_date_edit = make_date_edit()
+        self.event_date_edit.setAccessibleName("Event date")
+        self.event_date_edit.dateChanged.connect(self._event_date_edited)
+        advance_on_enter(self.event_date_edit)
+        fields.addWidget(self._labeled("Event Date", self.event_date_edit, 86))
+        self.event_venue_entry = QLineEdit()
+        self.event_venue_entry.setMaxLength(VENUE_MAX)
+        self.event_venue_entry.setAccessibleName("Event venue")
+        self.event_venue_entry.setPlaceholderText("Where it takes place (optional)")
+        advance_on_enter(self.event_venue_entry)
+        fields.addWidget(self._labeled("Venue", self.event_venue_entry, 54), 1)
+        self._event_fields.setVisible(False)
+        lay.addWidget(self._event_fields)
+        lay.addSpacing(6)
+        lay.addWidget(hline())
+        lay.addSpacing(6)
+        self._plan_hint = make_label(
+            "Share the total over dates, for example a booking deposit now and the rest before the event. Reminders then "
+            "follow each instalment, and the QR code asks for the amount that is due.", "muted", wrap=True)
+        lay.addWidget(self._plan_hint)
+        self.plan_summary = WrapLabel("")
+        lay.addWidget(self.plan_summary)
+        buttons = QHBoxLayout()
+        self.plan_btn = make_button("Set Up Payment Plan…", "secondary-outline", self._open_plan_dialog,
+                                    tooltip="Share the total over a booking deposit and instalments with their own due dates")
+        buttons.addWidget(self.plan_btn)
+        self.plan_remove_btn = make_button("Remove Plan", "danger-outline", self._remove_plan,
+                                           tooltip="Go back to one amount due on the due date")
+        self.plan_remove_btn.setVisible(False)
+        buttons.addWidget(self.plan_remove_btn)
+        buttons.addStretch()
+        lay.addLayout(buttons)
+        parent.addWidget(card)
+        self._refresh_plan_summary(0.0)
+
+    def _on_event_toggled(self, checked: bool = False) -> None:
+        self._event_fields.setVisible(self.event_toggle.isChecked())
+        if self.event_toggle.isChecked():
+            if not self._event_date_set:                      # the box starts a month after the date of the document
+                day = date_edit_value(self.invoice_date_edit) + datetime.timedelta(days=30)
+                self.event_date_edit.setDate(QDate(day.year, day.month, day.day))
+                self._event_date_set = True
+            self.event_date_edit.setFocus()
+        self._restore_tab_order()
+
+    def _event_date_edited(self, _date=None) -> None:
+        self._event_date_set = True
+
+    def _current_total(self) -> float:
+        """What the document comes to as the form stands now (0 for a free invoice)."""
+        if self.no_charge_toggle.isChecked():
+            return 0.0
+        self._recalc_totals()
+        return float(self._grand_total_now)
+
+    def _open_plan_dialog(self) -> None:
+        total = self._current_total()
+        if total <= 0:
+            Messagebox.show_info("Add the items first", f"A payment plan shares what the {self.NOUN} comes to over several "
+                                 "dates, so add the items first.", parent=self.controller)
+            return
+        event_day = date_edit_db(self.event_date_edit) if self.event_toggle.isChecked() else ""
+        dialog = PaymentPlanDialog(self.controller, total, date_edit_db(self.invoice_date_edit), event_day, self._plan, self.NOUN)
+        if run_dialog(dialog) != QDialog.DialogCode.Accepted or not dialog.plan:
+            return
+        self._plan = dialog.plan
+        self._follow_plan_due_date()
+        self._recalc_totals()
+
+    def _remove_plan(self) -> None:
+        self._plan = []
+        self._recalc_totals()
+
+    def _follow_plan_due_date(self) -> None:
+        """An invoice with a payment plan is due when its last instalment is: a due date that is earlier (or none) moves there."""
+        if not self.TERMS_SET_DUE_DATE or not self._plan:
+            return
+        last = max((s["due"] for s in self._plan if s["due"]), default="")
+        current = date_edit_db(self.due_date_edit) if self._due_on() else ""
+        if last and (not current or current < last):
+            self._show_stored_due(date_edit_db(self.invoice_date_edit), last)
+
+    def _refresh_plan_summary(self, total: float) -> None:
+        """Shows the payment plan as it stands for this total (the instalments follow the total when it changes)."""
+        free = self.no_charge_toggle.isChecked() if hasattr(self, "no_charge_toggle") else False
+        plan = [] if free or total <= 0 else plan_fit(self._plan, total)
+        if free:
+            text = f"This {self.NOUN} is free of charge, so there is nothing to share over dates."
+        elif plan:
+            text = "\n".join(plan_lines(plan))
+        elif self.NOUN == "quotation":
+            text = "No payment plan is proposed: the whole amount is asked for when the invoice is made."
+        else:
+            text = "No payment plan: the whole amount is due on the due date."
+        self.plan_summary.setText(text)
+        set_role(self.plan_summary, "" if plan else "muted")
+        self.plan_btn.setText("Change Payment Plan…" if plan else "Set Up Payment Plan…")
+        self.plan_btn.setEnabled(not free)
+        self.plan_remove_btn.setVisible(bool(self._plan) and not free)
+
+    # ---- TDS --------------------------------------------------------------------------------------------------- #
+    def _on_tds_toggled(self, _checked: bool = False) -> None:
+        if not self.tds_toggle.isChecked() and any(safe_float(r.tds_edit.text()) > 0 for r in self.payment_rows):
+            self.tds_toggle.setChecked(True)                  # TDS is written down: the boxes stay until those amounts are cleared
+            Messagebox.show_info("TDS is written down", "Some payments have TDS written down. Clear those amounts first to "
+                                 "switch this off.", parent=self.controller)
+            return
+        self._apply_tds_columns()
+
+    def _apply_tds_columns(self) -> None:
+        on = self.tds_toggle.isChecked()
+        self.tds_hdr.setVisible(on)
+        for row in self.payment_rows:
+            row.set_tds_visible(on)
         self._restore_tab_order()
         self._recalc_totals()
 
@@ -19281,13 +20318,16 @@ class InvoiceFormFrame(QWidget):
         self.row_taxable     = _SummaryRow("Taxable Amount:")
         self.row_round       = _SummaryRow("Round Off:")
         self.row_grand_total = _SummaryRow("Grand Total:", bold=True)
+        self.row_credit      = _SummaryRow("Credit Notes:")               # what credit notes took off (an invoice that has some)
         self.row_paid        = _SummaryRow("Total Paid:")
+        self.row_tds         = _SummaryRow("TDS Deducted:")               # what the customer kept back as TDS
         self.row_balance     = _SummaryRow("Balance Due:", bold=True)     # flips to "Advance / Credit:" when overpaid
         # The tax lines (one CGST and one SGST, or one IGST) are made on demand and slotted in between
         # "Taxable Amount" and "Round Off", so _summary_rows is always in on-screen order.
         self._tax_pool: List[_SummaryRow] = []
         self._summary_rows: List[_SummaryRow] = [self.row_subtotal, self.row_disc, self.row_taxable, self.row_round,
-                                                 self.row_grand_total, self.row_paid, self.row_balance]
+                                                 self.row_grand_total, self.row_credit, self.row_paid, self.row_tds,
+                                                 self.row_balance]
         for r in self._summary_rows:
             self.summary_layout.addWidget(r)
         self.words_lbl = WrapLabel()
@@ -19298,7 +20338,7 @@ class InvoiceFormFrame(QWidget):
         self.summary_layout.addSpacing(4)
         self.summary_layout.addWidget(self.words_lbl)          # no alignment here: it gets the whole width of the box
         # The rows are shown / hidden by _recalc_totals(), always in this fixed order:
-        # Subtotal, Discount, Taxable Amount, Tax, Round Off, Grand Total, Total Paid, Balance Due.
+        # Subtotal, Discount, Taxable Amount, Tax, Round Off, Grand Total, Credit Notes, Total Paid, TDS Deducted, Balance Due.
         wrap.addWidget(self.summary_box)
         parent.addLayout(wrap)
 
@@ -19343,6 +20383,8 @@ class InvoiceFormFrame(QWidget):
         for r in self.item_rows:
             chain.extend(r.focus_widgets())
         chain.append(self.add_item_btn)
+        chain.extend([self.event_toggle, self.event_date_edit, self.event_venue_entry, self.plan_btn, self.plan_remove_btn,
+                      self.tds_toggle])
         for r in self.payment_rows:
             chain.extend(r.focus_widgets())
         chain.extend([self.add_payment_btn, self.print_extras_combo, self.customer_notes_text, self.terms_text,
@@ -19421,6 +20463,11 @@ class InvoiceFormFrame(QWidget):
                 "round_off":      self.round_off_toggle.isChecked(),
                 "items":          self._collect_items(),
                 "payments":       self._collect_payments(),
+                "event_on":       self.event_toggle.isChecked(),
+                "event_date":     date_edit_db(self.event_date_edit) if self.event_toggle.isChecked() else "",
+                "event_venue":    self.event_venue_entry.text().strip() if self.event_toggle.isChecked() else "",
+                "plan":           plan_json(self._plan),
+                "tds_on":         self.tds_toggle.isChecked(),
             }
             state.update(self._snapshot_extras())
             return json.dumps(state, sort_keys=True, default=str)
@@ -19479,6 +20526,8 @@ class InvoiceFormFrame(QWidget):
             for r in (self.row_subtotal, self.row_grand_total, self.row_balance):
                 r.setVisible(True)
             self._set_badge(STATUS_DISPLAY_LABELS[InvoiceStatus.COMPLIMENTARY.value], STATUS_TONES["Complimentary"])
+            self._grand_total_now = 0.0
+            self._refresh_plan_summary(0.0)
             return
 
         items    = self._filled_items()
@@ -19491,8 +20540,12 @@ class InvoiceFormFrame(QWidget):
             items, tax_rate, g_disc, self.disc_type_combo.currentText(),
             tax_mode=TAX_MODE_PER_ITEM if self._per_item_active() else TAX_MODE_OVERALL,
             gst_type=gst_type, round_off=self.round_off_toggle.isChecked())
-        paid   = sum(r.values()["amount"] for r in self.payment_rows)
-        status, balance, credit = DatabaseManager.compute_payment_status(totals["grand_total"], paid)
+        self._grand_total_now = totals["grand_total"]
+        entered = [r.values() for r in self.payment_rows]
+        paid   = sum(v["amount"] for v in entered)
+        tds    = sum(v["tds"] for v in entered)
+        # (the credit notes of an invoice that has some take their amount off, as they do in the database and on the print)
+        status, balance, credit, credited = DatabaseManager.settle_invoice(totals["grand_total"], self._credit_total, paid, tds)
 
         # Grand Total = Subtotal - Discount + Tax (+ Round Off): already true here, since calculate_totals() derives
         # grand_total as taxable + cgst + sgst, where taxable is subtotal minus total_discount.
@@ -19553,10 +20606,20 @@ class InvoiceFormFrame(QWidget):
         # 6. Grand Total always shows.
         self.row_grand_total.setVisible(True)
 
+        # 6b. Credit Notes -- what they took off, for an invoice that has some.
+        if credited > 0:
+            self.row_credit.set(f"− {fmt_money(credited)}")
+            self.row_credit.setVisible(True)
+
         # 7. Total Paid -- only when something has actually been paid.
         if paid > 0:
             self.row_paid.set(f"− {fmt_money(paid)}")
             self.row_paid.setVisible(True)
+
+        # 7b. TDS Deducted -- only when the customer kept some back.
+        if tds > 0:
+            self.row_tds.set(f"− {fmt_money(tds)}")
+            self.row_tds.setVisible(True)
 
         # 8. Balance Due (or Advance / Credit) always shows last.
         self.row_balance.setVisible(True)
@@ -19570,6 +20633,7 @@ class InvoiceFormFrame(QWidget):
         # Status badge -- UNPAID / PARTIALLY PAID / PAID / OVERPAID, from the exact same status
         # compute_payment_status() just returned, so the badge can never disagree with the numbers above it.
         self._set_badge(STATUS_DISPLAY_LABELS.get(status, status.upper()), STATUS_TONES.get(status, "secondary"))
+        self._refresh_plan_summary(totals["grand_total"])
 
     # ------------------------------------------------------------------ #
     #  Page life-cycle
@@ -19737,6 +20801,14 @@ class InvoiceFormFrame(QWidget):
         self.customer_notes_text.clear()
         self.terms_text.clear()
         self.print_extras_combo.setCurrentIndex(0)
+        self.event_toggle.setChecked(False)
+        self._event_fields.setVisible(False)
+        self.event_venue_entry.clear()
+        self._event_date_set = False
+        self._plan = []
+        self._credit_total = 0.0
+        self.tds_toggle.setChecked(False)
+        self.tds_hdr.setVisible(False)
         self._set_badge("", "secondary")
         self._restore_tab_order()
 
@@ -19787,6 +20859,16 @@ class InvoiceFormFrame(QWidget):
         self.customer_notes_text.setPlainText(d.get("customer_notes") or "")
         self.terms_text.setPlainText(d.get("terms") or "")
         self.print_extras_combo.setCurrentIndex(max(0, self.print_extras_combo.findData(d.get("print_extras") or "both")))
+        self._credit_total = safe_float(d.get("credit_total")) if self.TAKES_CREDIT_NOTES else 0.0
+        if self.HAS_EVENT_AND_PLAN:
+            event_day, event_venue = str(d.get("event_date") or ""), str(d.get("event_venue") or "").strip()
+            self.event_toggle.setChecked(bool(event_day or event_venue))
+            self._event_fields.setVisible(self.event_toggle.isChecked())
+            if event_day:
+                set_date_edit_from_db(self.event_date_edit, event_day)
+                self._event_date_set = True
+            self.event_venue_entry.setText(event_venue)
+            self._plan = plan_rows(d.get("plan"))
         if d.get("is_complimentary") and not self.payment_terms_entry.text().strip():
             self.payment_terms_entry.setText(NO_PAYMENT_TERMS)        # a free invoice saved without terms shows the default
 
@@ -19804,7 +20886,7 @@ class InvoiceFormFrame(QWidget):
         for p in self.db_manager.get_payments(invoice_id):
             self._add_payment_row(safe_float(p.get("amount")), p.get("payment_date"),
                                   p.get("mode") or "Cash", p.get("note") or "", payment_id=p.get("id"),
-                                  reference=p.get("reference") or "")
+                                  reference=p.get("reference") or "", tds=safe_float(p.get("tds")))
 
     # ------------------------------------------------------------------ #
     #  Validation & Save
@@ -19919,7 +21001,14 @@ class InvoiceFormFrame(QWidget):
                 p = row.values()
                 if p["amount"] > 0 and (problem := payment_reference_problem(p["mode"], p["reference"])):
                     return self._error("Check the payment details", f"Payment {number}: {problem}")
-            payments = [p for p in self._collect_payments() if p["amount"] > 0]
+            payments = [p for p in self._collect_payments() if p["amount"] > 0 or p["tds"] > 0]
+
+        event_on = self.HAS_EVENT_AND_PLAN and self.event_toggle.isChecked()
+        plan = [] if (no_charge or not self.HAS_EVENT_AND_PLAN) else plan_fit(self._plan, self._current_total())
+        if plan and (earliest := min((s["due"] for s in plan if s["due"]), default="")) and earliest < inv_date:
+            return self._error("Please Check",
+                               f"The payment plan has an instalment due on {day_text(earliest)}, before the {noun} date "
+                               f"({day_text(inv_date)}). Open the payment plan and change that date, or change the {noun} date.")
 
         data = {
             "invoice_number": inv_num, "bill_to": bill_to,
@@ -19947,6 +21036,9 @@ class InvoiceFormFrame(QWidget):
             "terms": self.terms_text.toPlainText().strip(),
             "print_extras": self.print_extras_combo.currentData() or "both",
         }
+        if self.HAS_EVENT_AND_PLAN:                        # (a recurring invoice and a credit note have neither)
+            data.update(event_date=date_edit_db(self.event_date_edit) if event_on else "",
+                        event_venue=" ".join(self.event_venue_entry.text().split()) if event_on else "", plan=plan_json(plan))
 
         if not self._before_store(data):
             return
@@ -20025,6 +21117,7 @@ class QuotationFormFrame(InvoiceFormFrame):
     TERMS_SET_DUE_DATE = False                       # its date is the day the offer ends, not a due date
     SERIES_KIND = SERIES_QUOTATION
     GST_NUMBER_RULE = False                          # an offer is not a tax invoice: GST has no limit for its number
+    TAKES_CREDIT_NOTES = False
 
     def __init__(self, parent, controller):
         super().__init__(parent, controller)
@@ -20042,6 +21135,10 @@ class QuotationFormFrame(InvoiceFormFrame):
         self.save_btn.setText("💾  Save Quotation  (Ctrl+S)")
         self.save_btn.setToolTip("Save this quotation (Ctrl+S)")
         self._details_title.setText("Quotation Details")
+        self.event_toggle.setText("This quotation is for an event")
+        self._plan_hint.setText("Propose a payment plan: a booking deposit and instalments. It is printed on the quotation and "
+                                "carried over to the invoice made from it.")
+        self.plan_btn.setToolTip("Propose a booking deposit and instalments with their own dates")
         self._number_row.label.setText("Quotation Number *")
         self.invoice_number_entry.setPlaceholderText("QT-001")
         self._date_row.label.setText("Quotation Date *")
@@ -20160,6 +21257,8 @@ class RecurringFormFrame(InvoiceFormFrame):
     TERMS_SET_DUE_DATE = False                       # each invoice it makes takes its due date from the terms
     SERIES_KIND = None                               # its own name (REC-001) is not a document number
     GST_NUMBER_RULE = False
+    HAS_EVENT_AND_PLAN = False                       # an invoice it makes has no event and no payment plan of its own
+    TAKES_CREDIT_NOTES = False
     SHOWN_DATES = 4                                  # how many of the coming dates are listed under the schedule
     DEFAULT_COUNT = 12                               # "After a number of invoices" starts at a year of months
 
@@ -20193,7 +21292,8 @@ class RecurringFormFrame(InvoiceFormFrame):
                                           "one). A date that has already passed makes the invoices of the dates since then, "
                                           "as soon as you save.")
         # every invoice it makes starts unpaid, with a due date from the payment terms: nothing of that is set here
-        for widget in (self._due_row, self._due_date_row, self._watermark_row, self.no_charge_toggle, self._payments_card):
+        for widget in (self._due_row, self._due_date_row, self._watermark_row, self.no_charge_toggle, self._payments_card,
+                       self._event_card):
             widget.setVisible(False)
         self.payment_terms_entry.setToolTip("Each invoice gets its due date from these terms: \"Net 15\" is 15 days after the "
                                             "invoice date, \"Due on receipt\" is the invoice date itself.")
@@ -20530,6 +21630,8 @@ class CreditNoteFormFrame(InvoiceFormFrame):
     NOUN_TITLE = "Credit Note"
     NUMBER_NAME = "Credit Note"
     TERMS_SET_DUE_DATE = False                       # nothing falls due on a credit note
+    HAS_EVENT_AND_PLAN = False
+    TAKES_CREDIT_NOTES = False
     SERIES_KIND = SERIES_CREDIT
     GST_NUMBER_RULE = True                           # a credit note is a tax document too: its number has the same 16-character limit
 
@@ -20556,7 +21658,7 @@ class CreditNoteFormFrame(InvoiceFormFrame):
         self._date_row.label.setText("Credit Note Date *")
         # nothing is due, paid or printed as a QR code on a credit note
         for widget in (self._due_row, self._due_date_row, self._terms_row, self._watermark_row, self.no_charge_toggle,
-                       self.show_qr_toggle, self._payments_card):
+                       self.show_qr_toggle, self._payments_card, self._event_card):
             widget.setVisible(False)
         self._look_row.label.setText("Credit Note Look")
         self.template_combo.setToolTip("The look this credit note is printed in.\n\"Default\" is the look you chose in "
