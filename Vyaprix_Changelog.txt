@@ -2,14 +2,14 @@
 VYAPRIX - CHANGELOG
 ====================================================================================================
   Latest version : v2.7
-  Latest build   : 2.7.162
-  Released on    : 13 December 2026
+  Latest build   : 2.7.183
+  Released on    : 15 December 2026
 
-  A build number such as 2.7.162 is the version (v2.7) plus a running count of every change made
+  A build number such as 2.7.183 is the version (v2.7) plus a running count of every change made
   since v1.5 (build 1.5.2). Each change adds one; the count never goes back. Newest first.
 
 VERSIONS AT A GLANCE
-  v2.7 13 December 2026 2.7.162  16 changes   Number series, credit notes, cancel, Recycle Bin
+  v2.7 15 December 2026 2.7.183  37 changes   Series, credit notes, QR, TDS, instalments
   v2.6 7 December 2026  2.6.146  12 changes   Multi Manager: your own lists
   v2.5 5 December 2026  2.5.134  52 changes   Reminders, statements, quotations, recurring, reports
   v2.4 23 November 2026 2.4.82   46 changes   Friendlier: payments, settings, plain words
@@ -19,8 +19,31 @@ VERSIONS AT A GLANCE
   v2.0 6 November 2026  2.0.7     7 changes   The whole app rebuilt
   v1.5 22 October 2026  1.5.2                 Starting point of this record (Tkinter build)
 ----------------------------------------------------------------------------------------------------
-v2.7 | 13 December 2026 | newest build 2.7.162 | 16 changes
-Stage A: number series, credit notes, cancelling an invoice, the Recycle Bin
+v2.7 | 15 December 2026 | newest build 2.7.183 | 37 changes
+Number series, credit notes, Recycle Bin, exact-amount QR, TDS, instalments, event details
+15 December 2026 - builds 2.7.163 to 2.7.183: stage B, event work, TDS and the QR code
+  2.7.183  Cancel Invoice refuses when TDS is recorded; Help adds deposit, TDS and QR topics.
+  2.7.182  Repeat This Invoice moves plan dates on; TDS, event details and payments are not copied.
+  2.7.181  Fixed: credit notes were left out of the printed invoice and form; balances now agree.
+  2.7.180  Record Payment suggests what is due now, part by part, and says what it is for.
+  2.7.179  Due On shows the next part due; hover to see how much, for what and by when.
+  2.7.178  Reminders, the Overdue list and the red bar go part by part; only the late part is asked.
+  2.7.177  With a plan the QR asks for the part due now; Settings > Payment has a switch for it.
+  2.7.176  Exact-amount UPI QR: each invoice's QR holds the amount to pay and the invoice number.
+  2.7.175  Printed quotation: Proposed Payment Schedule and event details; no payment QR code.
+  2.7.174  Printed invoice: event line and a Payment Schedule (Paid, Part paid, To pay).
+  2.7.173  Event day and place on quotations and invoices (This invoice is for an event).
+  2.7.172  Quotations can propose a payment plan; Make Invoice carries the plan and event over.
+  2.7.171  Each part has a name (Booking deposit), share, amount and date; parts follow the total.
+  2.7.170  Payment plans: ask for money in parts (50/50, 50/40/10 or your own) with due dates.
+  2.7.169  Invoices page: Received So Far notes the TDS kept back; hover tips show TDS.
+  2.7.168  Customer statements show TDS deducted; the balance still matches every invoice.
+  2.7.167  Printed invoice: TDS Deducted is its own line, plus a TDS column; never money received.
+  2.7.166  Record Payment: a 'The customer deducted TDS' link; the form: a TDS box on every payment.
+  2.7.165  TDS received: record what a customer keeps back; the invoice closes at the net amount.
+  2.7.164  Invoice spreadsheet export adds five last columns (TDS, event, venue, plan, next due).
+  2.7.163  Data format 4: older data upgrades itself after a safety copy; build 2.7.162 refuses it.
+13 December 2026 - builds 2.7.147 to 2.7.162: stage A, numbers, credit notes, Recycle Bin
   2.7.162  Minus amounts show the sign first (-Rs. 500.00); Help covers credit notes and series.
   2.7.161  Data format 3: older data upgrades by itself after a safety copy; old Vyaprix refuses it.
   2.7.160  Invoice spreadsheet export adds four last columns (cancelled, reason, date, credited).
@@ -217,7 +240,7 @@ Rebuilt for a sharper, faster app
 FOR THE DEVELOPER   (not needed by users; delete this part before publishing the file online)
 ====================================================================================================
 Recording the next build
-  - Next build: 2.7.163. A new version (v2.8) would start at 2.8.163: the last part only counts up.
+  - Next build: 2.7.184. A new version (v2.8) would start at 2.8.184: the last part only counts up.
   - Change APP_VERSION, APP_BUILD_VERSION and APP_RELEASE_DATE in section 1 of Vyaprix.py, add one
     short line per change here (newest first, about 90 characters, plain words), update the top
     lines and the table. Keep this file compact.
@@ -227,55 +250,71 @@ Recording the next build
     version is known: the day its newest build was handed over.
 
 Version 2.7 is handed over in stages
-  - Stage A is this file (builds 2.7.147 to 2.7.162): number series, credit notes, cancel invoice,
-    Recycle Bin.
-  - Still to come in v2.7, none of it in this file: B exact-amount UPI QR, TDS received, advances
-    and instalments, event date and venue; C accountant pack (GSTR-1-style export, purchases, input
-    GST, tax payable); D customer defaults, custom invoice fields, A5 and 80 mm sizes, Bill of
-    Supply, Excel import; E dashboard charts and a What's New link. Regional-language invoices are
-    likely to be declined: reportlab does not shape complex scripts such as Devanagari (to be
-    checked before saying so for good).
+  - Stage A (builds 2.7.147 to 2.7.162) was handed over on 13 December 2026: number series, credit
+    notes, cancel invoice, Recycle Bin.
+  - Stage B is this file (builds 2.7.163 to 2.7.183): exact-amount UPI QR, TDS received, payment
+    plans (a booking deposit and instalments with their own due dates), event date and venue,
+    reminders per instalment.
+  - Still to come in v2.7, none of it in this file: C accountant pack (GSTR-1-style export,
+    purchases, input GST, tax payable); D customer defaults, custom invoice fields, A5 and 80 mm
+    sizes, Bill of Supply, Excel import; E dashboard charts and a What's New link. Regional-language
+    invoices are likely to be declined: reportlab does not shape complex scripts such as Devanagari
+    (to be checked before saying so for good).
 
-Inside build 2.7.162 (builds 2.7.147 to 2.7.162)
-  - One file, no new package, nothing removed. The upgrade adds only: it changes no invoice,
+Inside build 2.7.183 (stage B, builds 2.7.163 to 2.7.183)
+  - One file, no new package, nothing removed. The upgrade only adds: it changes no invoice,
     quotation, client, item, payment or setting.
-  - Data format 3 (PRAGMA user_version = 3), set inside the single _init_db transaction after a copy
-    Vyaprix-before-upgrade-<time>.db: new tables number_series, credit_notes and recycle_bin; new
-    invoice columns is_cancelled, cancel_reason, cancelled_on and credit_total, added after
-    reminder_count so that the spreadsheet export keeps every earlier column where it was. A newer
-    format is refused (DatabaseTooNewError); validate_import_database accepts 3 and older, so
-    2.4.82, 2.5.134 and 2.6.146 files and backups open and restore.
-  - Numbers: each kind (invoice, quotation, credit note) has one or more series (letters, separator,
-    financial year, digits, start number). There is no stored counter: the next number is read from
-    the numbers in use (series_matcher), so a deleted invoice, a restored backup or a number typed
-    by hand cannot make it drift. A number in the box that the form did not put there (typed, pasted
-    or set by code) is never replaced when the date or series changes (_suggested_text). Letters,
-    digits, - and / are allowed (GST); more than 16 characters is warned about, never refused.
-  - Credit notes: table credit_notes; balance_due = grand_total - credit_total - total_paid; the
-    status is Credited when nothing is left and Overpaid when more was paid than the net. Refused
-    when they would come to more than the invoice, or the invoice is cancelled or free. Statements
-    read them as ledger lines; get_sales_report returns them as negative lines (kind credit_note)
-    and counts them apart, and the GST figures follow.
-  - Cancel: invoices.is_cancelled; grand_total, total_paid, balance_due and credit_total are zero
-    and the status is Cancelled, so every sum, the overdue list and the reminders skip it; refused
-    while payments or credit notes exist; restore_cancelled_invoice puts the figures back.
-  - Recycle Bin: recycle_bin keeps the deleted rows as data (an invoice with its payments and credit
-    notes, a client); the newest 500 are kept (RECYCLE_KEEP) and a clear-out of more than 500
-    invoices is deleted for good. Undo and Ctrl+Z use bin_mark and bin_since.
-  - Screens: CreditNotesFrame, CreditNoteFormFrame (a subclass of the invoice form),
-    CancelInvoiceDialog, RecycleBinDialog, NumberSeriesPanel and SeriesDialog (Multi Manager section
-    7). Both new frames are made at start-up: opening took about 30 ms longer on the test machine.
-  - Found by the full script and fixed before this hand-over: a number set in the recurring form's
-    box was replaced by the next automatic number when the date changed. A slash is now allowed in
-    numbers, so the old check that REC/9 is refused now uses REC:9.
+  - Data format 4 (PRAGMA user_version = 4), set inside the single _init_db transaction after a copy
+    Vyaprix-before-upgrade-<time>.db: invoices gain tds_total, event_date, event_venue, plan (the
+    parts as text: name, share, amount, due date) and next_due, added after credit_total so that the
+    spreadsheet export keeps every earlier column where it was; payments gain tds (REAL NOT NULL
+    DEFAULT 0); quotations gain event_date, event_venue and plan. Build 2.7.162 and older refuse a
+    format 4 file in plain words (DatabaseTooNewError); validate_import_database accepts 4 and
+    older, so files and backups of 2.4.82, 2.5.134, 2.6.146 and 2.7.162 open and restore.
+  - One rule closes an invoice: DatabaseManager.settle_invoice(grand_total, credit, paid, tds)
+    returns (status, balance, advance, credit_used). The database (_recompute_one), the invoice
+    form, the printed invoice (PDFGenerator._position) and the hover tips on the Invoices page all
+    call it, so they cannot disagree. TDS counts towards the invoice but is not money received
+    (invoices.total_paid and 'Received So Far' leave it out; get_dashboard_stats has total_tds and
+    the card says so).
+  - Payment plans: plan_fit keeps the parts adding up to the total when it changes; plan_progress
+    puts money, TDS and credit notes against the first part, then the next; invoices.next_due is the
+    date of the first part not yet covered, and overdue lists, sorting and the Due On column use it
+    (else due_date). The form and Make Invoice move a due date that is earlier than the last part to
+    that part. Make Invoice carries plan and event over and moves a part that would fall before the
+    invoice date to that date. invoice_dues() gives owed, due now, next date and the late parts.
+  - Reminders: group_overdue_by_client adds up late_amount (the late parts only) and goes by
+    late_since; build_reminder_message names the part (for example Booking deposit) after the
+    invoice number. An invoice without a plan gets exactly the old wording and figures.
+  - Exact-amount QR: upi_pay_link builds upi://pay (pa, pn of at most 30 characters, am, cu=INR,
+    tn=Invoice <number>) and reportlab's own QrCodeWidget (level M) draws it: no new package, no
+    network. It is drawn only when Settings > Payment's switch is on (default), the UPI ID is valid
+    and not the sample one, the currency symbol is a rupee, the invoice has something left to pay
+    and is not a sample. The amount is the smaller of the balance and what is due now (the whole
+    balance without a plan). Your uploaded QR picture stays as the fallback. Quotations, statements
+    and credit notes never print it.
+  - Printed documents: new rows appear only when there is something to show (event line, Payment
+    Schedule, Credit Notes, TDS Deducted, TDS column), so an invoice without them prints exactly as
+    before. Statements get a TDS line, 'TDS deducted by the customer' in the activity and a closing
+    balance that matches every invoice.
+  - Screens: the event and plan card on the invoice and quotation forms (hidden on credit notes and
+    recurring invoices), PaymentPlanDialog, the TDS link and box in RecordPaymentDialog, the TDS
+    switch and column in the form's payment rows, the Due On column and its tips, the note on the
+    Received So Far card, the switch in Settings. Repeat This Invoice moves plan dates by the days
+    between the old and the new invoice date and leaves TDS, event details and payments behind.
+    Cancel Invoice refuses while TDS is recorded.
+  - Fault of stage A found and fixed here: the printed invoice and the invoice form ignored credit
+    notes (the Invoices page owed 500.00, the PDF said 800.00). Both now use settle_invoice. Found
+    by review: the dashboard cards did not add up once TDS was recorded; the Received card now notes
+    the TDS.
 
 Packages (tested at exactly these versions; pin them, ideally with hashes)
   - Python 3.15.0b4, a beta (PEP 810 lazy import: older Pythons cannot read the program; test again
     on the final 3.15 before packaging), PySide6-Essentials and PySide6-Addons 6.12.0, shiboken6
     6.12.0, reportlab 5.1.0, pypdf 7.1.1, python-barcode 0.16.1, pillow 13.0.0, charset-normalizer
-    3.5.2. No package changed since build 2.6.146.
+    3.5.2. No package changed since build 2.6.146 and none was added.
   - Known vulnerabilities: pip-audit could not be installed here, so PyPI's own vulnerability data
-    (the source pip-audit reads by default) was read for these exact versions on 13 December 2026:
+    (the source pip-audit reads by default) was read for these exact versions on 15 December 2026:
     none listed for any of them. New advisories appear all the time: run pip-audit before every
     release.
 
@@ -283,8 +322,8 @@ Data location - decide before the Microsoft Store
   - All data is in one shared folder, C:\Users\Public\EllowDigital\Vyaprix (PUBLIC variable):
     Vyaprix.db, config.json (+ .bak) and the folders invoices, quotations, statements, reports,
     logs, backups, damaged, assets and fonts. This build moves nothing. The Multi Manager lists,
-    number series, credit notes and the Recycle Bin are rows of Vyaprix.db, so backups carry them
-    and everyone using the folder shares them.
+    number series, credit notes, the Recycle Bin, TDS, payment plans and event details are rows of
+    Vyaprix.db, so backups carry them and everyone using the folder shares them.
   - Privacy: the Public folder is readable by every Windows account on the computer (check with
     icacls) and stays after an uninstall (test it). Nothing is encrypted; Store policy 10.5.4 asks
     for modern cryptography for stored personal information, and BitLocker does not separate
@@ -297,7 +336,7 @@ Data location - decide before the Microsoft Store
 
 Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run on Windows)
   - Nothing here says Vyaprix is, or will be, certified or accepted by the Store.
-  - Package version has four parts and the Store reserves the last (use 2.7.162.0). Name and
+  - Package version has four parts and the Store reserves the last (use 2.7.183.0). Name and
     Publisher must match Partner Center. A Python program must first be made a Windows program
     (PyInstaller, Nuitka) carrying the assets and fonts folders, normally with runFullTrust: not
     checked against Microsoft's pages, so check when the manifest is written.
@@ -311,60 +350,75 @@ Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run
     Run the Windows App Certification Kit on the packaged app (Windows 10 or 11); it was not run
     here.
 
-What was tested for build 2.7.162 (final file; Linux, Python 3.15.0b4, PySide6 6.12.0, offscreen)
-  - Full test script 119 of 119: the 119 of build 2.6.146, of which five were changed for the new
-    behaviour (the export's four new last columns in three checks, Multi Manager's seventh section,
-    a slash allowed in numbers), one that proved nothing was made real and one was removed.
-  - Checks written for this stage, each run against the final file: number series and the forms 64
-    (typed, pasted and set numbers, series, financial year, 16 characters), credit notes 77, cancel
-    / delete / Recycle Bin / Undo / keys / small windows 85, report page, CSV and PDF 32.
+What was tested for build 2.7.183 (final file; Linux, Python 3.15.0b4, PySide6 6.12.0, offscreen)
+  - Full test script 119 of 119: the 119 of build 2.7.162, of which three were changed for the new
+    last columns of the invoice table and of the export (five more after stage A's four).
+  - Checks written for stage B, each run against the final file: database 134 of 134 (TDS, plans,
+    event details, overdue per instalment, the exact-amount link, credit notes with plans and TDS,
+    the Recycle Bin; files of builds 2.7.162, 2.6.146, 2.5.134 and 2.4.82 upgrade with every figure
+    unchanged; build 2.7.162 refuses the new file in plain words); invoice and quotation forms, plan
+    window, Record Payment 65; reminders, Overdue list, Due On, dashboard, duplicate, cancel, Help,
+    Settings 64; printed documents 71 of 71 (the QR codes were drawn to a picture and read back with
+    a decoder: UPI ID, amount, invoice number).
+  - Stage A's own checks, run again on this file: screen checks 258 of 258 and version 2.7 database
+    checks 214 of 214 (format numbers changed for format 4).
   - Start-up scenarios 48 of 48; one-copy-at-a-time 17 of 17; database scenarios 61 of 61; list
-    checks at database level 90 of 90; version 2.7 database checks 209 of 209 (a new file; 2.4.82,
-    2.5.134 and 2.6.146 files upgrade with every figure unchanged; backups restore; numbers; credit
-    notes; cancel; Recycle Bin; reports; a failed upgrade leaves the file untouched; a newer format
-    is refused).
-  - Two 150-round runs through every page and window, now with Credit Notes, a credit note form, the
-    series window, the cancel window, the Recycle Bin and a credit note, a cancel and a
-    delete-and-restore through the data file in every round. The counts of widgets, windows, Qt
-    objects, timers, workers, open files and database connections stayed exactly flat from the first
-    round to the last in run 1. In run 1 the memory the process holds grew about 7.3 MB (63 KB a
-    round); in run 2 (memory allocator trimmed) about 7.9 MB (71 KB a round).
+    checks at database level 90 of 90.
+  - Two 150-round runs through every page and window, now also with a plan invoice carrying TDS and
+    an event: its payment with TDS, the overdue list and a reminder, a printed invoice with the
+    exact-amount QR, the plan window, Record Payment, both reminder windows and the event and plan
+    card on both forms in every round. The counts of widgets, windows, Qt objects, timers, workers,
+    open files and database connections stayed exactly flat from the first round to the last in run
+    1. In run 1 the memory the process holds grew about 11.4 MB (95 KB a round); in run 2 (memory
+    allocator trimmed) about 10.8 MB (93 KB a round).
   - 22 of 22 test invoice PDFs (every look and status, a 70-line invoice, odd data) are
-    byte-identical to build 2.6.146's (the same version, build and date set in both); opening time
-    about 1480 ms against 1450 ms (average of three runs each).
-  - Text clipping sweep of 12 pages and forms (the new ones included) in the light and dark looks
-    and at a 150 percent display scale: 0 clipped labels.
-  - pyflakes: only two unused imports (QFormLayout, QTabWidget); attribute check: four names that
-    reportlab provides itself.
-  - Not tested (needs Windows): real Public-folder permissions, the pipe in a package, 125 / 150 /
-    200 percent scaling on a real screen, a real printer, Narrator, antivirus, a restart or real
-    power cut during a save, the Windows program, MSIX package, install / uninstall, the
-    Certification Kit, a Store submission. The longest run lasted minutes, not days.
+    byte-identical to build 2.7.162's (the same version, build and date set in both, the
+    exact-amount QR switched off); opening time about 1670 ms against 1630 ms (average of three runs
+    each).
+  - Text clipping sweep of 12 pages and forms, the two forms filled in with an event, a plan and TDS
+    at long names, five new windows and the six Settings pages, in the light and dark looks and at a
+    150 percent display scale: 0 clipped labels.
+  - pyflakes: only two unused imports (QFormLayout, QTabWidget), both there before; attribute and
+    call check: four findings, all names that the reportlab canvas provides itself (_startPage,
+    _pageNumber).
+  - Not tested (needs Windows or real devices): a phone scanning the QR code from a screen or a
+    printed page, real Public-folder permissions, the pipe in a package, 125 / 150 / 200 percent
+    scaling on a real screen, a real printer, Narrator, antivirus, a restart or real power cut
+    during a save, the Windows program, MSIX package, install / uninstall, the Certification Kit, a
+    Store submission. The longest run lasted minutes, not days.
 
 Known limits and next steps
   1. Decide the data location and encryption questions before any Store submission: the biggest open
      risk.
   2. Build the package on Windows; run the Certification Kit and the two-launch test; fix what they
      report.
-  3. Run for days on real Windows and watch memory in Task Manager (Linux: about 8 MB over the 150
-     rounds, about 71 KB a round, every window, timer and worker count flat; that points at Qt, not
+  3. Run for days on real Windows and watch memory in Task Manager (Linux: about 11 MB over the 150
+     rounds, about 93 KB a round, every window, timer and worker count flat; that points at Qt, not
      the program).
   4. Two Windows accounts open at once share the data: saves are all or nothing and wait up to ten
      seconds; an open page shows what it read when it opened.
   5. Sign the program and package for copies given out outside the Store.
-  6. The Credit Notes page, the cancel and Recycle Bin windows and Number series were driven by test
-     scripts on a simulated screen; nobody has used them by hand on real Windows, with a screen
-     reader or at a high display scale. Do that before handing the build out.
-  7. Credit notes, cancelling and GST: the program follows the usual practice (a credit note lowers
-     sales and tax in the month it is dated; a cancelled invoice keeps its number). Ask your
-     accountant whether it suits your filing before relying on the GST report.
+  6. Credit notes, cancelling, Number series, the payment plan window, the event and plan card, the
+     TDS boxes and the reminder windows were driven by test scripts on a simulated screen; nobody
+     has used them by hand on real Windows, with a screen reader or at a high display scale. Do that
+     before handing the build out.
+  7. Credit notes, cancelling, TDS and GST: the program follows the usual practice (a credit note
+     lowers sales and tax in the month it is dated; a cancelled invoice keeps its number; TDS
+     settles the invoice but changes no sales or GST figure). Ask your accountant whether this suits
+     your filing, and how to book TDS received, before relying on the reports.
   8. By design a unit rename changes items, not invoices, quotations or payments already made;
      removing a list entry never changes what uses it.
+  9. The exact-amount QR code was read back by a decoder in the tests, not by a phone. Scan one
+     printed invoice with the UPI apps your customers use before relying on it. The amount in it is
+     the amount due on the day the PDF was made: print or send the invoice again after a payment.
+  10. A customer statement still ages an invoice that has a payment plan by the invoice's last due
+     date; the Invoices page, the reminders and the Overdue list go part by part.
 
-Build 2.6.146 (Multi Manager, 7 December 2026), as handed over
-  - Builds 2.6.135 to 2.6.146; one file, no new package; data format 2 (the Multi Manager lists).
-    Tested then: full script 119 of 119, start-up 48 of 48, one-copy 17 of 17, database 61 of 61,
-    list checks 90 of 90, two 150-round runs (memory +5 MB, 50 KB a round), 22 PDFs identical to
-    build 2.5.134.
+Build 2.7.162 (stage A, 13 December 2026), as handed over
+  - Builds 2.7.147 to 2.7.162; one file, no new package; data format 3. Tested then: full script 119
+    of 119, start-up 48 of 48, one-copy 17 of 17, database 61 of 61, list checks 90 of 90, version
+    2.7 database checks 209 of 209, screen checks 258 of 258, two 150-round runs (memory +7 MB,
+    about 70 KB a round), 22 PDFs identical to build 2.6.146. Stage B found one fault in it, fixed
+    in build 2.7.181: printed invoices and the invoice form ignored credit notes.
 
 End of file.
