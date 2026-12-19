@@ -49,6 +49,7 @@ lazy import threading
 lazy import time
 lazy import urllib.parse
 lazy import webbrowser
+lazy import zipfile
 
 # --- GUI Dependencies (PySide6 / Qt) ---
 from PySide6.QtCore import (
@@ -133,8 +134,8 @@ else:
 # build to that file.
 APP_NAME: str          = "Vyaprix"
 APP_VERSION: str       = "v2.7"
-APP_BUILD_VERSION: str = "2.7.183"
-APP_RELEASE_DATE: str  = "15 December 2026"
+APP_BUILD_VERSION: str = "2.7.199"
+APP_RELEASE_DATE: str  = "19 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -2031,11 +2032,12 @@ def number_length_warning(number: str) -> str:
 # =============================================================================
 #  9. DATABASE LAYER
 # =============================================================================
-SCHEMA_VERSION: int = 4         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
+SCHEMA_VERSION: int = 5         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
                                 # migration step to DatabaseManager._init_db; a build never opens a file with a higher number.
                                 # 1 = first numbered layout; 2 = adds the Multi Manager lists (table list_entries);
                                 # 3 = adds number series, credit notes, cancelled invoices and the recycle bin
                                 # 4 = adds TDS on payments, payment plans (instalments) and the event date and venue
+                                # 5 = adds purchases (the bills from suppliers, for the GST paid on them)
 RECYCLE_KEEP: int = 500         # how many deleted invoices and clients the recycle bin keeps (the newest ones)
 DB_BUSY_SECONDS: float = 10.0   # how long a save waits for another copy of Vyaprix that is saving at the very same moment
 AUTO_BACKUP_KEEP: int = 7       # how many daily automatic backups are kept
@@ -2509,6 +2511,33 @@ class DatabaseManager:
                         payload    TEXT NOT NULL
                     )
                 """)
+
+                # --- purchases: the bills suppliers send (and the credit notes they send back), kept for the GST paid on them
+                #     (input tax credit). `lines` holds what was bought ([{"what", "taxable", "rate"}] as JSON); the amounts are
+                #     worked out from the lines and kept beside them for lists and searches (a credit note from a supplier has
+                #     them below zero). `claim` = 1: the tax counts as credit against the GST to pay.
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS purchases (
+                        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind           TEXT    NOT NULL DEFAULT 'bill',
+                        bill_number    TEXT    NOT NULL DEFAULT '',
+                        bill_date      TEXT    NOT NULL,
+                        supplier       TEXT    NOT NULL,
+                        supplier_gstin TEXT    NOT NULL DEFAULT '',
+                        gst_type       TEXT    NOT NULL DEFAULT 'CGST/SGST',
+                        lines          TEXT    NOT NULL DEFAULT '[]',
+                        taxable        REAL    NOT NULL DEFAULT 0,
+                        cgst           REAL    NOT NULL DEFAULT 0,
+                        sgst           REAL    NOT NULL DEFAULT 0,
+                        igst           REAL    NOT NULL DEFAULT 0,
+                        total          REAL    NOT NULL DEFAULT 0,
+                        claim          INTEGER NOT NULL DEFAULT 1,
+                        note           TEXT    NOT NULL DEFAULT '',
+                        created_ts     REAL    NOT NULL DEFAULT 0
+                    )
+                """)
+                c.execute("CREATE INDEX IF NOT EXISTS idx_purchases_date     ON purchases(bill_date)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_purchases_supplier ON purchases(supplier COLLATE NOCASE)")
 
                 # --- indexes for search / sort / filter perf ----------------
                 # One per column DashboardFrame can sort by server-side
@@ -3522,6 +3551,21 @@ class DatabaseManager:
             row = c.execute("SELECT MIN(invoice_date) AS first, MAX(invoice_date) AS last FROM invoices "
                             "WHERE invoice_date IS NOT NULL AND invoice_date != ''").fetchone()
         first, last = _db_date(row["first"]), _db_date(row["last"])
+        return (first, last) if first and last else (None, None)
+
+    def get_report_dates(self) -> Tuple[Optional[datetime.date], Optional[datetime.date]]:
+        """(the oldest date, the newest) of everything a report is made of -- invoices, credit notes and purchases -- so the
+        Reports page lets the arrows go back to the first of them and forward to the last. (None, None) while nothing is dated."""
+        first: Optional[datetime.date] = None
+        last: Optional[datetime.date] = None
+        with closing(self._conn()) as c:
+            for table, column in (("invoices", "invoice_date"), ("credit_notes", "credit_note_date"), ("purchases", "bill_date")):
+                row = c.execute(f"SELECT MIN({column}) AS first, MAX({column}) AS last FROM {table} "
+                                f"WHERE {column} IS NOT NULL AND {column} != ''").fetchone()
+                low, high = _db_date(row["first"]), _db_date(row["last"])
+                if low and high:
+                    first = low if first is None else min(first, low)
+                    last = high if last is None else max(last, high)
         return (first, last) if first and last else (None, None)
 
     def get_all_invoices(self, search_query: str = "", status_filter: str = "All") -> List[sqlite3.Row]:
@@ -4563,6 +4607,232 @@ class DatabaseManager:
             return False, friendly_db_error(exc)
 
     # ------------------------------------------------------------------ #
+    #  Purchases: the bills suppliers send, kept for the GST paid on them
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _purchase_key(supplier: Any, number: Any) -> Tuple[str, str]:
+        """What makes two purchases "the same bill": the supplier's name and the bill number, whatever the capitals and spaces."""
+        return " ".join(str(supplier or "").split()).casefold(), " ".join(str(number or "").split()).casefold()
+
+    def find_purchase_duplicate(self, supplier: Any, number: Any, exclude_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """The purchase already saved with this supplier and bill number -- None when there is none, or when the bill has no
+        number (then nothing can tell two bills apart)."""
+        key = self._purchase_key(supplier, number)
+        if not key[1]:
+            return None
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT * FROM purchases WHERE bill_number LIKE ? ESCAPE '\\'", (like_pattern(key[1]),)).fetchall()
+        for row in rows:
+            if self._purchase_key(row["supplier"], row["bill_number"]) == key and row["id"] != exclude_id:
+                return dict(row)
+        return None
+
+    def save_purchase(self, data: Mapping[str, Any], purchase_id: Optional[int] = None) -> Tuple[bool, Optional[str], Optional[int]]:
+        """Saves a purchase -- a new one, or `purchase_id` changed -- in one all-or-nothing step. `data` holds: kind ("bill" or
+        "credit_note"), supplier, supplier_gstin, bill_number, bill_date ('YYYY-MM-DD'), gst_type ("CGST/SGST" or "IGST"),
+        lines (a list of {"what", "taxable", "rate"}), claim (whether its tax counts as credit) and note. The amounts are worked
+        out here from the lines (see purchase_figures), so what is saved always agrees with its lines. Returns (True, None, the
+        id) or (False, a sentence for the person, None)."""
+        supplier = " ".join(str(data.get("supplier") or "").split())
+        if not supplier:
+            return False, "Please enter the supplier's name.", None
+        if len(supplier) > 120:
+            return False, "The supplier's name is too long (at most 120 characters).", None
+        kind = data.get("kind") or "bill"
+        if kind not in PURCHASE_KINDS:
+            return False, "Please choose whether this is a bill or a credit note from the supplier.", None
+        gst_type = data.get("gst_type") or "CGST/SGST"
+        if gst_type not in ("CGST/SGST", "IGST"):
+            return False, "Please choose how the GST is split: CGST and SGST, or IGST.", None
+        day = _db_date(data.get("bill_date"))
+        if day is None:
+            return False, "Please enter the date of the bill.", None
+        gstin = str(data.get("supplier_gstin") or "").strip().upper()
+        if gstin and not is_valid_gstin(gstin):
+            return False, f'"{gstin}" is not a valid GSTIN.\nA GSTIN has 15 characters, for example 22ABCDE1234F1Z5.', None
+        number = " ".join(str(data.get("bill_number") or "").split())
+        if len(number) > 40:
+            return False, "The bill number is too long (at most 40 characters).", None
+        note = str(data.get("note") or "").strip()
+        if len(note) > 500:
+            return False, "The note is too long (at most 500 characters).", None
+        clean: List[Dict[str, Any]] = []
+        for line in data.get("lines") or []:
+            if not isinstance(line, Mapping):
+                continue
+            text = str(line.get("taxable") if line.get("taxable") is not None else "").strip()
+            try:
+                amount = Decimal(text) if text else Decimal("0")
+                rate = Decimal(str(line.get("rate") or 0))
+            except ArithmeticError:
+                return False, "An amount or a GST rate is not a number. Please check the lines.", None
+            if not amount.is_finite() or not rate.is_finite():
+                return False, "An amount or a GST rate is not a number. Please check the lines.", None
+            if amount == 0:
+                continue                                                  # a line left empty
+            if amount < 0:
+                return False, ("An amount cannot be below zero. For a credit note from the supplier, choose \"Credit note from "
+                               "supplier\" and enter the amounts as they are printed."), None
+            if amount > PURCHASE_MAX_AMOUNT:
+                return False, "An amount is too large. Please check the lines.", None
+            if rate < 0 or rate > 100:
+                return False, "A GST rate must be between 0 and 100.", None
+            clean.append({"what": line.get("what"), "taxable": amount, "rate": rate})
+        if not clean:
+            return False, "Please enter at least one line with an amount.", None
+        if len(clean) > PURCHASE_MAX_LINES:
+            return False, f"A purchase can have at most {PURCHASE_MAX_LINES} lines. Please put the rest on a second entry.", None
+        lines = purchase_lines(clean)
+        if len(lines) != len(clean):
+            return False, "An amount is too small to count. Please check the lines.", None
+        figures = purchase_figures(lines, gst_type, kind)
+        stored = json.dumps([{"what": line["what"], "taxable": float(line["taxable"]), "rate": float(line["rate"])}
+                             for line in lines])
+        values = {"kind": kind, "bill_number": number, "bill_date": day.strftime(DB_DATE_FORMAT), "supplier": supplier,
+                  "supplier_gstin": gstin, "gst_type": gst_type, "lines": stored, "taxable": float(figures["taxable"]),
+                  "cgst": float(figures["cgst"]), "sgst": float(figures["sgst"]), "igst": float(figures["igst"]),
+                  "total": float(figures["total"]), "claim": int(bool(data.get("claim"))), "note": note}
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    if purchase_id is None:
+                        values["created_ts"] = time.time()
+                        cur = c.execute(f"INSERT INTO purchases ({', '.join(values)}) VALUES (:{', :'.join(values)})", values)
+                        new_id = int(cur.lastrowid)
+                    else:
+                        if c.execute("SELECT 1 FROM purchases WHERE id=?", (int(purchase_id),)).fetchone() is None:
+                            return False, "This purchase no longer exists.", None
+                        c.execute(f"UPDATE purchases SET {', '.join(f'{k}=:{k}' for k in values)} WHERE id=:id",
+                                  {**values, "id": int(purchase_id)})
+                        new_id = int(purchase_id)
+            return True, None, new_id
+        except sqlite3.Error as exc:
+            return False, friendly_db_error(exc), None
+
+    def get_purchase_by_id(self, purchase_id: int) -> Optional[Dict[str, Any]]:
+        with closing(self._conn()) as c:
+            row = c.execute("SELECT * FROM purchases WHERE id=?", (int(purchase_id),)).fetchone()
+        return dict(row) if row else None
+
+    def get_purchases(self, search: str = "", first: str = "", last: str = "") -> List[Dict[str, Any]]:
+        """The saved purchases (database rows), the newest first. `search` matches the supplier, the bill number, the GSTIN and the
+        note; `first` and `last` ('YYYY-MM-DD') keep only the bills dated from and to those days."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if search:
+            like = like_pattern(search)
+            clauses.append("(supplier LIKE ? ESCAPE '\\' OR bill_number LIKE ? ESCAPE '\\' OR supplier_gstin LIKE ? ESCAPE '\\' "
+                           "OR note LIKE ? ESCAPE '\\')")
+            params += [like, like, like, like]
+        if first:
+            clauses.append("bill_date >= ?")
+            params.append(first)
+        if last:
+            clauses.append("bill_date <= ?")
+            params.append(last)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with closing(self._conn()) as c:
+            rows = c.execute(f"SELECT * FROM purchases {where} ORDER BY bill_date DESC, id DESC", params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_suppliers(self, limit: int = 500) -> List[Dict[str, str]]:
+        """The suppliers of the saved purchases, the one used last first: [{"name", "gstin"}] -- the GSTIN is the last one saved
+        with that supplier. For the supplier pick-list of the purchase form."""
+        found: Dict[str, Dict[str, str]] = {}
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT supplier, supplier_gstin FROM purchases ORDER BY bill_date DESC, id DESC").fetchall()
+        for row in rows:
+            name = " ".join(str(row["supplier"] or "").split())
+            entry = found.setdefault(name.casefold(), {"name": name, "gstin": ""})
+            entry["gstin"] = entry["gstin"] or str(row["supplier_gstin"] or "")
+        return list(found.values())[:limit]
+
+    def delete_purchases(self, purchase_ids: List[int]) -> None:
+        """Deletes purchases; each is kept in the recycle bin first, so it can be brought back."""
+        ids = [int(i) for i in purchase_ids]
+        with closing(self._write_conn()) as c:
+            with c:
+                self._bin_purchases(c, ids)
+                c.executemany("DELETE FROM purchases WHERE id=?", [(i,) for i in ids])
+                self._bin_trim(c)
+
+    def _bin_purchases(self, c: sqlite3.Connection, purchase_ids: Iterable[int]) -> None:
+        for purchase_id in purchase_ids:
+            row = c.execute("SELECT * FROM purchases WHERE id=?", (int(purchase_id),)).fetchone()
+            if row is None:
+                continue
+            view = purchase_view(dict(row))
+            day = parse_date(row["bill_date"], DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if row["bill_date"] else ""
+            what = purchase_kind_text(view["kind"]) + (f" {view['number']}" if view["number"] else "")
+            self._bin_add(c, "purchase", view["supplier"] or "Purchase", "  ·  ".join(p for p in (what, day, fmt_money(view["total"])) if p),
+                          {"purchase": dict(row)})
+
+    def _period_rows(self, period: "ReportPeriod", purchases: bool = False, issued: bool = False) -> Dict[str, Any]:
+        """What the reports of a week, a month or a year are made from, read in ONE go (a single snapshot of the data file), so
+        that something another copy of Vyaprix saves at that very moment can never show in one list and not in another:
+        rows (invoices, cancelled ones left out), credits (credit notes), cancelled (how many invoices are cancelled) -- and,
+        when asked for, purchases (the purchases dated in the period), issued (every invoice and credit note number, cancelled
+        ones included) and originals (the invoice each credit note is against)."""
+        first, last = period.start.strftime(DB_DATE_FORMAT), period.end.strftime(DB_DATE_FORMAT)
+        with closing(self._conn()) as c:
+            c.execute("BEGIN")
+            found: Dict[str, Any] = {
+                "rows": [dict(r) for r in c.execute(
+                    "SELECT * FROM invoices WHERE invoice_date >= ? AND invoice_date <= ? AND COALESCE(is_cancelled, 0) = 0",
+                    (first, last))],
+                "credits": [dict(r) for r in c.execute(
+                    "SELECT * FROM credit_notes WHERE credit_note_date >= ? AND credit_note_date <= ?", (first, last))],
+                "cancelled": int(c.execute(
+                    "SELECT COUNT(*) FROM invoices WHERE invoice_date >= ? AND invoice_date <= ? AND COALESCE(is_cancelled, 0) = 1",
+                    (first, last)).fetchone()[0])}
+            if purchases:
+                found["purchases"] = [dict(r) for r in c.execute(
+                    "SELECT * FROM purchases WHERE bill_date >= ? AND bill_date <= ?", (first, last))]
+            if issued:
+                found["issued"] = (
+                    [{"number": str(r["invoice_number"]), "kind": "invoice", "cancelled": bool(r["is_cancelled"])}
+                     for r in c.execute("SELECT invoice_number, is_cancelled FROM invoices WHERE invoice_date >= ? AND invoice_date <= ?",
+                                        (first, last))]
+                    + [{"number": str(r["credit_note_number"]), "kind": "credit_note", "cancelled": False}
+                       for r in c.execute("SELECT credit_note_number FROM credit_notes WHERE credit_note_date >= ? "
+                                          "AND credit_note_date <= ?", (first, last))])
+                against = sorted({str(n["invoice_number"]) for n in found["credits"]})
+                originals: Dict[str, Dict[str, Any]] = {}
+                for start in range(0, len(against), 400):
+                    chunk = against[start:start + 400]
+                    for r in c.execute("SELECT invoice_number, grand_total, client_gstin, gst_type, is_gst_invoice FROM invoices "
+                                       f"WHERE invoice_number IN ({','.join('?' * len(chunk))})", chunk):
+                        originals[str(r["invoice_number"])] = dict(r)
+                found["originals"] = originals
+        return found
+
+    def get_report_with_tax(self, period: "ReportPeriod") -> Dict[str, Any]:
+        """The sales and GST report of a period (see get_sales_report) with the purchases of the period ("purchases": a
+        build_purchase_register) and the GST to pay ("tax": a build_tax_payable), all read from one snapshot of the data."""
+        found = self._period_rows(period, purchases=True)
+        report = build_sales_report(period, found["rows"], found["credits"], found["cancelled"])
+        register = build_purchase_register(found["purchases"], period)
+        report["purchases"] = register
+        report["tax"] = build_tax_payable(report, register)
+        if problems := check_tax_payable(report["tax"]):
+            logger.warning("The tax to pay for %s does not add up: %s", report["title"], "; ".join(problems))
+        return report
+
+    def get_accountant_data(self, period: "ReportPeriod", config: Mapping[str, Any]) -> Dict[str, Any]:
+        """Everything the accountant pack of a period is made of, from one snapshot of the data: "sales" (the report),
+        "purchases" (the register), "tax" (the GST to pay) and "gstr1" (the sales sorted into the tables of the GST return,
+        see build_gstr1). `config` is Settings (the business's state and GSTIN decide the place of supply)."""
+        found = self._period_rows(period, purchases=True, issued=True)
+        documents, free = _signed_documents(found["rows"], found["credits"])
+        sales = build_sales_report(period, found["rows"], found["credits"], found["cancelled"], prepared=(documents, free))
+        register = build_purchase_register(found["purchases"], period)
+        tax = build_tax_payable(sales, register)
+        gstr1 = build_gstr1(sales, documents, config, found["originals"], found["issued"])
+        for problem in (*gstr1["problems"], *check_tax_payable(tax)):
+            logger.warning("The accountant pack for %s does not add up: %s", sales["title"], problem)
+        return {"sales": sales, "purchases": register, "tax": tax, "gstr1": gstr1}
+
+    # ------------------------------------------------------------------ #
     #  Recycle bin
     # ------------------------------------------------------------------ #
     @staticmethod
@@ -4617,13 +4887,13 @@ class DatabaseManager:
         return back, problems
 
     def get_recycle_bin(self) -> List[Dict[str, Any]]:
-        """What is in the bin, the one deleted last first: id, kind ("invoice" or "client"), label, detail, deleted_ts."""
+        """What is in the bin, the one deleted last first: id, kind ("invoice", "client" or "purchase"), label, detail, deleted_ts."""
         with closing(self._conn()) as c:
             rows = c.execute("SELECT id, kind, label, detail, deleted_ts FROM recycle_bin ORDER BY id DESC").fetchall()
         return [dict(r) for r in rows]
 
     def restore_from_bin(self, bin_id: int) -> Tuple[bool, str]:
-        """Brings something back out of the bin, as it was (an invoice with its payments and credit notes, or a client).
+        """Brings something back out of the bin, as it was (an invoice with its payments and credit notes, a client or a purchase).
         Returns (True, what it was called) or (False, a plain sentence). One all-or-nothing step: refused, nothing changes
         when its number or name has been taken since."""
         try:
@@ -4650,6 +4920,14 @@ class DatabaseManager:
                         for note in payload.get("credit_notes", []):
                             self._insert_row(c, "credit_notes", {k: v for k, v in note.items() if k != "id"})
                         self._recompute_one(c, invoice["invoice_number"])
+                    elif entry["kind"] == "purchase":
+                        purchase = dict(payload["purchase"])
+                        key = self._purchase_key(purchase.get("supplier"), purchase.get("bill_number"))
+                        if key[1] and any(self._purchase_key(r["supplier"], r["bill_number"]) == key for r in c.execute(
+                                "SELECT supplier, bill_number FROM purchases WHERE bill_number LIKE ? ESCAPE '\\'",
+                                (like_pattern(key[1]),))):
+                            return False, f"A bill from {label} with the same number is saved again already."
+                        self._insert_row(c, "purchases", {k: v for k, v in purchase.items() if k != "id"})
                     elif entry["kind"] == "client":
                         client = dict(payload["client"])
                         if c.execute("SELECT 1 FROM clients WHERE name=?", (client["name"],)).fetchone():
@@ -6923,6 +7201,19 @@ def report_period_brief(period: ReportPeriod) -> str:
     return report_period_short(period)
 
 
+def report_period_least(period: ReportPeriod) -> str:
+    """The shortest form of all, for a box too narrow even for report_period_brief: "in 16 - 22 Nov", "in Nov 2026",
+    "in FY 26-27", "in 2026"."""
+    if period.kind == "week":
+        first, last = period.start, period.end
+        if (first.year, first.month) == (last.year, last.month):
+            return f"in {first.day} - {last.day} {last.strftime('%b')}"
+        return f"in {first.day} {first.strftime('%b')} - {last.day} {last.strftime('%b')}"
+    if period.kind == "year":
+        return f"in FY {str(period.start.year)[-2:]}-{str(period.end.year)[-2:]}" if period.financial else f"in {period.start.year}"
+    return f"in {period.start.strftime('%b %Y')}"
+
+
 def gst_rate_text(rate: Optional[float]) -> str:
     """"18%" or "0.25%" -- and "No GST" for an invoice that charges no GST at all."""
     return "No GST" if rate is None else f"{float(rate):g}%"
@@ -7014,13 +7305,15 @@ def _report_invoice(row: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             item = items[n]
             lines.append(line | {"hsn": " ".join(str(item.get("hsn") or "").split()), "unit": str(item.get("unit") or "").strip(),
-                                 "rate": g["rate"], "qty": Decimal(str(round(item_qty(item), 3)))})
+                                 "rate": g["rate"], "qty": Decimal(str(round(item_qty(item), 3))),
+                                 "title": " ".join(str(item.get("title") or "").split())})
 
     cgst, sgst, igst = (sum((g[name] for g in groups), Decimal("0.00")) for name in ("cgst", "sgst", "igst"))
     return {"number": str(row.get("invoice_number") or ""), "date": str(row.get("invoice_date") or ""),
             "client": " ".join(str(row.get("bill_to") or "").split()), "gstin": str(row.get("client_gstin") or "").strip(),
             "is_gst": is_gst, "igst_invoice": igst_invoice, "taxable": taxable, "cgst": cgst, "sgst": sgst, "igst": igst,
             "tax": cgst + sgst + igst, "round_off": _round2(totals["round_off"]), "total": _round2(totals["grand_total"]),
+            "rcm": bool(is_gst and row.get("reverse_charge")), "place": str(row.get("place_of_supply") or "").strip(),
             "groups": groups, "lines": lines}
 
 
@@ -7028,34 +7321,18 @@ def _negated(value: Decimal) -> Decimal:
     return Decimal(0) - value                    # (not -value: that would turn a zero into "-0.00")
 
 
-def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]], credit_rows: Optional[List[Dict[str, Any]]] = None,
-                       cancelled: int = 0) -> Dict[str, Any]:
-    """The sales and GST report of one week, month or year, made from the invoices in `rows` (database rows, as dicts, dated in
-    that period; free invoices are counted but left out of every figure) and the credit notes in `credit_rows` (dated in
-    it), which count as sales with a minus sign: they lower the taxable value, the tax and the totals, at the rate and
-    HSN / SAC code they were made at. `cancelled` is how many cancelled invoices fall in the period (they are in no figure).
-    Returns:
-      period   -- the ReportPeriod, with its title ("November 2026") and key (what names the files: "2026-11")
-      invoices -- one line for each invoice, oldest first: number, date, client, gstin, taxable, cgst, sgst, igst, tax,
-                  round_off, total (a credit note is a line too, with kind "credit_note", the invoice it is against in
-                  "against" and every figure below zero)
-      rates    -- what was charged at each GST rate, lowest first ("No GST" last): rate, label, taxable, cgst, sgst, igst, tax
-      hsn      -- the same by HSN / SAC code, unit and rate: hsn, unit, rate, label, qty, taxable, cgst, sgst, igst, tax
-      totals   -- count (invoices, not credit notes), credit_count, taxable, cgst, sgst, igst, tax, round_off, total
-      free     -- how many free invoices were left out
-      cancelled -- how many cancelled invoices were left out
-    Every amount is an exact Decimal with two places, and the three tables add up to the same totals."""
-    start, end = period.start, period.end
-    invoices: List[Dict[str, Any]] = []
-    free = 0
-    by_rate: Dict[Optional[float], Dict[str, Any]] = {}
-    by_code: Dict[Tuple[str, str, Optional[float]], Dict[str, Any]] = {}
-    spelling = {unit.casefold(): unit for unit in unit_choices()}            # a unit is shown one way all through the report
+def _signed_documents(rows: List[Dict[str, Any]], credit_rows: Optional[List[Dict[str, Any]]] = None) -> Tuple[List[Dict[str, Any]], int]:
+    """The invoices in `rows` and the credit notes in `credit_rows`, oldest first, each as _report_invoice makes it (its figures,
+    its "groups" by GST rate and its "lines" by item) -- a credit note is read as an invoice and then turned into minus: its
+    figures are below zero, its kind is "credit_note" and "against" holds the invoice it is for. Free invoices are not in the
+    list: the second value is how many there were. The sales report and the accountant pack are both made from this."""
     documents: List[Tuple[Dict[str, Any], Optional[str]]] = [(r, None) for r in rows]
     for note in credit_rows or []:                          # a credit note is read as an invoice, then turned into minus
         documents.append(({**note, "invoice_number": note.get("credit_note_number"), "invoice_date": note.get("credit_note_date"),
                            "is_complimentary": 0}, str(note.get("invoice_number") or "")))
     ordered = sorted(documents, key=lambda d: (str(d[0].get("invoice_date") or ""), _number_key(d[0].get("invoice_number"))))
+    made: List[Dict[str, Any]] = []
+    free = 0
     for row, against in ordered:
         if row.get("is_complimentary"):
             free += 1
@@ -7070,10 +7347,40 @@ def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]], credit_
                     part[name] = _negated(part[name])
             for part in invoice["lines"]:
                 part["qty"] = _negated(part["qty"])
-        for g in invoice.pop("groups"):
+        made.append(invoice)
+    return made, free
+
+
+def build_sales_report(period: ReportPeriod, rows: List[Dict[str, Any]], credit_rows: Optional[List[Dict[str, Any]]] = None,
+                       cancelled: int = 0, prepared: Optional[Tuple[List[Dict[str, Any]], int]] = None) -> Dict[str, Any]:
+    """The sales and GST report of one week, month or year, made from the invoices in `rows` (database rows, as dicts, dated in
+    that period; free invoices are counted but left out of every figure) and the credit notes in `credit_rows` (dated in
+    it), which count as sales with a minus sign: they lower the taxable value, the tax and the totals, at the rate and
+    HSN / SAC code they were made at. `cancelled` is how many cancelled invoices fall in the period (they are in no figure).
+    Returns:
+      period   -- the ReportPeriod, with its title ("November 2026") and key (what names the files: "2026-11")
+      invoices -- one line for each invoice, oldest first: number, date, client, gstin, taxable, cgst, sgst, igst, tax,
+                  round_off, total (a credit note is a line too, with kind "credit_note", the invoice it is against in
+                  "against" and every figure below zero)
+      rates    -- what was charged at each GST rate, lowest first ("No GST" last): rate, label, taxable, cgst, sgst, igst, tax
+      hsn      -- the same by HSN / SAC code, unit and rate: hsn, unit, rate, label, qty, taxable, cgst, sgst, igst, tax
+      totals   -- count (invoices, not credit notes), credit_count, taxable, cgst, sgst, igst, tax, round_off, total
+      free     -- how many free invoices were left out
+      cancelled -- how many cancelled invoices were left out
+    Every amount is an exact Decimal with two places, and the three tables add up to the same totals. `prepared` is the result of
+    _signed_documents for these same rows, when the caller has it already (the accountant pack needs it too)."""
+    start, end = period.start, period.end
+    invoices: List[Dict[str, Any]] = []
+    by_rate: Dict[Optional[float], Dict[str, Any]] = {}
+    by_code: Dict[Tuple[str, str, Optional[float]], Dict[str, Any]] = {}
+    spelling = {unit.casefold(): unit for unit in unit_choices()}            # a unit is shown one way all through the report
+    documents, free = prepared if prepared is not None else _signed_documents(rows, credit_rows)
+    for document in documents:
+        invoice = {key: value for key, value in document.items() if key not in ("groups", "lines")}
+        for g in document["groups"]:
             line = by_rate.setdefault(g["rate"], _blank_figures(rate=g["rate"], label=gst_rate_text(g["rate"])))
             _add_figures(line, g)
-        for g in invoice.pop("lines"):
+        for g in document["lines"]:
             key = (g["hsn"], g["unit"].casefold(), g["rate"])
             line = by_code.setdefault(key, _blank_figures(hsn=g["hsn"], unit=spelling.setdefault(g["unit"].casefold(), g["unit"]), rate=g["rate"],
                                                           label=gst_rate_text(g["rate"]), qty=Decimal("0")))
@@ -7118,8 +7425,9 @@ def check_sales_report(report: Dict[str, Any]) -> List[str]:
 def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, Any],
                            today: Optional[datetime.date] = None) -> None:
     """Saves a report as a spreadsheet file (CSV, which Excel opens): a few lines about the report, then the summary, the GST
-    by rate, the HSN / SAC summary and every invoice. Amounts are plain numbers with two places, so a spreadsheet can add
-    them up; dates are written year-month-day."""
+    by rate, the HSN / SAC summary and every invoice -- and, when purchases are written down for the period, the purchases and
+    the GST to pay at the end. Amounts are plain numbers with two places, so a spreadsheet can add them up; dates are written
+    year-month-day."""
     day = (today or datetime.date.today()).strftime(DB_DATE_FORMAT)
     money = lambda value: f"{value:.2f}"
     rate_cell = lambda rate: "No GST" if rate is None else f"{float(rate):g}"
@@ -7154,6 +7462,9 @@ def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, 
             for i in report["invoices"]]
     out.append(["Total", "", "", "", money(t["taxable"]), money(t["cgst"]), money(t["sgst"]), money(t["igst"]),
                 money(t["round_off"]), money(t["total"])] + ([""] if t["credit_count"] else []))
+    register = report.get("purchases")
+    if register and register["rows"]:                  # (purchases written down for the period: their lists come last, and
+        out += purchase_csv_rows(register, report.get("tax"))      # everything above stays exactly as it was without them)
     # "utf-8-sig" puts a small marker at the start of the file so that Excel shows every name and symbol correctly.
     with atomic_write(path, "w", newline="", encoding="utf-8-sig") as fh:
         csv.writer(fh).writerows([csv_row(row) for row in out])
@@ -7161,7 +7472,8 @@ def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, 
 
 class SalesReportGenerator(PDFGenerator):
     """Draws the sales and GST report of a week, a month or a year as a landscape A4 PDF: the letterhead, the period, four
-    headline figures, the GST by rate, the HSN / SAC summary and every invoice of the period with its CGST, SGST and IGST.
+    headline figures, the GST by rate, the HSN / SAC summary and every invoice of the period with its CGST, SGST and IGST --
+    and, when purchases are written down for the period, the purchases and the GST to pay after them.
 
     It is drawn with the template, brand colour, fonts, letterhead and "Page x of y" of an invoice (this class changes only
     what is on the page); a long list flows over to more pages with its heading repeated."""
@@ -7303,7 +7615,8 @@ class SalesReportGenerator(PDFGenerator):
         last = len(rows) - 1
         style = [*self._items_style(last), ("ALIGN",(left_cols,0),(-1,-1),"RIGHT"),
                  ("LINEABOVE",(0,last),(-1,last),1,colors.HexColor(self.tpl.head_bg or self.tpl.end_line)),
-                 ("BACKGROUND",(0,last),(-1,last),colors.HexColor(self.tpl.meta_bg or "#F9FAFB"))]
+                 ("BACKGROUND",(0,last),(-1,last),colors.HexColor(self.tpl.meta_bg or "#F9FAFB")),
+                 ("NOSPLIT",(0,max(last - 1, 0)),(-1,last))]         # the Total row never ends up alone on a page
         return self._items_table(rows, widths, style)
 
     def _rate_table(self, width: float) -> Table:
@@ -7342,6 +7655,49 @@ class SalesReportGenerator(PDFGenerator):
                               [2.0 * cm, 2.0 * cm, 3.5 * cm, 2.6 * cm, 2.4 * cm, 2.0 * cm, 2.0 * cm, 2.0 * cm, 1.5 * cm, 2.6 * cm],
                               [0.4, 0.2, 3.0, 0.4, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2], flexible=(2,))
 
+    def _purchase_table(self, width: float, register: Mapping[str, Any]) -> Table:
+        totals, amount = register["totals"], self._amount
+        day = lambda text: parse_date(text, DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if text else ""
+
+        def supplier(view: Mapping[str, Any]) -> str:
+            text = safe_markup(view["supplier"])
+            if view["kind"] == "credit_note":                  # a credit note from a supplier takes its amounts off
+                text += f"<br/><font size='7' color='{self._GREY}'>Credit note from the supplier</font>"
+            elif not view["claim"]:
+                text += f"<br/><font size='7' color='{self._GREY}'>GST credit not claimed</font>"
+            return text
+
+        body = [[safe_markup(v["number"] or "-"), day(v["date"]), supplier(v), safe_markup(v["gstin"] or "-"), amount(v["taxable"]),
+                 *(amount(v[f], True) for f in ("cgst", "sgst", "igst")), amount(v["total"])] for v in register["rows"]]
+        total = ["Total", "", "", "", amount(totals["taxable"]), *(amount(totals[f], True) for f in ("cgst", "sgst", "igst")),
+                 amount(totals["total"])]
+        return self._register(width, ["BILL", "DATE", "SUPPLIER", "SUPPLIER GSTIN", "TAXABLE VALUE", "CGST", "SGST", "IGST", "TOTAL"],
+                              4, body, total,
+                              [2.0 * cm, 2.0 * cm, 3.5 * cm, 2.6 * cm, 2.4 * cm, 2.0 * cm, 2.0 * cm, 2.0 * cm, 2.6 * cm],
+                              [0.4, 0.2, 3.0, 0.4, 0.2, 0.2, 0.2, 0.2, 0.2], flexible=(2,))
+
+    def _tax_table(self, width: float, tax: Mapping[str, Any]) -> Table:
+        amount = self._amount
+        rows = tax_payable_rows(tax)
+        line = lambda r: [safe_markup(r["label"]), *(amount(r["figures"][head], True) for head in ("cgst", "sgst", "igst", "tax"))]
+        return self._register(width, ["GST", "CGST", "SGST", "IGST", "TOTAL GST"], 1, [line(r) for r in rows[:-1]], line(rows[-1]),
+                              [7.0 * cm, 2.6 * cm, 2.6 * cm, 2.6 * cm, 3.0 * cm], [3, 1, 1, 1, 1], flexible=(0,))
+
+    def _purchase_story(self, width: float, register: Mapping[str, Any], tax: Optional[Mapping[str, Any]]) -> List[Any]:
+        """The purchases of the period and the GST to pay, which come after the invoices when purchases are written down."""
+        gap, caption, note = self._g, self.styles["Caption"], self.styles["NoteText"]
+        claimed = register["claimed"]
+        story: List[Any] = [
+            Spacer(1, gap(0.45 * cm)), CondPageBreak(4.0 * cm), Paragraph("Purchases", caption), Spacer(1, gap(0.12 * cm)),
+            self._purchase_table(width, register), Spacer(1, gap(0.3 * cm)),
+            Paragraph(f"GST on the purchases that counts as credit: {fmt_money(claimed['tax'])}. "
+                      "Credit notes from suppliers are shown with a minus sign.", note)]
+        if tax is not None:
+            story += [Spacer(1, gap(0.45 * cm)), CondPageBreak(4.0 * cm), Paragraph("GST to Pay", caption), Spacer(1, gap(0.12 * cm)),
+                      self._tax_table(width, tax), Spacer(1, gap(0.3 * cm)),
+                      Paragraph(" ".join(tax_payable_notes(tax, REPORT_NOUNS[self.report["kind"]])), note)]
+        return story
+
     def _build_story(self, width: float) -> List[Any]:
         gap, caption, note = self._g, self.styles["Caption"], self.styles["NoteText"]
         r = self.report
@@ -7353,7 +7709,7 @@ class SalesReportGenerator(PDFGenerator):
             about.append(f"{r['free']} free (complimentary) invoice{'s' if r['free'] != 1 else ''} not counted.")
         if r.get("cancelled"):
             about.append(f"{r['cancelled']} cancelled invoice{'s' if r['cancelled'] != 1 else ''} not counted.")
-        return [
+        story = [
             self._build_header(width),     Spacer(1, gap(0.45 * cm)),
             self._build_meta(width),       Spacer(1, gap(0.3 * cm)),
             self._build_summary_strip(width), Spacer(1, gap(0.45 * cm)),
@@ -7364,13 +7720,17 @@ class SalesReportGenerator(PDFGenerator):
             Spacer(1, gap(0.12 * cm)), self._invoice_table(width),
             Spacer(1, gap(0.3 * cm)), Paragraph(" ".join(about), note),
         ]
+        register = r.get("purchases")
+        if register and register["rows"]:                  # purchases written down for the period: they and the GST to pay come last
+            story += self._purchase_story(width, register, r.get("tax"))
+        return story
 
 
 def make_sales_report_pdf(db: "DatabaseManager", period: ReportPeriod, config: Optional[Dict[str, Any]] = None,
                           out_dir: Optional[Path] = None) -> Tuple[Path, Dict[str, Any]]:
     """Makes the PDF of the sales and GST report of one week, month or year. Returns (the PDF's path, what the preview window's
     Share button needs to know about it)."""
-    report = db.get_sales_report(period)
+    report = db.get_report_with_tax(period)
     if not report["invoices"]:
         raise ValueError(f"There are no invoices {report_period_phrase(period)}, so there is nothing to put in the report.")
     config = config or load_config()
@@ -7379,6 +7739,893 @@ def make_sales_report_pdf(db: "DatabaseManager", period: ReportPeriod, config: O
     path = SalesReportGenerator(report, config, folder).generate()
     return path, {"is_report": True, "invoice_number": f"Sales and GST report {report['title']}", "bill_to": "",
                   "client_contact": "", "your_name": compose_your_name(config), "report_period": report["title"]}
+
+
+# =============================================================================
+#  PURCHASES, TAX TO PAY AND THE ACCOUNTANT PACK
+# =============================================================================
+PURCHASE_KINDS: Tuple[str, ...] = ("bill", "credit_note")     # a bill from a supplier, or a credit note a supplier sent
+PURCHASE_MAX_LINES: int = 20                                   # lines on one purchase
+PURCHASE_MAX_AMOUNT: Decimal = Decimal("999999999999.99")      # a line worth more than this is a typing mistake
+B2CL_LIMIT: Decimal = Decimal("100000")                        # GST: an inter-State sale to a customer without a GSTIN worth more
+                                                               # than this is reported invoice by invoice (since 1 August 2024)
+GST_HEADS: Tuple[Tuple[str, str], ...] = (("cgst", "CGST"), ("sgst", "SGST"), ("igst", "IGST"))
+
+
+def purchase_kind_text(kind: Any) -> str:
+    """How a purchase's kind is written for the person."""
+    return "Credit note from supplier" if kind == "credit_note" else "Bill"
+
+
+def purchase_lines(raw: Any) -> List[Dict[str, Any]]:
+    """The lines of a purchase, as stored (JSON text) or typed (a list), made safe to add up: [{"what": text, "taxable":
+    Decimal with two places, never below nothing, "rate": Decimal from 0 to 100}]. A line with no amount is left out, an
+    unreadable one too, and no more than PURCHASE_MAX_LINES are read."""
+    if isinstance(raw, (str, bytes)):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            raw = []
+    lines: List[Dict[str, Any]] = []
+    for entry in raw if isinstance(raw, (list, tuple)) else []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            rate = Decimal(str(entry.get("rate") or 0))
+            taxable = _round2(entry.get("taxable"))
+        except ArithmeticError:
+            continue
+        if not rate.is_finite() or not taxable.is_finite() or taxable <= 0 or taxable > PURCHASE_MAX_AMOUNT:
+            continue                                            # (a "not a number" is finite-checked first: it cannot be compared)
+        lines.append({"what": " ".join(str(entry.get("what") or "").split())[:120], "taxable": taxable,
+                      "rate": max(Decimal("0"), min(rate, Decimal("100")))})
+        if len(lines) >= PURCHASE_MAX_LINES:
+            break
+    return lines
+
+
+def purchase_line_tax(taxable: Any, rate: Any) -> Decimal:
+    """The GST on one purchase line: twice the half that is rounded to the paisa, so CGST and SGST are always equal and IGST
+    is always their sum -- the way every GST figure in Vyaprix is worked out."""
+    half = _round2(_round2(taxable) * (Decimal(str(rate or 0)) / Decimal("2")) / Decimal("100"))
+    return half + half
+
+
+def purchase_figures(lines: Any, gst_type: str = "CGST/SGST", kind: str = "bill") -> Dict[str, Decimal]:
+    """What a purchase comes to: taxable, cgst, sgst, igst, tax and total, each an exact Decimal with two places. The tax is
+    worked out line by line (see purchase_line_tax) and added up, so the lines of the form always agree with its total. A
+    credit note from a supplier has every figure below zero: it takes tax credit away."""
+    zero = Decimal("0.00")
+    taxable = half_sum = zero
+    for line in purchase_lines(lines):
+        taxable += line["taxable"]
+        half_sum += purchase_line_tax(line["taxable"], line["rate"]) / 2
+    inter = gst_type == "IGST"
+    figures = {"taxable": taxable, "cgst": zero if inter else half_sum, "sgst": zero if inter else half_sum,
+               "igst": half_sum + half_sum if inter else zero}
+    figures["tax"] = figures["cgst"] + figures["sgst"] + figures["igst"]
+    figures["total"] = taxable + figures["tax"]
+    if kind == "credit_note":
+        figures = {name: _negated(value) for name, value in figures.items()}
+    return figures
+
+
+def purchase_view(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """One stored purchase (a database row) as the screens and the reports see it: its details, its lines (each with its own
+    GST) and its figures (see purchase_figures), worked out afresh from the lines."""
+    kind = row.get("kind") if row.get("kind") in PURCHASE_KINDS else "bill"
+    gst_type = "IGST" if row.get("gst_type") == "IGST" else "CGST/SGST"
+    lines = purchase_lines(row.get("lines"))
+    return {"id": row.get("id"), "kind": kind, "number": str(row.get("bill_number") or "").strip(),
+            "date": str(row.get("bill_date") or ""), "supplier": " ".join(str(row.get("supplier") or "").split()),
+            "gstin": str(row.get("supplier_gstin") or "").strip().upper(), "gst_type": gst_type,
+            "lines": [dict(line, tax=purchase_line_tax(line["taxable"], line["rate"])) for line in lines],
+            **purchase_figures(lines, gst_type, kind), "claim": bool(row.get("claim")),
+            "note": str(row.get("note") or "").strip()}
+
+
+def build_purchase_register(rows: Iterable[Mapping[str, Any]], period: Optional[ReportPeriod] = None) -> Dict[str, Any]:
+    """The purchases in `rows` (database rows) as a register, oldest first. Returns:
+      rows    -- one purchase_view for each, a credit note from a supplier with its figures below zero
+      totals  -- count (bills), credit_count, taxable, cgst, sgst, igst, tax, total
+      claimed -- the same figures for the purchases whose tax is claimed back as credit
+      period  -- the ReportPeriod, when given
+    Every amount is an exact Decimal with two places."""
+    views = sorted((purchase_view(r) for r in rows), key=lambda v: (v["date"], _number_key(v["number"]), v["id"] or 0))
+    names = (*_REPORT_FIGURES, "tax", "total")
+    totals = {name: Decimal("0.00") for name in names}
+    claimed = {name: Decimal("0.00") for name in names}
+    for view in views:
+        for name in names:
+            totals[name] += view[name]
+            if view["claim"]:
+                claimed[name] += view[name]
+    totals["count"] = sum(1 for v in views if v["kind"] == "bill")
+    totals["credit_count"] = sum(1 for v in views if v["kind"] == "credit_note")
+    return {"rows": views, "totals": totals, "claimed": claimed, "period": period}
+
+
+def gst_set_off(output: Mapping[str, Any], credit: Mapping[str, Any]) -> Dict[str, Dict[str, Decimal]]:
+    """How the input tax credit is used against the GST to pay -- the order GST law (Rule 88A) prescribes. `output` is the
+    tax to pay and `credit` the credit available, each with "igst", "cgst" and "sgst" (an amount below zero counts as nothing).
+      * IGST credit is used first against IGST, then what is left against CGST and SGST in any order; it must be used up
+        before CGST or SGST credit is touched. (The left-over IGST credit goes first to the CGST or SGST that its own credit
+        cannot cover, which leaves the least to pay in cash.)
+      * CGST credit is used against CGST, then against IGST; SGST credit against SGST, then against IGST.
+      * CGST credit never pays SGST and SGST credit never pays CGST.
+    Returns {"payable": ..., "left": ...}: what is still to be paid and what credit is left over (carried forward), each with
+    "igst", "cgst", "sgst" and "tax" (their sum), as exact Decimals."""
+    zero = Decimal("0.00")
+    nothing = lambda amount: max(zero, _round2(amount))
+    oi, oc, os_ = (nothing(output.get(head)) for head in ("igst", "cgst", "sgst"))
+    ii, ic, is_ = (nothing(credit.get(head)) for head in ("igst", "cgst", "sgst"))
+    used = min(ii, oi)                                        # IGST credit against IGST
+    li, xi = oi - used, ii - used
+    take = min(xi, max(zero, oc - ic))                        # what is left of it: first where CGST credit cannot cover
+    lc, xi = oc - take, xi - take
+    take = min(xi, max(zero, os_ - is_))
+    ls, xi = os_ - take, xi - take
+    take = min(xi, lc)                                        # still left: against what remains (the IGST credit goes first)
+    lc, xi = lc - take, xi - take
+    take = min(xi, ls)
+    ls, xi = ls - take, xi - take
+    take = min(ic, lc)                                        # CGST credit against CGST, then IGST
+    lc, rc = lc - take, ic - take
+    take = min(rc, li)
+    li, rc = li - take, rc - take
+    take = min(is_, ls)                                       # SGST credit against SGST, then IGST
+    ls, rs = ls - take, is_ - take
+    take = min(rs, li)
+    li, rs = li - take, rs - take
+    payable = {"igst": li, "cgst": lc, "sgst": ls}
+    left = {"igst": xi, "cgst": rc, "sgst": rs}
+    payable["tax"] = li + lc + ls
+    left["tax"] = xi + rc + rs
+    return {"payable": payable, "left": left}
+
+
+def build_tax_payable(sales: Mapping[str, Any], purchases: Mapping[str, Any]) -> Dict[str, Any]:
+    """The GST to pay for a period: the GST charged on the sales (from build_sales_report, credit notes taken off), less the
+    credit on the purchases whose tax is claimed (from build_purchase_register), used in the order of gst_set_off. Returns:
+      charged   -- the GST on the sales: cgst, sgst, igst, tax. Invoices marked "reverse charge" are left out (the customer pays
+                   that tax, not you); credit notes beyond the sales count as nothing (see `excess_notes`)
+      credit    -- the tax credit claimed on the purchases (a supplier's credit notes beyond the bills are in `reversal`)
+      reversal  -- tax to give back: what a supplier's credit notes take off beyond the credit of the bills
+      payable   -- what is left to pay after the credit was used, left -- the credit left over
+      to_pay    -- payable["tax"];  credit_used -- the credit that was used
+      rcm       -- {"count": the reverse-charge invoices and credit notes left out, "tax": their tax}
+      excess_notes -- the heads (cgst, sgst, igst) on which credit notes were more than the sales
+      has_purchases -- whether any purchase was recorded in the period
+      unclaimed -- the tax on purchases that are not claimed
+    All amounts are exact Decimals with two places. It is a working figure for the person and the accountant: the GST return
+    itself is made on the GST portal."""
+    zero = Decimal("0.00")
+    heads = [head for head, _name in GST_HEADS]
+    charged = {head: zero for head in heads}
+    rcm_tax, rcm_count = zero, 0
+    for invoice in sales["invoices"]:
+        if invoice.get("rcm"):
+            rcm_tax += invoice["tax"]
+            rcm_count += 1
+            continue
+        for head in heads:
+            charged[head] += invoice[head]
+    excess = [head for head in heads if charged[head] < 0]
+    for head in excess:
+        charged[head] = zero
+    credit = {head: purchases["claimed"][head] for head in heads}
+    reversal = {head: zero for head in heads}
+    for head in heads:
+        if credit[head] < 0:
+            reversal[head], credit[head] = _negated(credit[head]), zero
+    owed = {head: charged[head] + reversal[head] for head in heads}
+    result = gst_set_off(owed, credit)
+    for table in (charged, credit, reversal):
+        table["tax"] = sum((table[head] for head in heads), zero)
+    unclaimed = sum((v["tax"] for v in purchases["rows"] if not v["claim"]), zero)
+    return {"charged": charged, "credit": credit, "reversal": reversal, "payable": result["payable"], "left": result["left"],
+            "to_pay": result["payable"]["tax"], "credit_used": credit["tax"] - result["left"]["tax"],
+            "rcm": {"count": rcm_count, "tax": rcm_tax}, "excess_notes": excess,
+            "has_purchases": bool(purchases["rows"]), "unclaimed": unclaimed}
+
+
+def check_tax_payable(tax: Mapping[str, Any]) -> List[str]:
+    """What does not add up in a tax-payable result. Nothing, always: the tax to pay is the tax owed less the credit used,
+    each head is never below nothing, and the credit left is what was not used."""
+    problems: List[str] = []
+    heads = [head for head, _name in GST_HEADS]
+    owed = sum((tax["charged"][h] + tax["reversal"][h] for h in heads), Decimal("0.00"))
+    if tax["credit"]["tax"] - tax["credit_used"] != tax["left"]["tax"]:
+        problems.append("credit left")
+    if owed - tax["credit_used"] != tax["payable"]["tax"]:
+        problems.append("tax to pay")
+    for name in ("payable", "left"):
+        for head in heads:
+            if tax[name][head] < 0:
+                problems.append(f"{name} {head}")
+    return problems
+
+
+# --- what the Purchases page and the Reports page show of the purchases -----------------------------------------------
+PURCHASE_FILTERS: Tuple[Tuple[str, str], ...] = (
+    ("all", "All purchases"), ("month", "This month"), ("last_month", "Last month"),
+    ("year", "This financial year"), ("last_year", "Last financial year"))
+
+
+def purchase_filter_days(key: str, today: Optional[datetime.date] = None) -> Tuple[str, str]:
+    """The first and the last day ('YYYY-MM-DD') that a filter of the Purchases page keeps; ("", "") for all purchases (and for
+    a filter that is not known)."""
+    today = today or datetime.date.today()
+    if key == "month":
+        period = report_period("month", today)
+    elif key == "last_month":
+        period = step_report_period(report_period("month", today), -1)
+    elif key == "year":
+        period = report_period("year", today, True)
+    elif key == "last_year":
+        period = step_report_period(report_period("year", today, True), -1)
+    else:
+        return "", ""
+    return period.start.strftime(DB_DATE_FORMAT), period.end.strftime(DB_DATE_FORMAT)
+
+
+def purchase_gst_type(config: Mapping[str, Any], supplier_gstin: Any) -> Optional[str]:
+    """How the GST on a purchase from this supplier is split, told from the first two digits of the supplier's GSTIN and the
+    state the business is in: "CGST/SGST" for a supplier in your own state, "IGST" for one in another state. None when it cannot
+    be told (no GSTIN, a malformed one, or no state known for the business) -- the person then chooses."""
+    gstin = str(supplier_gstin or "").strip().upper()
+    if not is_valid_gstin(gstin) or gstin[:2] not in _STATE_NAME_BY_CODE:
+        return None
+    return gst_type_for_place(config, gstin[:2])
+
+
+def purchase_totals_text(register: Mapping[str, Any]) -> str:
+    """One line about the purchases on the Purchases page: "3 bills, 1 credit note  ·  GST on them ₹4,500.00  ·  ₹29,500.00 in all"."""
+    totals = register["totals"]
+    count, notes = int(totals["count"]), int(totals["credit_count"])
+    parts = [f"{count} bill{'s' if count != 1 else ''}"] if count or not notes else []
+    if notes:
+        parts.append(f"{notes} credit note{'s' if notes != 1 else ''}")
+    return "  ·  ".join([", ".join(parts), f"GST on them {fmt_money(totals['tax'])}", f"{fmt_money(totals['total'])} in all"])
+
+
+def tax_payable_rows(tax: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """The lines of the "GST to pay" table, the same on the Reports page, in the PDF and in the spreadsheet. Each is {"label",
+    "figures" (cgst, sgst, igst and tax, exact Decimals), "bold"}; the last line, GST to pay, is the one that matters. A line that
+    would only ever say nothing -- the credit reversed by a supplier's credit notes -- is left out when there is none."""
+    rows = [{"label": "GST charged on your sales", "figures": tax["charged"], "bold": False}]
+    if tax["reversal"]["tax"]:
+        rows.append({"label": "Added: credit taken back by credit notes from suppliers", "figures": tax["reversal"], "bold": False})
+    rows += [{"label": "Credit on your purchases", "figures": tax["credit"], "bold": False},
+             {"label": "Credit not used (left over)", "figures": tax["left"], "bold": False},
+             {"label": "GST to pay", "figures": tax["payable"], "bold": True}]
+    return rows
+
+
+def tax_payable_notes(tax: Mapping[str, Any], noun: str = "period") -> List[str]:
+    """The sentences that go with the "GST to pay" table: what was left out, what was assumed, and that it is a working figure."""
+    notes: List[str] = []
+    if not tax["has_purchases"]:
+        notes.append(f"No purchases are written down for this {noun}, so no credit was taken off. Write down the bills you paid GST "
+                     "on (Purchases) to see what you really have to pay.")
+    else:
+        notes.append("Credit is used in the order GST law sets: IGST credit first, then CGST and SGST credit. CGST credit never pays "
+                     "SGST, nor SGST credit CGST, so a figure can differ from a plain subtraction.")
+        notes.append("Vyaprix works one period at a time: credit left over from an earlier period is not counted, and the credit "
+                     "left over here is not carried forward.")
+    if tax["rcm"]["count"]:
+        many = tax["rcm"]["count"] != 1
+        notes.append(f"{tax['rcm']['count']} invoice{'s' if many else ''} marked reverse charge {'are' if many else 'is'} left out "
+                     f"of the GST charged: your customer pays that tax ({fmt_money(tax['rcm']['tax'])}).")
+    if tax["excess_notes"]:
+        notes.append("Credit notes were more than the sales for " + ", ".join(name for head, name in GST_HEADS
+                                                                               if head in tax["excess_notes"])
+                     + ", which counts as nothing here. Please check it with your accountant.")
+    if tax["reversal"]["tax"]:
+        notes.append(f"Credit notes from suppliers took back {fmt_money(tax['reversal']['tax'])} more credit than the bills of "
+                     f"this {noun} gave, so it is added to what you pay.")
+    if tax["unclaimed"]:
+        notes.append(f"{fmt_money(tax['unclaimed'])} of GST on purchases is not claimed as credit (the purchases are marked so).")
+    notes.append("This is a working figure for you and your accountant: the GST return itself is filed on the GST portal.")
+    return notes
+
+
+def purchase_csv_rows(register: Mapping[str, Any], tax: Optional[Mapping[str, Any]]) -> List[List[Any]]:
+    """The lines that a sales report spreadsheet gets at its end when purchases are written down for its period: the purchases
+    (with whether the GST on each is claimed as credit), their total, and the GST to pay. Amounts are plain numbers with two
+    places, dates are written year-month-day, like the rest of that file."""
+    money = lambda value: f"{value:.2f}"
+    figures = ("taxable", "cgst", "sgst", "igst", "total")
+    totals, claimed = register["totals"], register["claimed"]
+    out: List[List[Any]] = [[], ["PURCHASES"],
+                            ["Bill #", "Date", "Type", "Supplier", "Supplier GSTIN", "Taxable value", "CGST", "SGST", "IGST", "Total",
+                             "GST credit"]]
+    for view in register["rows"]:
+        out.append([view["number"], view["date"], purchase_kind_text(view["kind"]), view["supplier"], view["gstin"],
+                    *(money(view[name]) for name in figures), "Claimed" if view["claim"] else "Not claimed"])
+    out.append(["Total", "", "", "", "", *(money(totals[name]) for name in figures), ""])
+    out.append(["Claimed as credit", "", "", "", "", *(money(claimed[name]) for name in figures), ""])
+    if tax is not None:
+        out += [[], ["GST TO PAY"], ["", "CGST", "SGST", "IGST", "Total GST"]]
+        out += [[row["label"], *(money(row["figures"][head]) for head in ("cgst", "sgst", "igst", "tax"))]
+                for row in tax_payable_rows(tax)]
+    return out
+
+
+# --- the accountant's tables (GSTR-1 style) --------------------------------------------------------------------------
+_UQC_BY_UNIT: Dict[str, str] = {
+    "nos": "NOS", "no": "NOS", "number": "NOS", "numbers": "NOS", "pcs": "PCS", "pc": "PCS", "piece": "PCS", "pieces": "PCS",
+    "set": "SET", "sets": "SET", "unit": "UNT", "units": "UNT", "box": "BOX", "boxes": "BOX", "pack": "PAC", "packs": "PAC",
+    "packet": "PAC", "dozen": "DOZ", "doz": "DOZ", "kg": "KGS", "kgs": "KGS", "kilogram": "KGS", "gm": "GMS", "gms": "GMS",
+    "gram": "GMS", "grams": "GMS", "g": "GMS", "ltr": "LTR", "litre": "LTR", "liter": "LTR", "l": "LTR", "mtr": "MTR",
+    "meter": "MTR", "metre": "MTR", "m": "MTR", "sq.ft": "SQF", "sqft": "SQF", "sq ft": "SQF", "sq.mtr": "SQM", "sqm": "SQM",
+    "sq.m": "SQM", "pair": "PRS", "pairs": "PRS", "roll": "ROL", "bag": "BAG", "bottle": "BTL", "can": "CAN", "carton": "CTN",
+    "ton": "TON", "tonne": "TON",
+}
+
+
+def gst_uqc(unit: Any, hsn: Any) -> str:
+    """The GST code (UQC) of a unit: NOS for "Nos", KGS for "Kg" ...; "OTH" for a unit the GST list has no code for ("Day",
+    "Event" ...); "NA" for a service (a SAC code starts with 99), which has no quantity."""
+    if re.match(r"^99", str(hsn or "").strip()):
+        return "NA"
+    return _UQC_BY_UNIT.get(" ".join(str(unit or "").casefold().split()), "OTH")
+
+
+def _gst_rate(rate: Any) -> Decimal:
+    """A GST rate as a Decimal written the short way: 18, 0.25, 12.5 (never 18.0)."""
+    value = Decimal(str(rate)) if rate is not None else Decimal("0")
+    return value.quantize(Decimal("1")) if value == value.to_integral_value() else value.normalize()
+
+
+def _number_parts(number: str) -> Tuple[str, Optional[int], int]:
+    """("INV/26-27/", 12, 4) for "INV/26-27/0012": the letters before the last number, the number and how many digits it is
+    written with. A number that does not end in digits is (the whole number, None, 0)."""
+    match = re.match(r"^(.*?)(\d+)$", number)
+    if not match:
+        return number, None, 0
+    digits = match.group(2)
+    return match.group(1), int(digits), len(digits) if digits.startswith("0") else 0
+
+
+def _document_series(issued: Iterable[Mapping[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Tuple[str, List[str]]]]:
+    """The documents issued in a period as the GST return's "documents issued" table wants them: for each kind of document and
+    each run of numbers (INV-001 ... INV-020) the first and last number, how many were issued and how many were cancelled.
+    Also returns the numbers missing inside a run, as [(a name for the run, [the missing numbers])]."""
+    issued = list(issued)
+    natures = (("invoice", "Invoices for outward supply"), ("credit_note", "Credit Note"))
+    rows: List[Dict[str, Any]] = []
+    gaps: List[Tuple[str, List[str]]] = []
+    for kind, nature in natures:
+        runs: Dict[str, List[Tuple[int, str, bool, int]]] = {}
+        loose: List[Tuple[str, bool]] = []
+        for doc in issued:
+            if doc.get("kind") != kind:
+                continue
+            number = str(doc.get("number") or "").strip()
+            if not number:
+                continue
+            prefix, value, width = _number_parts(number)
+            if value is None:
+                loose.append((number, bool(doc.get("cancelled"))))
+            else:
+                runs.setdefault(prefix, []).append((value, number, bool(doc.get("cancelled")), width))
+        for prefix in sorted(runs, key=_number_key):
+            docs = sorted(runs[prefix])
+            width = max(d[3] for d in docs)
+            rows.append({"nature": nature, "first": docs[0][1], "last": docs[-1][1], "total": len(docs),
+                         "cancelled": sum(1 for d in docs if d[2])})
+            present = {d[0] for d in docs}
+            span = docs[-1][0] - docs[0][0] + 1
+            # (numbers that are far apart are not one run -- a date used as a number, say -- so no gaps are looked for)
+            missing = ([value for value in range(docs[0][0], docs[-1][0] + 1) if value not in present][:50]
+                       if span <= max(1000, 20 * len(docs)) else [])
+            if missing:
+                gaps.append((f"{nature}, {prefix or 'numbers'}", [f"{prefix}{str(v).zfill(width)}" for v in missing]))
+        for number, cancelled in sorted(loose, key=lambda d: _number_key(d[0])):
+            rows.append({"nature": nature, "first": number, "last": number, "total": 1, "cancelled": int(cancelled)})
+    return rows, gaps
+
+
+#: What the accountant is told to look at, in this order: a key -> the sentence. (See build_gstr1.)
+_GSTR_NOTES: Dict[str, str] = {
+    "own_gstin":      "Your own GSTIN is missing or not valid in Settings. The GST return needs it.",
+    "place_missing":  "The place of supply is empty and could not be worked out. Fill it in on the invoice.",
+    "place_taken":    "The place of supply was empty on the invoice; the state of the customer's GSTIN was used.",
+    "split_inter":    "IGST is charged, but the place of supply is your own state.",
+    "split_intra":    "CGST and SGST are charged, but the place of supply is another state.",
+    "gstin_bad":      "The customer's GSTIN is not valid, so it is listed as a sale to a customer without a GSTIN.",
+    "gstin_own":      "The customer's GSTIN is the same as your own.",
+    "hsn_missing":    "Some items have no HSN/SAC code (shown as \"(not given)\" in the HSN sheets).",
+    "number_long":    f"The number is longer than {GST_NUMBER_LIMIT} characters, which the GST portal does not accept.",
+    "original_gone":  "The invoice this credit note is for could not be found, so it is listed by its own figures.",
+    "rcm":            "Marked Reverse charge: listed with Reverse Charge = Y, and left out of the tax to pay.",
+}
+
+
+def _listed(numbers: List[str], limit: int = 6) -> str:
+    """"INV-1, INV-2 and 7 more" -- the numbers a note is about."""
+    head = ", ".join(numbers[:limit])
+    return head if len(numbers) <= limit else f"{head} and {len(numbers) - limit} more"
+
+
+def build_gstr1(report: Mapping[str, Any], documents: List[Dict[str, Any]], config: Mapping[str, Any],
+                originals: Optional[Mapping[str, Mapping[str, Any]]] = None,
+                issued: Optional[Iterable[Mapping[str, Any]]] = None) -> Dict[str, Any]:
+    """The sales of a period sorted into the tables of the GST return for outward supplies (GSTR-1), for the accountant:
+      b2b   -- invoices to customers with a GSTIN: one row for each invoice and GST rate
+      b2cl  -- inter-State invoices to customers without a GSTIN, each worth more than B2CL_LIMIT
+      b2cs  -- all other sales to customers without a GSTIN, added up for each place of supply and GST rate (credit notes taken
+               off)
+      cdnr  -- credit notes to customers with a GSTIN;  cdnur -- credit notes against a b2cl invoice
+      exemp -- sales with no GST (0% items, and invoices without GST) as "Nil Rated": four rows (inter / intra State, to
+               customers with / without a GSTIN) of {"label", "nil", "exempt", "non_gst"}
+      hsn_b2b, hsn_b2c -- the HSN / SAC summary (credit notes taken off), for customers with and without a GSTIN
+      docs  -- the documents issued: first and last number, how many, how many cancelled
+      check -- what the accountant should look at: [{"where": numbers, "what": sentence}]
+      totals -- taxable, cgst, sgst, igst as the tables add up to (b2b + b2cl + b2cs - cdnr - cdnur + exemp), problems -- what
+                does not agree with the report (nothing, always)
+    `documents` are the invoices and credit notes of the report (from _signed_documents: a credit note has its figures below
+    zero); the tables here show a credit note with positive figures, as the GST return does. `originals` holds, for each credit
+    note, the invoice it is against (database columns), `issued` every invoice and credit note number of the period
+    ({"number", "kind": "invoice" or "credit_note", "cancelled"}), cancelled and free ones included. Amounts are exact Decimals
+    with two places. This sorts what Vyaprix knows; the accountant decides how each sale is reported."""
+    zero = Decimal("0.00")
+    seller = seller_state_code(config)
+    own = _real_value((config.get("company_details") or {}).get("gstin"), _SAMPLE_GSTIN).upper()
+    originals = originals or {}
+    flags: Dict[str, List[str]] = {}
+    flag = lambda key, number: flags.setdefault(key, []).append(number) if number not in flags.get(key, []) else None
+    if not (own and is_valid_gstin(own)):
+        flags["own_gstin"] = ["Settings"]
+    b2b: List[Dict[str, Any]] = []
+    b2cl: List[Dict[str, Any]] = []
+    cdnr: List[Dict[str, Any]] = []
+    cdnur: List[Dict[str, Any]] = []
+    b2cs: Dict[Tuple[str, Decimal], Dict[str, Any]] = {}
+    nil: Dict[Tuple[bool, bool], Decimal] = {}
+    hsn: Dict[Tuple[str, str, str, Decimal], Dict[str, Any]] = {}
+
+    for doc in documents:
+        note = doc.get("kind") == "credit_note"
+        number = doc["number"]
+        gstin = str(doc.get("gstin") or "").strip().upper()
+        registered = bool(gstin) and is_valid_gstin(gstin)
+        if gstin and not registered:
+            flag("gstin_bad", number)
+        if registered and own and gstin == own:
+            flag("gstin_own", number)
+        if len(number) > GST_NUMBER_LIMIT:
+            flag("number_long", number)
+        if doc.get("rcm"):
+            flag("rcm", number)
+        # the place of supply, and whether the supply is between two States
+        code = state_code_of(doc.get("place"))
+        if doc["is_gst"]:
+            inter = bool(doc["igst_invoice"])
+        else:
+            inter = bool(code and seller and code != seller)
+        if not code:
+            if not inter and seller:
+                code = seller                                   # CGST and SGST are for a sale inside the seller's State
+            elif registered and gstin[:2] in _STATE_NAME_BY_CODE and gstin[:2] != seller:
+                code = gstin[:2]
+                flag("place_taken", number)
+            elif doc["is_gst"]:
+                flag("place_missing", number)
+        elif doc["is_gst"] and seller:
+            if inter and code == seller:
+                flag("split_inter", number)
+            elif not inter and code != seller:
+                flag("split_intra", number)
+        place = state_label(code)
+        when = _db_date(doc["date"])
+        value = abs(doc["total"])
+        pos = _negated if note else (lambda amount: amount)      # a credit note is shown with positive figures
+        b2cl_type = (not registered) and inter and doc["is_gst"] and value > B2CL_LIMIT
+        if note:
+            orig = originals.get(doc.get("against"))
+            if orig is None:
+                flag("original_gone", number)
+            else:
+                o_gstin = str(orig.get("client_gstin") or "").strip().upper()
+                b2cl_type = (bool(orig.get("is_gst_invoice", 1)) and (orig.get("gst_type") or "CGST/SGST") == "IGST"
+                             and not (o_gstin and is_valid_gstin(o_gstin))
+                             and _round2(orig.get("grand_total")) > B2CL_LIMIT)
+        for g in doc["groups"]:
+            rate = _gst_rate(g["rate"])
+            if not doc["is_gst"] or rate == 0:                   # no GST charged: reported as nil rated
+                nil[(inter, registered)] = nil.get((inter, registered), zero) + g["taxable"]
+                continue
+            base = {"rate": rate, "taxable": pos(g["taxable"]), "cgst": pos(g["cgst"]), "sgst": pos(g["sgst"]),
+                    "igst": pos(g["igst"])}
+            head = {"number": number, "date": when, "name": doc["client"], "gstin": gstin, "place": place,
+                    "rcm": "Y" if doc.get("rcm") else "N", "value": value, "against": doc.get("against", "")}
+            if registered:
+                (cdnr if note else b2b).append({**head, **base})
+            elif note and b2cl_type:
+                cdnur.append({**head, **base})
+            elif not note and b2cl_type:
+                b2cl.append({**head, **base})
+            else:
+                line = b2cs.setdefault((place, rate), {"place": place, "rate": rate, "taxable": zero, "cgst": zero,
+                                                       "sgst": zero, "igst": zero})
+                for name in _REPORT_FIGURES:
+                    line[name] += g[name]
+                if place == "":
+                    flag("place_missing", number)
+        # the HSN / SAC summary: every line, taxable or not
+        side = "b2b" if registered else "b2c"
+        for ln in doc["lines"]:
+            code_text = ln["hsn"] or "(not given)"
+            if not ln["hsn"]:
+                flag("hsn_missing", number)
+            uqc = gst_uqc(ln["unit"], ln["hsn"])
+            rate = _gst_rate(ln["rate"])
+            entry = hsn.setdefault((side, code_text, uqc, rate), {
+                "hsn": code_text, "title": ln.get("title") or "", "uqc": uqc, "qty": Decimal("0"), "rate": rate, "taxable": zero,
+                "cgst": zero, "sgst": zero, "igst": zero})
+            entry["qty"] += ln["qty"]
+            for name in _REPORT_FIGURES:
+                entry[name] += ln[name]
+            entry["title"] = entry["title"] or ln.get("title") or ""
+
+    b2b.sort(key=lambda r: (r["date"] or datetime.date.min, _number_key(r["number"]), r["rate"]))
+    b2cl.sort(key=lambda r: (r["date"] or datetime.date.min, _number_key(r["number"]), r["rate"]))
+    cdnr.sort(key=lambda r: (r["date"] or datetime.date.min, _number_key(r["number"]), r["rate"]))
+    cdnur.sort(key=lambda r: (r["date"] or datetime.date.min, _number_key(r["number"]), r["rate"]))
+    b2cs_rows = [b2cs[key] for key in sorted(b2cs, key=lambda k: (k[0], k[1]))]
+    negative = [r for r in b2cs_rows if r["taxable"] < 0]
+    exemp = [{"label": f"{'Inter' if inter else 'Intra'}-State supplies to {'registered' if registered else 'unregistered'} persons",
+              "nil": nil.get((inter, registered), zero), "exempt": zero, "non_gst": zero}
+             for inter, registered in ((True, True), (False, True), (True, False), (False, False))]
+
+    def hsn_rows(side: str) -> List[Dict[str, Any]]:
+        rows = []
+        for (s, code_text, uqc, rate), entry in hsn.items():
+            if s != side or not (entry["qty"] or entry["taxable"] or entry["cgst"] or entry["sgst"] or entry["igst"]):
+                continue
+            rows.append(dict(entry, qty=Decimal("0") if uqc == "NA" else entry["qty"], title=entry["title"][:30]))
+        return sorted(rows, key=lambda r: (r["hsn"] == "(not given)", _number_key(r["hsn"]), r["uqc"], r["rate"]))
+
+    totals = {name: zero for name in _REPORT_FIGURES}
+    for name in _REPORT_FIGURES:
+        totals[name] = (sum((r[name] for r in b2b), zero) + sum((r[name] for r in b2cl), zero)
+                        + sum((r[name] for r in b2cs_rows), zero) - sum((r[name] for r in cdnr), zero)
+                        - sum((r[name] for r in cdnur), zero))
+    totals["taxable"] += sum((r["nil"] + r["exempt"] + r["non_gst"] for r in exemp), zero)
+    problems = [f"{name}: the tables add up to {totals[name]} but the report says {report['totals'][name]}"
+                for name in _REPORT_FIGURES if totals[name] != report["totals"][name]]
+
+    check: List[Dict[str, str]] = []
+    for key, sentence in _GSTR_NOTES.items():
+        if numbers := flags.get(key):
+            check.append({"where": _listed(numbers), "what": sentence})
+    if negative:
+        check.append({"where": _listed([f"{r['place'] or 'no place'} at {r['rate']:g}%" for r in negative]),
+                      "what": "Credit notes are more than the sales here (the figures in b2cs are below zero)."})
+    if any(r["nil"] for r in exemp):
+        check.append({"where": "exemp", "what": "Sales with no GST are shown as Nil Rated. Your accountant may have to move some "
+                                                  "of it to Exempted or Non-GST."})
+    docs, gaps = _document_series(issued or [])
+    for name, missing in gaps:
+        check.append({"where": name, "what": f"Numbers missing from the run: {_listed(missing, 8)}. Every number between the first "
+                                             "and the last has to be accounted for (cancelled, or issued)."})
+    return {"b2b": b2b, "b2cl": b2cl, "b2cs": b2cs_rows, "cdnr": cdnr, "cdnur": cdnur, "exemp": exemp,
+            "hsn_b2b": hsn_rows("b2b"), "hsn_b2c": hsn_rows("b2c"), "docs": docs, "check": check, "totals": totals,
+            "problems": problems}
+
+
+# --- a spreadsheet file (.xlsx) written without any extra package ------------------------------------------------------
+_XLSX_BAD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
+_XLSX_BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
+#: The look of the cells, by name: (font, fill, border, number format, alignment) -- see _XLSX_STYLES
+_XLSX_STYLE_NAMES: Tuple[str, ...] = ("plain", "head", "date", "money", "money_bold", "whole", "bold", "title", "wrap", "note",
+                                      "section", "text_bold_top")
+
+
+def _xlsx_text(text: Any) -> str:
+    """Text made safe for a spreadsheet file: no character a spreadsheet file cannot hold, and & < > made safe."""
+    return _XLSX_BAD_CHARS.sub("", str(text)).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _xlsx_column(index: int) -> str:
+    """0 -> "A", 25 -> "Z", 26 -> "AA"."""
+    name = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        name = chr(65 + rest) + name
+    return name
+
+
+def _xlsx_sheet_name(name: str, taken: Iterable[str]) -> str:
+    """A sheet name a spreadsheet accepts: no [ ] : * ? / \\, at most 31 characters, not the same as another (in any case)."""
+    base = " ".join(_XLSX_BAD_SHEET_CHARS.sub(" ", _XLSX_BAD_CHARS.sub("", str(name))).split()).strip("'")[:31] or "Sheet"
+    used = {t.casefold() for t in taken}
+    candidate, n = base, 2
+    while candidate.casefold() in used:
+        suffix = f" ({n})"
+        candidate, n = base[:31 - len(suffix)] + suffix, n + 1
+    return candidate
+
+
+_XLSX_STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="1"><numFmt numFmtId="164" formatCode="dd\\-mmm\\-yyyy"/></numFmts>
+<fonts count="5">
+<font><sz val="11"/><name val="Calibri"/><family val="2"/></font>
+<font><b/><sz val="11"/><name val="Calibri"/><family val="2"/></font>
+<font><b/><sz val="14"/><name val="Calibri"/><family val="2"/></font>
+<font><i/><sz val="10"/><color rgb="FF6B7280"/><name val="Calibri"/><family val="2"/></font>
+<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>
+</fonts>
+<fills count="4">
+<fill><patternFill patternType="none"/></fill>
+<fill><patternFill patternType="gray125"/></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FFE5E7EB"/><bgColor indexed="64"/></patternFill></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FF374151"/><bgColor indexed="64"/></patternFill></fill>
+</fills>
+<borders count="3">
+<border><left/><right/><top/><bottom/><diagonal/></border>
+<border><left/><right/><top/><bottom style="thin"><color rgb="FF6B7280"/></bottom><diagonal/></border>
+<border><left/><right/><top style="thin"><color rgb="FF6B7280"/></top><bottom/><diagonal/></border>
+</borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="12">
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left"/></xf>
+<xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+<xf numFmtId="4" fontId="1" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1"/>
+<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="4" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
+<xf numFmtId="0" fontId="1" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1"/>
+</cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>"""
+
+
+def _xlsx_cell(column: int, row: int, value: Any, style: str = "plain") -> str:
+    """One cell as XML: text as an inline string, a number as a number (Decimal as it is, to the digit), a date as a real
+    date, nothing at all as an empty (but styled) cell."""
+    ref = f"{_xlsx_column(column)}{row}"
+    if isinstance(value, datetime.datetime):
+        value = value.date()
+    if isinstance(value, datetime.date):
+        return f'<c r="{ref}" s="{_XLSX_STYLE_NAMES.index("date")}"><v>{(value - datetime.date(1899, 12, 30)).days}</v></c>'
+    index = _XLSX_STYLE_NAMES.index(style) if style in _XLSX_STYLE_NAMES else 0
+    if isinstance(value, bool):
+        return f'<c r="{ref}" s="{index}" t="b"><v>{int(value)}</v></c>'
+    if isinstance(value, (int, float, Decimal)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return f'<c r="{ref}" s="{index}"/>'
+        if isinstance(value, Decimal):
+            if not value.is_finite():
+                return f'<c r="{ref}" s="{index}"/>'
+            text = format(value, "f")
+        else:
+            text = repr(value)
+        return f'<c r="{ref}" s="{index}"><v>{text}</v></c>'
+    if value is None or value == "":
+        return f'<c r="{ref}" s="{index}"/>' if index else ""
+    return f'<c r="{ref}" s="{index}" t="inlineStr"><is><t xml:space="preserve">{_xlsx_text(value)}</t></is></c>'
+
+
+def _xlsx_sheet_xml(sheet: Mapping[str, Any]) -> str:
+    """One worksheet as XML. A cell is a plain value or (value, style name); `widths` are column widths, `freeze` how many rows
+    stay on screen above the rest. It prints on A4, landscape, one page wide (as many pages tall as it needs)."""
+    parts = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+             '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>']      # printed one page wide, however many columns there are
+    freeze = int(sheet.get("freeze") or 0)
+    if freeze:
+        parts.append(f'<sheetViews><sheetView workbookViewId="0"><pane ySplit="{freeze}" topLeftCell="A{freeze + 1}" '
+                     f'activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft"/></sheetView></sheetViews>')
+    else:
+        parts.append('<sheetViews><sheetView workbookViewId="0"/></sheetViews>')
+    parts.append('<sheetFormatPr defaultRowHeight="15"/>')
+    if widths := sheet.get("widths"):
+        parts.append("<cols>" + "".join(f'<col min="{n}" max="{n}" width="{float(w):g}" customWidth="1"/>'
+                                        for n, w in enumerate(widths, 1)) + "</cols>")
+    parts.append("<sheetData>")
+    for number, cells in enumerate(sheet.get("rows") or [], 1):
+        xml = "".join(_xlsx_cell(n, number, *(cell if isinstance(cell, tuple) else (cell,)))
+                      for n, cell in enumerate(cells))
+        parts.append(f'<row r="{number}">{xml}</row>' if xml else f'<row r="{number}"/>')
+    parts.append('</sheetData><pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>'
+                 '<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>')
+    return "".join(parts)
+
+
+def write_xlsx(path: Any, sheets: List[Mapping[str, Any]]) -> None:
+    """Saves a spreadsheet file (.xlsx, which Excel, LibreOffice and Google Sheets open) made of `sheets`: each is
+    {"name": ..., "rows": [[cell, ...], ...], "widths": [...], "freeze": rows to keep on screen}. A cell is a plain value
+    (text, number, Decimal or date) or (value, style) with a style from _XLSX_STYLE_NAMES. Written all-or-nothing (see
+    atomic_write), with nothing but the standard library."""
+    names: List[str] = []
+    for sheet in sheets:
+        names.append(_xlsx_sheet_name(sheet.get("name") or "Sheet", names))
+    count = len(names)
+    types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+             '<Default Extension="xml" ContentType="application/xml"/>'
+             '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+             + "".join(f'<Override PartName="/xl/worksheets/sheet{n}.xml" '
+                       'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                       for n in range(1, count + 1))
+             + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+             '</Types>')
+    root_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                 '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                 '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+                 'Target="xl/workbook.xml"/></Relationships>')
+    workbook = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                + "".join(f'<sheet name="{_xlsx_text(name).replace(chr(34), "&quot;")}" sheetId="{n}" r:id="rId{n}"/>'
+                          for n, name in enumerate(names, 1)) + "</sheets></workbook>")
+    workbook_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                     + "".join(f'<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+                               f'worksheet" Target="worksheets/sheet{n}.xml"/>' for n in range(1, count + 1))
+                     + f'<Relationship Id="rId{count + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+                       'styles" Target="styles.xml"/></Relationships>')
+    with atomic_write(path, "wb") as fh:
+        with zipfile.ZipFile(fh, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", types)
+            archive.writestr("_rels/.rels", root_rels)
+            archive.writestr("xl/workbook.xml", workbook)
+            archive.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+            archive.writestr("xl/styles.xml", _XLSX_STYLES)
+            for n, sheet in enumerate(sheets, 1):
+                archive.writestr(f"xl/worksheets/sheet{n}.xml", _xlsx_sheet_xml(sheet))
+
+
+# --- the accountant pack: the tables, the purchases and the tax to pay as one spreadsheet file --------------------------
+def accountant_pack_title(period: ReportPeriod) -> str:
+    """The name offered for the pack of a period: "Accountant pack 2026-11"."""
+    return f"Accountant pack {report_period_key(period)}"
+
+
+def build_accountant_workbook(data: Mapping[str, Any], config: Mapping[str, Any],
+                              today: Optional[datetime.date] = None) -> List[Dict[str, Any]]:
+    """The sheets of the accountant pack of one period, made from get_accountant_data's result `data` (sales, purchases, tax,
+    gstr1): Summary and To check first, then the GST return tables (named and ordered like the GST portal's own tables), then
+    the purchases and the tax to pay. Each sheet is {"name", "rows", "widths", "freeze"} for write_xlsx."""
+    sales, register, tax, gstr1 = data["sales"], data["purchases"], data["tax"], data["gstr1"]
+    day = today or datetime.date.today()
+    zero = Decimal("0.00")
+    gstin = _real_value((config.get("company_details") or {}).get("gstin"), _SAMPLE_GSTIN)
+    money = lambda value: (value, "money")
+    bold_money = lambda value: (value, "money_bold")
+    head = lambda *names: [(name, "head") for name in names]
+    sheets: List[Dict[str, Any]] = []
+
+    def sheet(name: str, headings: List[str], rows: List[List[Any]], widths: List[float]) -> None:
+        sheets.append({"name": name, "rows": [head(*headings), *rows], "widths": widths, "freeze": 1})
+
+    # ---- Summary
+    t = sales["totals"]
+    listed = [("b2b", gstr1["b2b"], 1), ("b2cl", gstr1["b2cl"], 1), ("b2cs", gstr1["b2cs"], 1), ("cdnr", gstr1["cdnr"], -1),
+              ("cdnur", gstr1["cdnur"], -1)]
+    rows: List[List[Any]] = [
+        [("Accountant pack", "title")], [],
+        [("Business", "bold"), compose_your_name(dict(config))], [("GSTIN", "bold"), gstin or "(not set in Settings)"],
+        [("Period", "bold"), sales["title"]], [("From", "bold"), sales["start"]], [("To", "bold"), sales["end"]],
+        [("Prepared on", "bold"), day], [],
+        [("SALES, AS ON THE REPORTS PAGE", "section"), ("", "section"), ("", "section")],
+        ["Invoices", t["count"]], ["Credit notes (taken off)", t["credit_count"]],
+        ["Sales (taxable value)", money(t["taxable"])], ["CGST", money(t["cgst"])], ["SGST", money(t["sgst"])],
+        ["IGST", money(t["igst"])], ["Total GST", money(t["tax"])], ["Round off", money(t["round_off"])],
+        ["Total billed", money(t["total"])]]
+    if sales["free"]:
+        rows.append(["Free invoices (not counted)", sales["free"]])
+    if sales.get("cancelled"):
+        rows.append(["Cancelled invoices (not counted)", sales["cancelled"]])
+    rows += [[], [("WHERE THE SALES ARE LISTED", "section")] + [("", "section")] * 5,
+             [("Sheet", "head"), ("Rows", "head"), ("Taxable value", "head"), ("IGST", "head"), ("CGST", "head"), ("SGST", "head")]]
+    for name, table, sign in listed:
+        rows.append([name + ("" if sign > 0 else " (taken off)"), len(table),
+                     *(money(sum((r[f] for r in table), zero) * sign) for f in ("taxable", "igst", "cgst", "sgst"))])
+    nil = sum((r["nil"] + r["exempt"] + r["non_gst"] for r in gstr1["exemp"]), zero)
+    rows.append(["exemp (nil rated)", len([r for r in gstr1["exemp"] if r["nil"]]), money(nil), money(zero), money(zero), money(zero)])
+    rows.append([("Net total", "text_bold_top"), ("", "text_bold_top"),
+                 *(bold_money(gstr1["totals"][f]) for f in ("taxable", "igst", "cgst", "sgst"))])
+    rows.append(["Agrees with the Reports page", "Yes" if not gstr1["problems"] else "NO: " + "; ".join(gstr1["problems"])])
+    rows += [[], [("PURCHASES AND TAX TO PAY", "section")] + [("", "section")] * 2,
+             ["Purchase bills", register["totals"]["count"]], ["Credit notes from suppliers", register["totals"]["credit_count"]],
+             ["Input tax credit claimed", money(tax["credit"]["tax"])], ["GST to pay after the credit", money(tax["to_pay"])],
+             ["Credit left over", money(tax["left"]["tax"])]]
+    rows += [[], [("NOTES", "section")] + [("", "section")] * 5,
+             [("These sheets sort what Vyaprix knows into the tables of the GST return for sales (GSTR-1). They are a working file for "
+               "your accountant. Nothing has been sent to the GST portal, and your accountant decides how each sale is reported.", "wrap")],
+             [("Rows in cdnr and cdnur are credit notes shown with positive figures; b2cs has them taken off. Services (SAC codes "
+               "starting with 99) are shown with unit NA and quantity 0.", "wrap")],
+             [("The \"(check)\" columns are not part of the portal's tables: they show the tax Vyaprix worked out, so you can compare "
+               "it with what the portal works out from the rate and the taxable value.", "wrap")]]
+    if tax["rcm"]["count"]:
+        rows.append([(f"{tax['rcm']['count']} reverse-charge invoice(s) or credit note(s) are listed above with Reverse Charge = Y "
+                      "and are not counted in the GST to pay.", "wrap")])
+    sheets.append({"name": "Summary", "rows": rows, "widths": [46, 22, 18, 16, 16, 16], "freeze": 0})
+
+    # ---- To check
+    check_rows = [[item["where"], (item["what"], "wrap")] for item in gstr1["check"]] or [
+        ["Nothing", "Vyaprix's own checks found nothing to look at in this period."]]
+    sheet("To check", ["Where", "What to look at"], check_rows, [44, 90])
+
+    # ---- the GST return tables
+    date = lambda value: value if value else ""
+    sheet("b2b", ["GSTIN/UIN of Recipient", "Receiver Name", "Invoice Number", "Invoice date", "Invoice Value", "Place Of Supply",
+                  "Reverse Charge", "Applicable % of Tax Rate", "Invoice Type", "E-Commerce GSTIN", "Rate", "Taxable Value",
+                  "Cess Amount", "(check) IGST", "(check) CGST", "(check) SGST"],
+          [[r["gstin"], r["name"], r["number"], date(r["date"]), money(r["value"]), r["place"], r["rcm"], "", "Regular B2B", "",
+            r["rate"], money(r["taxable"]), money(zero), money(r["igst"]), money(r["cgst"]), money(r["sgst"])] for r in gstr1["b2b"]],
+          [20, 30, 18, 13, 16, 24, 10, 12, 14, 16, 8, 16, 12, 14, 14, 14])
+    sheet("b2cl", ["Invoice Number", "Invoice date", "Invoice Value", "Place Of Supply", "Applicable % of Tax Rate", "Rate",
+                   "Taxable Value", "Cess Amount", "E-Commerce GSTIN", "(check) IGST"],
+          [[r["number"], date(r["date"]), money(r["value"]), r["place"], "", r["rate"], money(r["taxable"]), money(zero), "",
+            money(r["igst"])] for r in gstr1["b2cl"]], [18, 13, 16, 24, 12, 8, 16, 12, 16, 14])
+    sheet("b2cs", ["Type", "Place Of Supply", "Applicable % of Tax Rate", "Rate", "Taxable Value", "Cess Amount", "E-Commerce GSTIN",
+                   "(check) IGST", "(check) CGST", "(check) SGST"],
+          [["OE", r["place"], "", r["rate"], money(r["taxable"]), money(zero), "", money(r["igst"]), money(r["cgst"]),
+            money(r["sgst"])] for r in gstr1["b2cs"]], [8, 28, 12, 8, 16, 12, 16, 14, 14, 14])
+    sheet("cdnr", ["GSTIN/UIN of Recipient", "Receiver Name", "Note Number", "Note Date", "Note Type", "Place Of Supply",
+                   "Reverse Charge", "Note Supply Type", "Note Value", "Applicable % of Tax Rate", "Rate", "Taxable Value",
+                   "Cess Amount", "(check) Against invoice", "(check) IGST", "(check) CGST", "(check) SGST"],
+          [[r["gstin"], r["name"], r["number"], date(r["date"]), "C", r["place"], r["rcm"], "Regular", money(r["value"]), "", r["rate"],
+            money(r["taxable"]), money(zero), r["against"], money(r["igst"]), money(r["cgst"]), money(r["sgst"])]
+           for r in gstr1["cdnr"]], [20, 30, 18, 13, 10, 24, 10, 14, 16, 12, 8, 16, 12, 18, 14, 14, 14])
+    sheet("cdnur", ["UR Type", "Note Number", "Note Date", "Note Type", "Place Of Supply", "Note Value", "Applicable % of Tax Rate",
+                    "Rate", "Taxable Value", "Cess Amount", "(check) Against invoice", "(check) IGST"],
+          [["B2CL", r["number"], date(r["date"]), "C", r["place"], money(r["value"]), "", r["rate"], money(r["taxable"]),
+            money(zero), r["against"], money(r["igst"])] for r in gstr1["cdnur"]], [10, 18, 13, 10, 24, 16, 12, 8, 16, 12, 18, 14])
+    sheet("exemp", ["Description", "Nil Rated Supplies", "Exempted (other than nil rated/non GST supply)", "Non-GST supplies"],
+          [[r["label"], money(r["nil"]), money(r["exempt"]), money(r["non_gst"])] for r in gstr1["exemp"]], [48, 20, 26, 18])
+    hsn_head = ["HSN", "Description", "UQC", "Total Quantity", "Total Taxable Value", "Rate", "Integrated Tax", "Central Tax",
+                "State/UT Tax", "Cess"]
+    for name, key in (("hsn(b2b)", "hsn_b2b"), ("hsn(b2c)", "hsn_b2c")):
+        sheet(name, hsn_head, [[r["hsn"], r["title"], r["uqc"], r["qty"], money(r["taxable"]), r["rate"], money(r["igst"]),
+                                money(r["cgst"]), money(r["sgst"]), money(zero)] for r in gstr1[key]],
+              [14, 32, 8, 14, 18, 8, 16, 16, 16, 10])
+    sheet("docs", ["Nature of Document", "Sr. No. From", "Sr. No. To", "Total Number", "Cancelled"],
+          [[r["nature"], r["first"], r["last"], r["total"], r["cancelled"]] for r in gstr1["docs"]], [32, 20, 20, 14, 12])
+
+    # ---- the purchases and the tax to pay
+    purchase_rows = [[date(_db_date(v["date"])), v["supplier"], v["gstin"], v["number"], purchase_kind_text(v["kind"]),
+                      money(v["taxable"]), money(v["cgst"]), money(v["sgst"]), money(v["igst"]), money(v["total"]),
+                      "Yes" if v["claim"] else "No", v["note"]] for v in register["rows"]]
+    if register["rows"]:
+        rt, rc = register["totals"], register["claimed"]
+        purchase_rows += [[("Total", "text_bold_top")] + [("", "text_bold_top")] * 4 + [bold_money(rt[f]) for f in
+                                                                                       ("taxable", "cgst", "sgst", "igst", "total")],
+                          [("Credit claimed", "bold")] + [""] * 4 + [money(rc[f]) for f in ("taxable", "cgst", "sgst", "igst", "total")]]
+    sheet("Purchases", ["Date", "Supplier", "Supplier GSTIN", "Bill / credit note no.", "Type", "Taxable value", "CGST", "SGST",
+                        "IGST", "Total", "Credit claimed", "Note"], purchase_rows, [13, 30, 20, 20, 24, 16, 14, 14, 14, 16, 10, 30])
+    figures = lambda label, table: [label, *(money(table[h]) for h in ("cgst", "sgst", "igst", "tax"))]
+    pay_rows = [figures("GST charged on sales (credit notes taken off)", tax["charged"]),
+                figures("Credit on purchases (claimed)", tax["credit"])]
+    if any(tax["reversal"][h] for h in ("cgst", "sgst", "igst")):
+        pay_rows.append(figures("Tax to give back (supplier credit notes beyond the bills)", tax["reversal"]))
+    pay_rows += [[("GST to pay", "bold"), *(bold_money(tax["payable"][h]) for h in ("cgst", "sgst", "igst", "tax"))],
+                 figures("Credit left over", tax["left"]), []]
+    pay_rows.append([("How the credit was used: IGST credit first against IGST, then against CGST and SGST; CGST credit against "
+                      "CGST, then IGST; SGST credit against SGST, then IGST. CGST and SGST credit never pay each other.", "wrap")])
+    pay_rows.append([("Left out of the tax to pay: reverse-charge invoices (the customer pays that tax), and any credit brought "
+                      "forward from earlier periods, which Vyaprix does not know. Your accountant confirms the figure.", "wrap")])
+    sheet("Tax payable", ["", "CGST", "SGST", "IGST", "Total"], pay_rows, [58, 16, 16, 16, 16])
+    return sheets
+
+
+def write_accountant_pack(path: Any, data: Mapping[str, Any], config: Mapping[str, Any],
+                          today: Optional[datetime.date] = None) -> None:
+    """Saves the accountant pack of a period (see build_accountant_workbook) as a spreadsheet file (.xlsx)."""
+    write_xlsx(path, build_accountant_workbook(data, config, today))
 
 
 class QuotationGenerator(PDFGenerator):
@@ -7709,6 +8956,10 @@ def resolve_palette(theme: Dict[str, Any]) -> Dict[str, str]:
         p[f"{tone}_pressed"] = _mix(base, "#FFFFFF" if dark else "#000000", 0.24)
         p[f"{tone}_soft"] = _mix(p["surface"], base, 0.18 if dark else 0.12)
         p[f"{tone}_text"] = _readable(base, p["surface"])
+        p[f"{tone}_tile_on"] = p[f"{tone}_on"]                   # the writing on a solid figure box (Dashboard, Reports)
+    # An amber box reads best with dark writing (white on it is about 2 to 1). Only the GST To Pay box on Reports is amber.
+    if _contrast(p["warning"], "#1F2937") > _contrast(p["warning"], "#FFFFFF"):
+        p["warning_tile_on"] = "#1F2937"
     p["muted_text"] = _readable(p["muted"], p["surface"], 3.0)
     p["nav_sel_fg"] = p["fg"] if dark else p["primary_text"]       # the chosen page in Settings: plain text on a dark theme
     p["hero_bg"] = p["primary"]
@@ -7877,6 +9128,8 @@ QLabel[role="stat-solid-note"] { font-size: 11px; }
 QLabel[role="stat-solid-value"] { font-size: 24px; font-weight: 700; }
 QLabel[role="stat-solid-value"][compact="true"] { font-size: 18px; }
 QLabel[role="stat-solid-value"][tiny="true"] { font-size: 14px; }
+QLabel[role="stat-solid-value"][micro="true"] { font-size: 12px; }
+QLabel[role="stat-solid-value"][nano="true"] { font-size: 11px; }
 QLabel[role="hero-title"] { color: @hero_fg@; font-size: 20px; font-weight: 700; }
 QLabel[role="hero-sub"]   { color: @hero_sub@; font-size: 11px; }
 QLabel[role="key"]     { font-weight: 700; font-size: 12px; background: @alt@; border: 1px solid @border_strong@; border-radius: 4px; padding: 4px 8px; }
@@ -8024,7 +9277,7 @@ def _label_tone_rules() -> str:
                    f'border-radius: 9px; padding: 3px 10px; font-size: 11px; }}')
         out.append(f'QFrame[role="stat-solid"][tone="{tone}"] {{ background: @{tone}@; }}')
         out.append(f'QLabel[role="stat-solid-title"][tone="{tone}"], QLabel[role="stat-solid-value"][tone="{tone}"], '
-                   f'QLabel[role="stat-solid-note"][tone="{tone}"] {{ color: @{tone}_on@; }}')
+                   f'QLabel[role="stat-solid-note"][tone="{tone}"] {{ color: @{tone}_tile_on@; }}')
     out.append('QLabel[tone="muted"] { color: @muted_text@; }')
     return "\n".join(out)
 
@@ -10834,7 +12087,7 @@ class CancelInvoiceDialog(_EditDialog):
 
 
 class RecycleBinDialog(QDialog):
-    """The Recycle Bin: the invoices and clients that were deleted lately, the newest first. Bring them back exactly as they
+    """The Recycle Bin: the invoices, clients and purchases that were deleted lately, the newest first. Bring them back exactly as they
     were (an invoice comes back with its payments and credit notes), delete some for good, or empty the bin. Only the
     newest RECYCLE_KEEP are kept. After it closes, `changed` says whether something came back (the page behind it then
     shows it)."""
@@ -10852,14 +12105,14 @@ class RecycleBinDialog(QDialog):
         root.addWidget(make_label("Recycle Bin", "h2"))
         root.addSpacing(4)
         root.addWidget(make_label(
-            "Invoices and clients you delete wait here, so a mistake can be put right. Select what you want and press Bring "
+            "Invoices, clients and purchases you delete wait here, so a mistake can be put right. Select what you want and press Bring "
             f"Back: it returns just as it was. Only the newest {RECYCLE_KEEP} are kept.", "muted", wrap=True))
         root.addSpacing(12)
 
         left = Qt.AlignmentFlag.AlignLeft
         self._columns = ((84, left), (150, left), (0, left), (170, left))
         self.table = KeyTable(0, len(self._columns))
-        self.table.setAccessibleName("Deleted invoices and clients")
+        self.table.setAccessibleName("Deleted invoices, clients and purchases")
         self.table.setHorizontalHeaderLabels(["What", "Number or Name", "Details", "Deleted"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -10927,7 +12180,7 @@ class RecycleBinDialog(QDialog):
         t.clearSelection()
         t.setRowCount(len(entries))
         for r, entry in enumerate(entries):
-            kind = "Invoice" if entry.get("kind") == "invoice" else "Client"
+            kind = {"invoice": "Invoice", "purchase": "Purchase"}.get(str(entry.get("kind")), "Client")
             for c, text in enumerate((kind, str(entry.get("label") or ""), str(entry.get("detail") or ""),
                                       self._when(entry.get("deleted_ts")))):
                 item = QTableWidgetItem(text)
@@ -10940,7 +12193,7 @@ class RecycleBinDialog(QDialog):
         t.blockSignals(False)
         t.setUpdatesEnabled(True)
         self._on_select()
-        self.empty_state.show_message("" if entries else "The Recycle Bin is empty.\nInvoices and clients you delete wait here.")
+        self.empty_state.show_message("" if entries else "The Recycle Bin is empty.\nInvoices, clients and purchases you delete wait here.")
         self.empty_btn.setEnabled(bool(entries))
 
     def _selected_ids(self) -> List[int]:
@@ -11460,6 +12713,416 @@ class PaymentPlanDialog(_EditDialog):
         for values, default in zip(rows, names):
             values["label"] = values["label"] or default
         self.plan = plan_rows(rows)
+        self.accept()
+
+
+# -----------------------------------------------------------------------------
+#  Purchases: the window that writes down a bill from a supplier
+# -----------------------------------------------------------------------------
+_PURCHASE_AMOUNT_W, _PURCHASE_RATE_W, _PURCHASE_TAX_W = 124, 84, 108
+PURCHASE_VISIBLE_LINES = 3              # lines the purchase window shows at once (more are reached by scrolling)
+
+
+def _decimal_in(text: Any) -> Decimal:
+    """What is typed in an amount or a rate box as a Decimal (nothing, or anything that is not a number, is 0)."""
+    try:
+        value = Decimal(str(text or "").strip() or "0")
+    except ArithmeticError:
+        return Decimal("0")
+    return value if value.is_finite() else Decimal("0")
+
+
+class _PurchaseLineRow(QWidget):
+    """One line of a purchase: what it was for, its amount before GST, the GST rate, and the GST that comes to."""
+    changed = Signal()
+    remove_requested = Signal(object)
+
+    def __init__(self, what: str = "", amount: Any = 0.0, rate: str = "18", parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 3, 0, 3)
+        lay.setSpacing(_ROW_GAP)
+        self.what_edit = QLineEdit(what)
+        self.what_edit.setMaxLength(120)
+        self.what_edit.setPlaceholderText("What it was for, e.g. Flowers for the stage")
+        self.what_edit.setAccessibleName("What was bought")
+        advance_on_enter(self.what_edit)
+        lay.addWidget(self.what_edit, 1)
+        self.amount_edit = make_money_edit(safe_float(amount), _PURCHASE_AMOUNT_W, "The amount on the bill for this line, before GST")
+        self.amount_edit.setAccessibleName("Amount before GST")
+        self.amount_edit.setMaxLength(15)                # the most a line can hold is 999999999999.99
+        lay.addWidget(self.amount_edit)
+        self.rate_combo = make_editable_combo(gst_rate_choices(), _PURCHASE_RATE_W, "GST %", 6)
+        self.rate_combo.lineEdit().setValidator(_DecimalValidator(2, self.rate_combo))
+        self.rate_combo.setCurrentText(rate)
+        self.rate_combo.setToolTip("The GST rate on this line, in percent. Pick one or type your own.")
+        self.rate_combo.setAccessibleName("GST rate in percent")
+        lay.addWidget(self.rate_combo)
+        self.tax_lbl = make_label("0.00", "muted", align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.tax_lbl.setFixedWidth(_PURCHASE_TAX_W)
+        self.tax_lbl.setToolTip("The GST on this line")
+        self.tax_lbl.setAccessibleName("GST on this line")
+        lay.addWidget(self.tax_lbl)
+        self.remove_btn = make_button("✕", "danger-outline", tooltip="Remove this line")
+        self.remove_btn.setFixedWidth(_REMOVE_W)
+        set_flag(self.remove_btn, "glyph", True)
+        self.remove_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.remove_btn.clicked.connect(self._on_remove)
+        lay.addWidget(self.remove_btn)
+        self.amount_edit.textChanged.connect(self._edited)
+        self.rate_combo.currentTextChanged.connect(self._edited)
+        self._show_tax()
+
+    def _show_tax(self) -> None:
+        try:
+            tax = purchase_line_tax(_decimal_in(self.amount_edit.text()), _decimal_in(self.rate_combo.currentText()))
+            self.tax_lbl.setText(f"{tax:,.2f}")
+        except ArithmeticError:                          # (a number too long to work with)
+            self.tax_lbl.setText("-")
+
+    def _edited(self, _text: str = "") -> None:
+        self._show_tax()
+        self.changed.emit()
+
+    def _on_remove(self, _checked: bool = False) -> None:
+        self.remove_requested.emit(self)
+
+    def focus_widgets(self) -> List[QWidget]:
+        return [self.what_edit, self.amount_edit, self.rate_combo]
+
+    def is_blank(self) -> bool:
+        return not self.what_edit.text().strip() and not _decimal_in(self.amount_edit.text())
+
+    def values(self) -> Dict[str, Any]:
+        return {"what": self.what_edit.text(), "taxable": self.amount_edit.text(), "rate": self.rate_combo.currentText()}
+
+
+class PurchaseDialog(_EditDialog):
+    """Writes down a bill from a supplier -- or a credit note the supplier sent -- for the GST paid on it: the supplier, the
+    bill's number and date, and its lines (each with its amount before GST and its GST rate). The GST is worked out line by line
+    and split into CGST and SGST (a supplier in your own state) or IGST (another state), chosen from the two GSTINs. Whether the
+    GST counts as credit against the GST you charge is a switch. After it was accepted `saved_id` holds the id of the purchase."""
+
+    def __init__(self, parent, db_manager: "DatabaseManager", purchase: Optional[Dict[str, Any]], on_saved: Optional[Callable] = None):
+        super().__init__(parent, "Edit Purchase" if purchase else "New Purchase",
+                         "Edit Purchase Details" if purchase else "New Purchase", width=790)
+        self.db_manager = db_manager
+        self.purchase_id: Optional[int] = int(purchase["id"]) if purchase else None
+        self.on_saved = on_saved or (lambda _purchase_id: None)
+        self.saved_id: Optional[int] = None
+        self._config = load_config()
+        self._rows: List[_PurchaseLineRow] = []
+        self._split_touched = False                      # the person chose how the GST is split: stop choosing it for them
+        self._claim_touched = False                      # the person chose whether it counts as credit: ditto
+        view = purchase_view(purchase) if purchase else None
+        suppliers = db_manager.get_suppliers()
+        self._gstin_of: Dict[str, str] = {s["name"].casefold(): s["gstin"] for s in suppliers}
+        self._name_of: Dict[str, str] = {s["name"].casefold(): s["name"] for s in suppliers}
+
+        self._root.insertWidget(1, make_label(
+            "Write down a bill from a supplier. The GST you paid on it can be taken off the GST you charge.", "muted"))
+
+        self.supplier_edit = SuggestCombo("Who sent the bill", [s["name"] for s in suppliers])
+        self.supplier_edit.setMaxLength(120)
+        advance_on_enter(self.supplier_edit)
+        self.gstin_edit = PlaceholderEntry(placeholder="e.g., 22ABCDE1234F1Z5")
+        self.gstin_edit.setMaxLength(15)
+        self.gstin_edit.setToolTip("The supplier's GSTIN, printed on the bill. Without it, the GST on the bill is normally not "
+                                   "allowed as credit.")
+        advance_on_enter(self.gstin_edit)
+        self._add_row([("Supplier *", self.supplier_edit, 3), ("Supplier GSTIN (if on the bill)", self.gstin_edit, 2)])
+
+        self.kind_combo = QComboBox()
+        self.kind_combo.addItem("Bill", "bill")
+        self.kind_combo.addItem("Credit note", "credit_note")
+        self.kind_combo.setToolTip("A bill is what a supplier charged you. A credit note from a supplier takes some of it back "
+                                   "(a return, a correction): its amounts are taken off.")
+        guard_wheel(self.kind_combo)
+        self.date_edit = make_date_edit()
+        advance_on_enter(self.date_edit)
+        self.number_edit = PlaceholderEntry(placeholder="as printed on the bill")
+        self.number_edit.setMaxLength(40)
+        advance_on_enter(self.number_edit)
+        self.split_combo = QComboBox()
+        self.split_combo.addItem("CGST + SGST", "CGST/SGST")
+        self.split_combo.addItem("IGST", "IGST")
+        self.split_combo.setToolTip("How the supplier charged the GST: CGST and SGST for a supplier in your state, IGST for one in "
+                                    "another state. It is chosen for you from the two GSTINs when they are known.")
+        guard_wheel(self.split_combo)
+        self._add_row([("This is a", self.kind_combo, 2), ("Date of the bill", self.date_edit, 2), ("Bill number", self.number_edit, 2),
+                       ("GST on the bill", self.split_combo, 2)], space_after=4)
+        self.split_hint = make_label("", "small")
+        self._root.addWidget(self.split_hint)
+        self._root.addSpacing(12)
+
+        # the lines of the bill
+        self._root.addWidget(make_label("Lines on the bill", "h3"))
+        self._root.addSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(_ROW_GAP)
+        head.addWidget(make_label("WHAT IT WAS FOR", "section"), 1)
+        for text, width in (("AMOUNT", _PURCHASE_AMOUNT_W), ("GST %", _PURCHASE_RATE_W), ("GST", _PURCHASE_TAX_W)):
+            label = make_label(text, "section", align=Qt.AlignmentFlag.AlignCenter if text != "GST" else Qt.AlignmentFlag.AlignRight)
+            label.setFixedWidth(width)
+            head.addWidget(label)
+        head.addSpacing(_REMOVE_W)
+        self._root.addLayout(head)
+        self._root.addSpacing(2)
+        self._root.addWidget(hline())
+        self.rows_host = QWidget()
+        self.rows_layout = QVBoxLayout(self.rows_host)
+        self.rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.rows_layout.setSpacing(0)
+        self.rows_scroll = QScrollArea()
+        self.rows_scroll.setWidgetResizable(True)
+        self.rows_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.rows_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.rows_scroll.setWidget(self.rows_host)
+        self._root.addWidget(self.rows_scroll)
+        self._root.addSpacing(6)
+
+        tools = QHBoxLayout()
+        self.add_btn = make_button("＋  Add a Line", "secondary-outline", self._add_clicked,
+                                   tooltip=f"Add another line to the bill (up to {PURCHASE_MAX_LINES})")
+        tools.addWidget(self.add_btn)
+        tools.addStretch(1)
+        self.totals_lbl = make_label("", "h3", align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        tools.addWidget(self.totals_lbl)
+        self._root.addLayout(tools)
+        self._root.addSpacing(12)
+
+        # does the GST count as credit?
+        self.claim_switch = ToggleSwitch("Claim the GST on this bill as credit")
+        self.claim_switch.clicked.connect(self._claim_clicked)
+        claim_row = QHBoxLayout()
+        claim_row.addWidget(self.claim_switch)
+        claim_row.addStretch(1)
+        self._root.addLayout(claim_row)
+        self.claim_hint = make_label("", "small", wrap=True)
+        self._root.addWidget(self.claim_hint)
+        self._root.addSpacing(12)
+
+        self.note_text = self._multiline("A note for yourself (optional)", 2)
+        self._add_field("Note", self.note_text, space_after=15)
+        self._add_buttons("💾 Save", self._save)
+
+        # what is shown at first
+        if view:
+            self.kind_combo.setCurrentIndex(max(0, PURCHASE_KINDS.index(view["kind"])))
+            set_date_edit_from_db(self.date_edit, view["date"])
+            self.number_edit.setText(view["number"])
+            self.supplier_edit.set_text(view["supplier"])
+            self.gstin_edit.setText(view["gstin"])
+            self.split_combo.setCurrentIndex(1 if view["gst_type"] == "IGST" else 0)
+            for line in view["lines"]:
+                self._add_row_line(line["what"], line["taxable"], _num_text(line["rate"]))
+            self.claim_switch.setChecked(view["claim"])
+            self.note_text.setPlainText(view["note"])
+            self._claim_touched = self._split_touched = True      # what was saved is kept until the person changes it
+        else:
+            self.claim_switch.setChecked(False)
+        if not self._rows:
+            self._add_row_line()
+        self.kind_combo.currentIndexChanged.connect(lambda _i: self._refresh())
+        self.split_combo.currentIndexChanged.connect(lambda _i: self._split_clicked())
+        self.gstin_edit.textEdited.connect(self._gstin_edited)
+        self.supplier_edit.picked.connect(self._supplier_picked)
+        self.supplier_edit.editingFinished.connect(self._supplier_finished)
+        self._fit_rows()
+        self._restore_tab_order()
+        self._refresh()
+        self._show_split_hint()
+        self.supplier_edit.setFocus()
+
+    # ---- the form -------------------------------------------------------------------------------------------------- #
+    def _add_row(self, fields: List[Tuple[str, QWidget, int]], space_after: int = 12) -> None:
+        """Labelled fields side by side (label, field, how much of the row it takes)."""
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        for label, widget, share in fields:
+            col = QVBoxLayout()
+            col.setSpacing(4)
+            caption = make_label(label, "h3")
+            col.addWidget(caption)
+            col.addWidget(widget)
+            caption.setBuddy(widget)
+            if not widget.accessibleName():
+                widget.setAccessibleName(accessible_caption(label))
+            row.addLayout(col, share)
+        self._root.addLayout(row)
+        self._root.addSpacing(space_after)
+
+    def _add_row_line(self, what: str = "", amount: Any = 0.0, rate: str = "18") -> _PurchaseLineRow:
+        row = _PurchaseLineRow(what, amount, rate)
+        row.changed.connect(self._refresh)
+        row.remove_requested.connect(self._remove_row)
+        self.rows_layout.addWidget(row)
+        self._rows.append(row)
+        return row
+
+    def _add_clicked(self) -> None:
+        if len(self._rows) >= PURCHASE_MAX_LINES:
+            return
+        row = self._add_row_line()
+        self._fit_rows()
+        self._restore_tab_order()
+        self._refresh()
+        row.what_edit.setFocus()
+        QTimer.singleShot(0, lambda: self.rows_scroll.ensureWidgetVisible(row))
+
+    def _remove_row(self, row: _PurchaseLineRow) -> None:
+        if row not in self._rows:
+            return
+        if len(self._rows) <= 1:                         # the last line is emptied, not removed: a bill needs a line
+            row.what_edit.clear()
+            row.amount_edit.setText("0.00")
+            return
+        self._rows.remove(row)
+        self.rows_layout.removeWidget(row)
+        row.setParent(None)
+        row.deleteLater()
+        self._fit_rows()
+        self._restore_tab_order()
+        self._refresh()
+
+    def _fit_rows(self) -> None:
+        """The lines take the room they need, up to PURCHASE_VISIBLE_LINES of them; more are reached by scrolling."""
+        each = self._rows[0].sizeHint().height() if self._rows else 40
+        shown = max(1, min(len(self._rows), PURCHASE_VISIBLE_LINES))
+        self.rows_scroll.setFixedHeight(shown * each + 4)
+        if self.isVisible():
+            self.resize(self.width(), self.sizeHint().height())
+
+    def _restore_tab_order(self) -> None:
+        chain: List[QWidget] = [self.kind_combo, self.date_edit, self.number_edit, self.supplier_edit, self.gstin_edit,
+                                self.split_combo]
+        for row in self._rows:
+            chain.extend(row.focus_widgets())
+        chain.extend([self.add_btn, self.claim_switch, self.note_text, self.save_btn, self.cancel_btn])
+        for first, second in zip(chain, chain[1:]):
+            QWidget.setTabOrder(first, second)
+
+    # ---- what the person's choices do to each other ------------------------------------------------------------------ #
+    def _kind(self) -> str:
+        return str(self.kind_combo.currentData() or "bill")
+
+    def _split(self) -> str:
+        return str(self.split_combo.currentData() or "CGST/SGST")
+
+    def _gstin_ok(self) -> bool:
+        return is_valid_gstin(self.gstin_edit.text().strip().upper())
+
+    def _supplier_picked(self, name: str) -> None:
+        """A known supplier was chosen from the list: their GSTIN (the last one saved with them) fills in."""
+        gstin = self._gstin_of.get(" ".join(name.split()).casefold(), "")
+        if gstin:
+            self.gstin_edit.setText(gstin)
+            self._gstin_edited()
+
+    def _supplier_finished(self) -> None:
+        """The supplier's name was typed. When it is one that is known, it is written the way it was written before (so one
+        supplier is never listed twice for a capital letter) and the GSTIN fills in when that box is empty."""
+        typed = " ".join(self.supplier_edit.text().split()).casefold()
+        known = self._name_of.get(typed)
+        if known and known != self.supplier_edit.text():
+            self.supplier_edit.set_text(known)
+        gstin = self._gstin_of.get(typed, "")
+        if gstin and not self.gstin_edit.text().strip():
+            self.gstin_edit.setText(gstin)
+            self._gstin_edited()
+
+    def _gstin_edited(self, _text: str = "") -> None:
+        """The GSTIN changed: how the GST is split and whether it counts as credit follow from it, until the person chooses."""
+        if not self._split_touched:
+            guess = purchase_gst_type(self._config, self.gstin_edit.text())
+            if guess is not None:
+                self.split_combo.blockSignals(True)
+                self.split_combo.setCurrentIndex(1 if guess == "IGST" else 0)
+                self.split_combo.blockSignals(False)
+        if not self._claim_touched:
+            self.claim_switch.setChecked(self._gstin_ok())
+        self._show_split_hint()
+        self._refresh()
+
+    def _split_clicked(self) -> None:
+        self._split_touched = True
+        self._show_split_hint()
+        self._refresh()
+
+    def _claim_clicked(self, _checked: bool = False) -> None:
+        self._claim_touched = True
+        self._refresh()
+
+    def _show_split_hint(self) -> None:
+        if self._split_touched:
+            text = "CGST and SGST: a supplier in your state.  IGST: a supplier in another state."
+        elif purchase_gst_type(self._config, self.gstin_edit.text()) is not None:
+            text = "The GST split was chosen for you from the first two digits of the supplier's GSTIN and of yours."
+        else:
+            text = "Choose how the bill shows the GST: CGST and SGST, or IGST."
+        self.split_hint.setText(text)
+
+    def _lines(self) -> List[Dict[str, Any]]:
+        return [row.values() for row in self._rows]
+
+    def _refresh(self) -> None:
+        """The totals under the lines, and the words next to the credit switch."""
+        figures = purchase_figures(self._lines(), self._split(), self._kind())
+        gst = ("IGST " + fmt_money(figures["igst"])) if self._split() == "IGST" else (
+            f"CGST {fmt_money(figures['cgst'])}  ·  SGST {fmt_money(figures['sgst'])}")
+        self.totals_lbl.setText(f"Before GST {fmt_money(figures['taxable'])}   ·   {gst}   ·   Total {fmt_money(figures['total'])}")
+        credit = self._kind() == "credit_note"
+        self.claim_switch.setText("Take back the credit I claimed on the bill" if credit else "Claim the GST on this bill as credit")
+        if self.claim_switch.isChecked():
+            if self._gstin_ok():
+                hint, tone = ("The credit you claimed on the bill is taken back." if credit else
+                              "The GST on this bill is taken off the GST you charge (see GST To Pay in Reports)."), "muted"
+            else:
+                hint, tone = ("GST credit is normally allowed only on a bill that shows the supplier's GSTIN. Ask your accountant "
+                              "if you are not sure."), "warning"
+        else:
+            hint, tone = "The GST on this bill is not taken off what you owe.", "muted"
+        self.claim_hint.setText(hint)
+        _retone(self.claim_hint, tone)
+
+    # ---- saving ------------------------------------------------------------------------------------------------------ #
+    def _data(self) -> Dict[str, Any]:
+        return {"kind": self._kind(), "supplier": self.supplier_edit.text(), "supplier_gstin": self.gstin_edit.text(),
+                "bill_number": self.number_edit.text(), "bill_date": date_edit_db(self.date_edit), "gst_type": self._split(),
+                "lines": self._lines(), "claim": self.claim_switch.isChecked(), "note": self.note_text.toPlainText()}
+
+    def _focus_for(self, problem: str) -> None:
+        """Puts the cursor where a problem is, judging by the sentence that names it."""
+        text = problem.lower()
+        if "supplier's name" in text:
+            self.supplier_edit.setFocus()
+        elif "gstin" in text:
+            self.gstin_edit.setFocus()
+        elif "date" in text:
+            self.date_edit.setFocus()
+        elif "bill number" in text:
+            self.number_edit.setFocus()
+        elif "note" in text:
+            self.note_text.setFocus()
+        elif self._rows:
+            self._rows[0].amount_edit.setFocus()
+
+    def _save(self) -> None:
+        data = self._data()
+        twin = self.db_manager.find_purchase_duplicate(data["supplier"], data["bill_number"], self.purchase_id)
+        if twin is not None:
+            view = purchase_view(twin)
+            when = parse_date(view["date"], DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if view["date"] else ""
+            if not Messagebox.yesno("Already Written Down?", f"A bill numbered {view['number']} from {view['supplier']} is already "
+                                    f"saved ({when}, {fmt_money(view['total'])}).\n\nSave this one as well?", parent=self):
+                return
+        ok, problem, new_id = self.db_manager.save_purchase(data, self.purchase_id)
+        if not ok:
+            Messagebox.show_error("Could Not Save", problem or "The purchase could not be saved.", parent=self)
+            self._focus_for(problem or "")
+            return
+        self.saved_id = new_id
+        self.on_saved(new_id)
         self.accept()
 
 
@@ -12519,10 +14182,11 @@ class HelpDialog(QDialog):
         ("See your sales and GST for a week, month or year",
          "Open Reports in the menu and choose Week, Month or Year. Pick the one you want with the arrows or the lists (for a "
          "week, pick any day in it; a year can be a financial year, April to March, or a calendar year). You see how many "
-         "invoices you made, your sales (what you billed before GST), the GST you charged and the total you billed. Below "
-         "that the same period is shown three ways: by GST rate, by HSN / SAC code, and invoice by invoice. Press View / Print "
-         "to get a PDF you can print or send, or Save as Spreadsheet to give your accountant a file that opens in Excel. Free "
-         "invoices are not counted. Double-click an invoice in the list to open it.",
+         "invoices you made, your sales (what you billed before GST), the GST you charged, the total you billed and the GST "
+         "you have to pay. Below that the same period is shown five ways: by GST rate, by HSN / SAC code, invoice by invoice, "
+         "your purchases, and the GST to pay. Press View / Print to get a PDF you can print or send, or Save as Spreadsheet to "
+         "give your accountant a file that opens in Excel. Free invoices are not counted. Double-click an invoice in the "
+         "list to open it.",
          "Open Reports", "reports"),
         ("Put a mistake right: credit notes, cancelling and the Recycle Bin",
          "A finished invoice should not be changed. If it was too high, or the customer sends something back or the event "
@@ -12533,6 +14197,16 @@ class HelpDialog(QDialog):
          "printed with a CANCELLED stamp, but no longer counts. Deleted invoices and clients wait in the Recycle Bin, where "
          "you can bring them back; press Undo on the message that appears, or Ctrl+Z, right after deleting.",
          "Open Credit Notes", "credit_notes"),
+        ("Take the GST you paid off the GST you owe, and give your accountant a pack",
+         "The GST you paid on what you bought can be taken off the GST you charged. Open Reports, press Purchases and then New "
+         "Purchase, and write down each bill a supplier sent you: the supplier, the bill's number and date, and its lines with "
+         "their GST rate. Vyaprix works out the GST on it and splits it into CGST and SGST (a supplier in your state) or IGST "
+         "(another state) from the two GSTINs. Switch the credit off on a bill whose GST cannot be claimed. A credit note a "
+         "supplier sent is written down the same way and takes its amounts off. Reports then shows the GST you have to pay, in "
+         "the box at the top and in the GST To Pay list. Press Accountant Pack to save one workbook for your accountant with "
+         "the tables of the GST return (customers with a GSTIN, customers without one, credit notes, HSN / SAC), your purchases, "
+         "the GST to pay and a list of things worth checking. The return itself is still filed on the GST portal.",
+         "Open Purchases", "purchases"),
         ("Print, save or send an invoice",
          "Select an invoice in the list and press View Invoice. From there you can print it, save a copy, or send it by "
          "WhatsApp or email. In the invoice form you can also choose whether the terms, the notes, both or neither are "
@@ -12625,6 +14299,7 @@ class HelpDialog(QDialog):
             "reports": lambda: app.show_frame_by_name("ReportsFrame"),
             "manager": lambda: app.show_frame_by_name("MultiManagerFrame"),
             "credit_notes": lambda: app.show_frame_by_name("CreditNotesFrame"),
+            "purchases": lambda: app.show_frame_by_name("PurchasesFrame"),
         }
         handler = actions.get(action)
         if handler is not None:
@@ -14474,9 +16149,8 @@ class _ManagerFrame(QWidget):
         act = QHBoxLayout()
         self._actions_row = act                                    # (a page can add a button of its own to this row)
         act.setContentsMargins(0, 10, 0, 0)
-        self.hint_lbl = make_label(self.HINT_NONE, "small")
-        act.addWidget(self.hint_lbl)
-        act.addStretch()
+        self.hint_lbl = make_elided_label(self.HINT_NONE, "small")     # ends in "…" in a narrow window instead of being cut off
+        act.addWidget(self.hint_lbl, 1)
         self.edit_btn = make_button("✏  Edit", "secondary", self._edit_selected)
         self.del_btn = make_button("🗑  Delete", "danger-outline", self._delete_selected)
         self.edit_btn.setEnabled(False)
@@ -15036,6 +16710,160 @@ class CreditNotesFrame(_ManagerFrame):
         """Selects the line of credit note `number` (after the list was redrawn)."""
         for r in range(self.table.rowCount()):
             if self.table.item(r, 0).text() == number:
+                self.table.select_only_row(r)
+                return
+
+
+class PurchasesFrame(_ManagerFrame):
+    """The Purchases page: the bills your suppliers sent you (and the credit notes they sent), each with its supplier, number,
+    date, amount and GST, and whether the GST counts as credit. The GST paid on them is taken off the GST charged on the sales,
+    so Reports can show what really has to be paid. Write one down, change it, or delete it (it waits in the Recycle Bin, with an
+    Undo). It is reached from the Reports page."""
+
+    TITLE = "Purchases"
+    SUBTITLE = "Bills from your suppliers. The GST on them is taken off what you owe."
+    ADD_TEXT = "＋  New Purchase  (Ctrl+N)"
+    ADD_TIP = "Write down a bill from a supplier (Ctrl+N)"
+    SEARCH_TIP = "Search your purchases by supplier, bill number, GSTIN or note (Ctrl+F)"
+    HINT_NONE = "Click a purchase to change or remove it"
+    EMPTY_NONE = ("You have not written down any purchases yet.\nClick “New Purchase” for each bill a supplier sends you. The GST "
+                  "you paid on them is taken off what you owe, in Reports.")
+    COL_DEFS = [
+        ("date",     "Date",          104, Qt.AlignmentFlag.AlignLeft),
+        ("supplier", "Supplier",      240, Qt.AlignmentFlag.AlignLeft),
+        ("number",   "Bill #",        120, Qt.AlignmentFlag.AlignLeft),
+        ("taxable",  "Taxable Value", 124, Qt.AlignmentFlag.AlignRight),
+        ("gst",      "GST",           108, Qt.AlignmentFlag.AlignRight),
+        ("total",    "Total",         124, Qt.AlignmentFlag.AlignRight),
+        ("credit",   "GST Credit",    104, Qt.AlignmentFlag.AlignLeft),
+    ]
+    STRETCH_COL = 1
+
+    def __init__(self, parent, controller):
+        self._views: Dict[int, Dict[str, Any]] = {}          # the purchases on screen, by id
+        self._register: Dict[str, Any] = build_purchase_register([])
+        super().__init__(parent, controller)
+
+    def _build(self):
+        super()._build()
+        # the way back to the Reports page, beside the "New" button
+        head = self.layout().itemAt(0).layout()
+        self.back_btn = make_button("←  Back to Reports", "secondary-outline", lambda: self.controller.show_frame(ReportsFrame),
+                                    tooltip="Return to your reports", min_height=38)
+        at = head.indexOf(self.add_btn)
+        head.insertWidget(at, self.back_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.insertSpacing(at + 1, 8)
+
+        # a filter beside the search box
+        self.filter_combo = QComboBox()
+        for key, text in PURCHASE_FILTERS:
+            self.filter_combo.addItem(text, key)
+        self.filter_combo.setMinimumWidth(190)
+        self.filter_combo.setToolTip("Show only the purchases of this month, last month or a financial year")
+        self.filter_combo.setAccessibleName("Show purchases of")
+        guard_wheel(self.filter_combo)
+        self.filter_combo.currentIndexChanged.connect(lambda _index: self._populate())
+        search_row = self._search_row
+        at = search_row.indexOf(self.search_entry) + 1
+        search_row.insertSpacing(at, 12)
+        search_row.insertWidget(at + 1, self.filter_combo)
+
+        # the Recycle Bin, before Edit
+        self.bin_btn = make_button("🗑  Recycle Bin", "secondary-outline", self._open_recycle_bin,
+                                   tooltip="Purchases, invoices and clients you deleted wait here, so you can bring them back")
+        row = self._actions_row
+        before = row.indexOf(self.edit_btn)
+        row.insertWidget(before, self.bin_btn)
+        row.insertSpacing(before + 1, 8)
+
+    # ---- what the page shows ------------------------------------------------------------------------------------ #
+    def _fetch(self, search: str) -> List[Dict]:
+        first, last = purchase_filter_days(self.filter_combo.currentData() or "all")
+        rows = self.db_manager.get_purchases(search, first, last)
+        self._views = {int(r["id"]): purchase_view(r) for r in rows}
+        self._register = build_purchase_register(rows)
+        return rows
+
+    def _cells(self, row: Dict) -> List[str]:
+        view = self._views[int(row["id"])]
+        name = view["supplier"] + ("  ·  credit note" if view["kind"] == "credit_note" else "")
+        return [parse_date(view["date"], DB_DATE_FORMAT, DISPLAY_DATE_FORMAT), name, view["number"] or "-", fmt_money(view["taxable"]),
+                fmt_money(view["tax"]), fmt_money(view["total"]), "Claimed" if view["claim"] else "Not claimed"]
+
+    def _populate(self):
+        super()._populate()
+        t = self.table
+        key = self.filter_combo.currentData() or "all"
+        if not t.rowCount() and key != "all" and not self.search_entry.text().strip():
+            self.empty_state.show_message(f"No purchases are dated {self.filter_combo.currentText().lower()}.\n"
+                                          "Choose another period in the list above.")
+        for r in range(t.rowCount()):
+            view = self._views.get(int(t.item(r, 0).data(Qt.ItemDataRole.UserRole)))
+            if view is None:
+                continue
+            tip = [view["supplier"]]
+            if view["gstin"]:
+                tip.append(f"GSTIN: {view['gstin']}")
+            if view["kind"] == "credit_note":
+                tip.append("A credit note from the supplier: its amounts are taken off.")
+            tip.append(", ".join(line["what"] for line in view["lines"] if line["what"]))
+            t.item(r, 1).setToolTip("\n".join(part for part in tip if part))
+
+    def _on_select(self):
+        super()._on_select()
+        if not self._selected_ids() and self._register["rows"]:
+            self.hint_lbl.setText(purchase_totals_text(self._register))     # nothing picked: what is on show adds up to this
+
+    # ---- the page's actions ------------------------------------------------------------------------------------- #
+    def _get_by_id(self, rec_id: int) -> Optional[Dict]:
+        return self.db_manager.get_purchase_by_id(rec_id)
+
+    def _open_editor(self, purchase: Optional[Dict]):
+        dialog = PurchaseDialog(self.controller, self.db_manager, purchase, lambda _purchase_id: self._populate())
+        run_dialog(dialog)
+
+    def _delete_ids(self, ids):
+        mark = self.db_manager.bin_mark()
+        self.db_manager.delete_purchases(ids)
+        bin_ids = self.db_manager.bin_since(mark)
+        many = len(ids) != 1
+        if bin_ids:
+            notify(self.controller, f"{len(ids)} purchases deleted. They are in the Recycle Bin." if many
+                   else "Purchase deleted. It is in the Recycle Bin.",
+                   action=("Undo", lambda ids=bin_ids: self._undo_delete(ids)))
+        else:
+            notify(self.controller, f"{len(ids)} purchases deleted." if many else "Purchase deleted.")
+
+    def _undo_delete(self, bin_ids: List[int]) -> None:
+        back, problems = self.db_manager.restore_many_from_bin(bin_ids)
+        self._populate()
+        if back:
+            notify(self.controller, f"The purchase from {back[0]} is back." if len(back) == 1 else f"{len(back)} purchases are back.")
+        if problems:
+            Messagebox.show_info("Not Everything Came Back", "\n\n".join(problems), parent=self.controller)
+
+    def _open_recycle_bin(self):
+        dialog = RecycleBinDialog(self.controller, self.db_manager)
+        run_dialog(dialog)
+        if dialog.changed:
+            self._populate()
+
+    def _delete_prompt(self, n):
+        if n > 1:
+            msg = f"Delete these {n} purchases?\nThey move to the Recycle Bin, where you can bring them back."
+        else:
+            msg = "Delete this purchase?\nIt moves to the Recycle Bin, where you can bring it back."
+        msg += " The GST on them is no longer taken off what you owe."
+        return ("Delete Purchases" if n > 1 else "Delete Purchase"), msg
+
+    def new_purchase(self):
+        """Ctrl+N on this page: write down a new purchase, exactly like the "＋ New Purchase" button."""
+        self._open_editor(None)
+
+    def select_id(self, purchase_id: int) -> None:
+        """Selects the line of a purchase (after the list was redrawn)."""
+        for r in range(self.table.rowCount()):
+            if int(self.table.item(r, 0).data(Qt.ItemDataRole.UserRole)) == int(purchase_id):
                 self.table.select_only_row(r)
                 return
 
@@ -16520,12 +18348,14 @@ class SavedTextMenu(QObject):
 
 
 class ReportsFrame(QWidget):
-    """The Reports page: the sales and GST report of one week, one month or one year. Four figures on top (the invoices, the
-    sales, the GST charged and the total billed), then the same period three ways -- by GST rate, by HSN / SAC code and invoice
-    by invoice -- with View / Print (a PDF) and Save as Spreadsheet for the accountant. The period is chosen with the Week /
-    Month / Year buttons, then with the arrows or the lists (a week by any day in it, a year as a financial year, April to
-    March, or a calendar year), and the page keeps it while Vyaprix is open. Everything comes from
-    DatabaseManager.get_sales_report."""
+    """The Reports page: the sales and GST report of one week, one month or one year. Five figures on top (the invoices, the
+    sales, the GST charged, the total billed and the GST to pay), then the same period five ways -- by GST rate, by HSN / SAC
+    code, invoice by invoice, the purchases written down for it, and the GST to pay once the GST paid on those purchases is
+    taken off. View / Print (a PDF) and Save as Spreadsheet are for the accountant, Accountant Pack saves one workbook with the
+    tables of the GST return, and Purchases opens the page where the bills from suppliers are written down. The period is chosen
+    with the Week / Month / Year buttons, then with the arrows or the lists (a week by any day in it, a year as a financial year,
+    April to March, or a calendar year), and the page keeps it while Vyaprix is open. Everything comes from
+    DatabaseManager.get_report_with_tax."""
     _L, _C, _R = Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignRight
     #: (key, button text, what the button shows when the mouse rests on it)
     KINDS = (("week", "Week", "A report for one week, Monday to Sunday"),
@@ -16534,7 +18364,16 @@ class ReportsFrame(QWidget):
     #: (key, button text, what the button shows when the mouse rests on it)
     TABS = (("rates", "By GST Rate", "What was charged at each GST rate"),
             ("hsn", "By HSN / SAC", "The same figures for every HSN / SAC code, with the quantity sold"),
-            ("invoices", "Invoices", "Every invoice and credit note in this report, one by one. Double-click one to open it."))
+            ("invoices", "Invoices", "Every invoice and credit note in this report, one by one. Double-click one to open it."),
+            ("purchases", "Purchases", "The bills from your suppliers in this period, with the GST credit on them. "
+                                       "Double-click one to change it."),
+            ("tax", "GST To Pay", "The GST you charged, less the credit on your purchases: what you really have to pay"))
+    #: what the four buttons of the header say: (key, in full, in fewer words for a narrow window)
+    HEADER_WORDS = (("purchases", "🛒  Purchases", "🛒  Purchases"),
+                    ("pack", "📦  Accountant Pack", "📦  Accountant"),
+                    ("csv", "📊  Save as Spreadsheet", "📊  Spreadsheet"),
+                    ("pdf", "📄  View / Print", "📄  Print"))
+    TITLE_ROOM = 250                 # the room the title and the line under it keep, however the buttons are written
     #: the columns of each list: (heading, alignment)
     COLUMNS = {
         "rates": [("GST Rate", _L), ("Taxable Value", _R), ("CGST", _R), ("SGST", _R), ("IGST", _R), ("Total GST", _R)],
@@ -16542,10 +18381,15 @@ class ReportsFrame(QWidget):
                 ("IGST", _R), ("Total GST", _R)],
         "invoices": [("Invoice #", _C), ("Date", _C), ("Customer", _L), ("Taxable Value", _R), ("CGST", _R), ("SGST", _R), ("IGST", _R),
                      ("Total", _R)],
+        "purchases": [("Date", _C), ("Supplier", _L), ("Bill #", _L), ("Taxable Value", _R), ("CGST", _R), ("SGST", _R), ("IGST", _R),
+                      ("Total", _R)],
+        "tax": [("GST", _L), ("CGST", _R), ("SGST", _R), ("IGST", _R), ("Total GST", _R)],
     }
-    STRETCH = {"rates": 0, "hsn": 0, "invoices": 2}          # the column that takes the room the others leave (and gives it up first)
-    #: the size of the four big figures, largest first: (pixel size, "compact" style, "tiny" style)
-    FIGURE_TIERS = ((24, False, False), (18, True, False), (14, True, True))
+    # the column that takes the room the others leave (and gives it up first)
+    STRETCH = {"rates": 0, "hsn": 0, "invoices": 2, "purchases": 1, "tax": 0}
+    #: the size of the five big figures, largest first: (pixel size, "compact", "tiny", "micro" and "nano" style)
+    FIGURE_TIERS = ((24, False, False, False, False), (18, True, False, False, False), (14, True, True, False, False),
+                    (12, True, True, True, False), (11, True, True, True, True))
 
     def __init__(self, parent, controller):
         super().__init__(parent)
@@ -16557,6 +18401,10 @@ class ReportsFrame(QWidget):
         self._tab = "rates"
         self._report: Dict[str, Any] = {}
         self._count_notes: Tuple[str, ...] = ("",)           # what the note under the number of invoices says, fullest first
+        self._gst_notes: Tuple[str, ...] = ("",)             # what the note under the GST charged says, fullest first
+        self._range_days = ""                                # the days the report covers, in words ("07 Jan 2019 to 13 Jan 2019")
+        self._notes: Dict[str, str] = {}                     # what the line under the lists says for each of them
+        self._header_short: Optional[bool] = None            # the header buttons are written in fewer words (None: not yet known)
         self._rebuilding = False                             # the page is filling in its own lists: what they report means nothing
         self._tables: Dict[str, KeyTable] = {}
         self._tab_btns: Dict[str, QPushButton] = {}
@@ -16583,16 +18431,28 @@ class ReportsFrame(QWidget):
         left = QVBoxLayout()
         left.setSpacing(2)
         left.addWidget(make_label("Reports", "h1"))
-        left.addWidget(make_elided_label("Sales and GST for any week, month or year, ready for your accountant.", "muted"))
+        left.addWidget(make_elided_label("Sales, purchases and GST for any period.", "muted"))
         row.addLayout(left, 1)
-        self.csv_btn = make_button("📊  Save as Spreadsheet", "info-outline", self.save_spreadsheet,
+        words = {key: full for key, full, _brief in self.HEADER_WORDS}
+        self.purchases_btn = make_button(words["purchases"], "secondary-outline", self.open_purchases,
+                                         tooltip="Write down the bills from your suppliers: the GST you paid on them is taken off "
+                                                 "the GST you owe (Ctrl+Shift+U)", min_height=38)
+        self.pack_btn = make_button(words["pack"], "success-outline", self.save_accountant_pack,
+                                    tooltip="Save one workbook for your accountant: the tables of the GST return, your purchases, "
+                                            "the GST to pay and a list of what to check (Ctrl+Shift+E)", min_height=38)
+        self.csv_btn = make_button(words["csv"], "info-outline", self.save_spreadsheet,
                                    tooltip="Save this report as a spreadsheet file that opens in Excel (Ctrl+E)", min_height=38)
-        self.pdf_btn = make_button("📄  View / Print", "primary", self.view_pdf,
+        self.pdf_btn = make_button(words["pdf"], "primary", self.view_pdf,
                                    tooltip="See this report as a PDF page that you can print, save or send (Ctrl+P)",
                                    min_height=38)
-        row.addWidget(self.csv_btn)
-        row.addSpacing(8)
-        row.addWidget(self.pdf_btn)
+        self._header_btns = {"purchases": self.purchases_btn, "pack": self.pack_btn, "csv": self.csv_btn, "pdf": self.pdf_btn}
+        for key, name in (("purchases", "Purchases"), ("pack", "Accountant Pack"), ("csv", "Save as Spreadsheet"),
+                          ("pdf", "View or Print")):
+            self._header_btns[key].setAccessibleName(name)        # the same name whether the button says it in full or in short
+        for n, button in enumerate(self._header_btns.values()):
+            if n:
+                row.addSpacing(8)
+            row.addWidget(button)
         outer.addLayout(row)
         outer.addSpacing(18)
 
@@ -16678,6 +18538,9 @@ class ReportsFrame(QWidget):
         self.s_gst = card(row, "🧾  GST Charged", fmt_money(0), "info", "No GST charged", "The GST on this period's invoices")
         self.s_total = card(row, "✅  Total Billed", fmt_money(0), "success", "GST included",
                             "What your customers were billed in this period, with the GST and the round off")
+        self.s_tax = card(row, "🏛  GST To Pay", fmt_money(0), "warning", "No purchases yet",
+                          "The GST you have to pay: the GST you charged, less the credit on your purchases")
+        self._figures = (self.s_count, self.s_sales, self.s_gst, self.s_total, self.s_tax)
         outer.addLayout(row)
         outer.addSpacing(16)
 
@@ -16706,6 +18569,7 @@ class ReportsFrame(QWidget):
             self.stack.addWidget(table)
             self._empty[key] = EmptyState(table)                 # a friendly message laid over the list while it has no rows
         self._tables["invoices"].itemDoubleClicked.connect(lambda item: self._open_invoice(item.row()))
+        self._tables["purchases"].itemDoubleClicked.connect(lambda item: self._open_purchase(item.row()))
         outer.addWidget(self.stack, 1)
 
     def _make_table(self, key: str) -> KeyTable:
@@ -16736,45 +18600,79 @@ class ReportsFrame(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self._fit_header()
         self._fit_figures()
         self._fit_note()
 
+    def _fit_header(self) -> None:
+        """The four buttons at the top say what they do in full when the page is wide enough to leave the title its room, and in
+        fewer words ("Accountant", "Spreadsheet", "Print") when it is not, so no button is ever cut short."""
+        need = 3 * 8                                              # the gaps between the buttons
+        for key, full, _brief in self.HEADER_WORDS:
+            button = self._header_btns[key]
+            metrics = button.fontMetrics()
+            need += metrics.horizontalAdvance(full) + button.sizeHint().width() - metrics.horizontalAdvance(button.text())
+        short = need > self.width() - 48 - self.TITLE_ROOM
+        if short == self._header_short:
+            return
+        self._header_short = short
+        for key, full, brief in self.HEADER_WORDS:
+            self._header_btns[key].setText(brief if short else full)
+
     def _card_width(self) -> float:
-        """The width of one of the four boxes at the page's present width."""
-        return (self.width() - 48 - 3 * 12) / 4
+        """The width of one of the five boxes at the page's present width."""
+        return (self.width() - 48 - (len(self._figures) - 1) * 12) / len(self._figures)
 
     def _fit_note(self) -> None:
         """The note under the number of invoices names the period in full when the box is wide enough for it, and in fewer
-        words ("in FY 2026-27" for "in Financial Year 2026-27") when it is not, so it is never cut short."""
-        label = self.s_count.note_label
+        words ("in FY 2026-27" for "in Financial Year 2026-27") when it is not; the note under the GST charged does the same
+        with its heads ("CGST + SGST + IGST", then "CGST+SGST+IGST"). So neither is cut short, even in the smallest window."""
         room = self._card_width() - 2 * 18 - 2
-        metrics = label.fontMetrics()
-        text = self._count_notes[-1]
-        for candidate in self._count_notes:
-            if metrics.horizontalAdvance(candidate) <= room:
-                text = candidate
-                break
+        for label, notes in ((self.s_count.note_label, self._count_notes), (self.s_gst.note_label, self._gst_notes)):
+            metrics = label.fontMetrics()
+            text = notes[-1]
+            for candidate in notes:
+                if metrics.horizontalAdvance(candidate) <= room:
+                    text = candidate
+                    break
+            if label.text() != text:
+                label.setText(text)
+        self._fit_range()
+
+    def _fit_range(self) -> None:
+        """The line that says which days the report covers begins with "Period:" when there is room for that, and is just the
+        days when there is not (the two extra lists leave it less room than it had)."""
+        self.layout().activate()                  # the buttons above may just have changed their words: let the room settle first
+        label, days = self.range_lbl, self._range_days
+        text = "Period: " + days if days and label.fontMetrics().horizontalAdvance("Period: " + days) <= label.width() else days
         if label.text() != text:
             label.setText(text)
 
     def _fit_figures(self) -> None:
-        """Each of the four big figures in the largest type that fits its box: full size, then smaller (as on the Invoices page
-        when the window is narrow), then smaller still for an amount in the crores -- so no amount is ever cut short."""
+        """The five big figures in the largest type that fits every box: full size, then smaller (as on the Invoices page when
+        the window is narrow), then smaller still for an amount in the crores -- so that no amount up to some hundreds of crores is
+        cut short, even in the smallest window. All five are written in the same size, the smallest that any of them needs, so the
+        row looks even."""
         per_card = self._card_width()
         inner = per_card - 2 * 18 - 4                            # what a box leaves for the figure (its margins and a little air)
         first = 0 if per_card >= 236 else 1
-        for label in (self.s_count, self.s_sales, self.s_gst, self.s_total):
-            tier = len(self.FIGURE_TIERS) - 1
+        tier = first
+        for label in self._figures:
+            fitted = len(self.FIGURE_TIERS) - 1
             for n in range(first, len(self.FIGURE_TIERS)):
                 font = QFont(label.font())
                 font.setPixelSize(self.FIGURE_TIERS[n][0])
                 font.setBold(True)
                 if QFontMetrics(font).horizontalAdvance(label.text()) <= inner:
-                    tier = n
+                    fitted = n
                     break
-            _size, compact, tiny = self.FIGURE_TIERS[tier]
+            tier = max(tier, fitted)
+        _size, compact, tiny, micro, nano = self.FIGURE_TIERS[tier]
+        for label in self._figures:
             set_flag(label, "compact", compact)
             set_flag(label, "tiny", tiny)
+            set_flag(label, "micro", micro)
+            set_flag(label, "nano", nano)
 
     # ------------------------------------------------------------------ #
     #  Choosing the period
@@ -16861,13 +18759,14 @@ class ReportsFrame(QWidget):
         self._refresh()
 
     def set_tab(self, key: str) -> None:
-        """Shows one of the three lists (By GST Rate, By HSN / SAC, Invoices)."""
+        """Shows one of the five lists (By GST Rate, By HSN / SAC, Invoices, Purchases, GST To Pay)."""
         if key not in self._tables:
             return
         self._tab = key
         for name, button in self._tab_btns.items():
             set_role(button, "primary" if name == key else "secondary-outline")
         self.stack.setCurrentWidget(self._tables[key])
+        self.note_lbl.setText(self._notes.get(key, ""))
 
     # ------------------------------------------------------------------ #
     #  Showing the report
@@ -16876,12 +18775,12 @@ class ReportsFrame(QWidget):
         self._refresh()
 
     def _refresh(self) -> None:
-        """Works the period out again and shows it: the four figures, the three lists, the arrows and the lists to pick from."""
+        """Works the period out again and shows it: the five figures, the five lists, the arrows and the lists to pick from."""
         period = self.period
         failed = False
         try:
-            report = self.db_manager.get_sales_report(period)
-            first, last = self.db_manager.get_invoice_dates()
+            report = self.db_manager.get_report_with_tax(period)
+            first, last = self.db_manager.get_report_dates()
         except Exception as exc:
             logger.error("Could not make the sales report for %s: %s", report_period_key(period), exc, exc_info=True)
             report, first, last, failed = build_sales_report(period, []), None, None, True
@@ -16913,7 +18812,8 @@ class ReportsFrame(QWidget):
         self.this_btn.setText(f"This {noun.title()}")
         self.last_btn.setToolTip(f"Show last {noun}'s report")
         self.this_btn.setToolTip(f"Show this {noun}'s report")
-        self.range_lbl.setText("Period: " + statement_period_text(period.start, period.end))
+        self._range_days = statement_period_text(period.start, period.end)
+        self._fit_range()
         if kind == "month":
             years = [str(y) for y in range(low.start.year, high.start.year + 1)]
             if [self.year_combo.itemText(i) for i in range(self.year_combo.count())] != years:
@@ -16947,15 +18847,17 @@ class ReportsFrame(QWidget):
         self._report = report
         period = report["period"]
         t, money = report["totals"], self._money
+        register = report.get("purchases") or build_purchase_register([], period)
+        tax = report.get("tax") or build_tax_payable(report, register)
         noun, phrase, short = REPORT_NOUNS[period.kind], report_period_phrase(period), report_period_short(period)
         self.s_count.setText(f"{t['count']:,}")
         none = "" if t["count"] else "None "
-        self._count_notes = (none + short, none + report_period_brief(period))
+        self._count_notes = (none + short, none + report_period_brief(period), none + report_period_least(period))
+        kinds = [name for name, field in (("CGST", "cgst"), ("SGST", "sgst"), ("IGST", "igst")) if t[field]]
+        self._gst_notes = (" + ".join(kinds), "+".join(kinds)) if kinds else ("No GST charged",)
         self._fit_note()
         self.s_sales.setText(fmt_money(t["taxable"]))
         self.s_gst.setText(fmt_money(t["tax"]))
-        kinds = [name for name, field in (("CGST", "cgst"), ("SGST", "sgst"), ("IGST", "igst")) if t[field]]
-        self.s_gst.note_label.setText(" + ".join(kinds) if kinds else "No GST charged")
         self.s_gst.parentWidget().setToolTip(f"The GST on this {noun}'s invoices" + "".join(
             f"\n{name}: {fmt_money(t[field])}" for name, field in (("CGST", "cgst"), ("SGST", "sgst"), ("IGST", "igst")) if t[field]))
         self.s_total.setText(fmt_money(t["total"]))
@@ -16963,6 +18865,7 @@ class ReportsFrame(QWidget):
                            (self.s_sales, f"What you billed in this {noun} before GST, after discounts"),
                            (self.s_total, f"What your customers were billed in this {noun}, with the GST and the round off")):
             card.parentWidget().setToolTip(text)
+        self._show_tax_tile(tax, noun)
         self._fit_figures()
 
         rates = [[r["label"], money(r["taxable"]), money(r["cgst"], True), money(r["sgst"], True), money(r["igst"], True),
@@ -17001,30 +18904,101 @@ class ReportsFrame(QWidget):
             message = f"The only invoices dated {phrase} are free ones, and free invoices are not counted in the report."
         else:
             message = f"There are no invoices dated {phrase}.\nUse the arrows to look at another {noun}."
-        for empty in self._empty.values():
-            empty.show_message(message)
+        self._show_purchases(register, failed)
+        self._show_tax(tax, noun, failed, "" if register["rows"] else message)
+        for key in ("rates", "hsn", "invoices"):
+            self._empty[key].show_message(message)
         parts = ["Sales is what you billed before GST, after discounts."]
         if credits := int(t.get("credit_count", 0)):
             parts.append(f"{credits} credit note{'s are' if credits != 1 else ' is'} taken off, shown with a minus sign.")
         parts.append("Free invoices are not counted" + (f" ({report['free']} {short})." if report["free"] else "."))
         if gone := int(report.get("cancelled", 0)):
             parts.append(f"{gone} cancelled invoice{'s are' if gone != 1 else ' is'} not counted either.")
-        self.note_lbl.setText(" ".join(parts))
+        for key in ("rates", "hsn", "invoices"):
+            self._notes[key] = " ".join(parts)
+        self.note_lbl.setText(self._notes.get(self._tab, ""))
 
-    def _fill(self, key: str, rows: List[List[str]], total: List[str]) -> None:
-        """Puts the rows in one list, with a bold Total line at the bottom (the list stays empty when there is nothing)."""
+    def _show_tax_tile(self, tax: Dict[str, Any], noun: str) -> None:
+        """The fifth figure: the GST to pay, with a few words under it about what it was worked out from."""
+        self.s_tax.setText(fmt_money(tax["to_pay"]))
+        if not tax["has_purchases"]:
+            note = "No purchases yet"
+        elif tax["left"]["tax"]:
+            note = f"Credit left: {fmt_money(tax['left']['tax'])}"
+        else:
+            note = "After your credit"
+        self.s_tax.note_label.setText(note)
+        tip = (f"The GST you have to pay for this {noun}: the GST you charged, less the GST you paid on your purchases (credit)."
+               if tax["has_purchases"] else
+               f"The GST you charged in this {noun}. No purchases are written down for it, so no credit is taken off yet: press "
+               "Purchases to write down the bills you paid GST on.")
+        tip += "".join(f"\n{name}: {fmt_money(tax['payable'][head])}" for head, name in GST_HEADS if tax["payable"][head])
+        self.s_tax.parentWidget().setToolTip(tip)
+
+    def _show_purchases(self, register: Dict[str, Any], failed: bool) -> None:
+        """The Purchases list: every purchase of the period, then the total and how much of it is claimed as credit."""
+        money = self._money
+        day = lambda text: parse_date(text, DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if text else ""
+
+        def supplier_of(view: Dict[str, Any]) -> str:
+            if view["kind"] == "credit_note":
+                return view["supplier"] + "  ·  credit note from supplier"
+            return view["supplier"] + ("" if view["claim"] else "  ·  credit not claimed")
+
+        def figures(sums: Dict[str, Decimal], first: str) -> List[str]:
+            return [first, "", "", money(sums["taxable"]), money(sums["cgst"], True), money(sums["sgst"], True),
+                    money(sums["igst"], True), money(sums["total"])]
+
+        views = register["rows"]
+        rows = [[day(v["date"]), supplier_of(v), v["number"] or "-", money(v["taxable"]), money(v["cgst"], True),
+                 money(v["sgst"], True), money(v["igst"], True), money(v["total"])] for v in views]
+        self._fill("purchases", rows, figures(register["totals"], "Total"), extra=[figures(register["claimed"], "Claimed as credit")])
+        table = self._tables["purchases"]
+        for row, view in enumerate(views):                                # what a row opens, and who the supplier is
+            table.item(row, 0).setData(Qt.ItemDataRole.UserRole, view["id"])
+            tip = [view["supplier"]] + ([f"GSTIN: {view['gstin']}"] if view["gstin"] else [])
+            if view["kind"] == "credit_note":
+                tip.append("A credit note from the supplier: its amounts are taken off.")
+            elif not view["claim"]:
+                tip.append("The GST on this bill is not claimed as credit.")
+            table.item(row, 1).setToolTip("\n".join(tip))
+        period = register.get("period")
+        phrase = report_period_phrase(period) if period else "this period"
+        self._empty["purchases"].show_message(
+            "The report could not be made. Please try again." if failed else
+            ("" if views else f"No purchases are dated {phrase}.\nPress “Purchases” at the top to write down a bill from a supplier."))
+        note = ["The GST on a purchase counts as credit unless it is marked “credit not claimed”."]
+        if register["totals"]["credit_count"]:
+            note.append("Credit notes from suppliers are shown with a minus sign.")
+        note.append("Double-click a purchase to change it.")
+        self._notes["purchases"] = " ".join(note)
+
+    def _show_tax(self, tax: Dict[str, Any], noun: str, failed: bool, blank: str = "") -> None:
+        """The GST to pay list: what was charged, the credit on the purchases and what is left to pay, head by head. `blank` is
+        what to say instead when no invoice and no purchase is dated in the period (a list of zeros says nothing)."""
+        money = self._money
+        pay = tax_payable_rows(tax)
+        line = lambda r: [r["label"]] + [money(r["figures"][head], True) for head in ("cgst", "sgst", "igst", "tax")]
+        self._fill("tax", [] if (failed or blank) else [line(r) for r in pay[:-1]], line(pay[-1]))
+        self._empty["tax"].show_message("The report could not be made. Please try again." if failed else blank)
+        self._notes["tax"] = " ".join(tax_payable_notes(tax, noun))
+
+    def _fill(self, key: str, rows: List[List[str]], total: List[str], extra: Iterable[List[str]] = ()) -> None:
+        """Puts the rows in one list, with a bold Total line at the bottom and then the bold lines that `extra` gives (the list
+        stays empty when there is nothing)."""
         t, columns = self._tables[key], self.COLUMNS[key]
         bold = QFont(t.font())
         bold.setBold(True)
         shade = QBrush(QColor(theme_color("alt")))
+        lines = rows + [total] + [list(line) for line in extra] if rows else []
         t.setUpdatesEnabled(False)
         t.clearSelection()
-        t.setRowCount(len(rows) + 1 if rows else 0)
-        for r, texts in enumerate(rows + [total] if rows else []):
+        t.setRowCount(len(lines))
+        for r, texts in enumerate(lines):
             for c, text in enumerate(texts):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(columns[c][1] | Qt.AlignmentFlag.AlignVCenter)
-                if r == len(rows):
+                if r >= len(rows):
                     item.setFont(bold)
                     item.setBackground(shade)
                 t.setItem(r, c, item)
@@ -17069,13 +19043,61 @@ class ReportsFrame(QWidget):
             path += ".csv"
         _remember_dir("report_dir", path)
         try:
-            report = self.db_manager.get_sales_report(period)
+            report = self.db_manager.get_report_with_tax(period)
             write_sales_report_csv(report, path, load_config())
         except Exception as exc:
             logger.error("Could not save the sales report (%s): %s", report_period_key(period), exc, exc_info=True)
             Messagebox.show_error("The spreadsheet could not be saved", _friendly_any(exc), parent=self.controller)
             return
         Messagebox.show_info("Spreadsheet saved", f"The report for {report['title']} was saved to:\n{path}", parent=self.controller)
+
+    def save_accountant_pack(self) -> None:
+        """Accountant Pack: asks where, then writes the period on show as one workbook (.xlsx) for the accountant -- the GST return
+        tables, the purchases, the GST to pay and what to check -- a lot of work done in a second, which Vyaprix says in words."""
+        period = self.period
+        if not self._report.get("invoices") and not (self._report.get("purchases") or {}).get("rows"):
+            Messagebox.show_info("Nothing to Put in the Pack", f"There are no invoices and no purchases dated "
+                                 f"{report_period_phrase(period)}, so there is nothing to put in the pack.", parent=self.controller)
+            return
+        name = f"{accountant_pack_title(period)}.xlsx"
+        path, _filter = QFileDialog.getSaveFileName(self.controller, "Save the Accountant Pack",
+                                                    str(_start_dir("report_dir") / name), "Excel workbooks (*.xlsx)")
+        if not path:
+            return
+        if not Path(path).suffix:
+            path += ".xlsx"
+        _remember_dir("report_dir", path)
+        config = load_config()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            data = self.db_manager.get_accountant_data(period, config)
+            write_accountant_pack(path, data, config)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            logger.error("Could not save the accountant pack (%s): %s", report_period_key(period), exc, exc_info=True)
+            Messagebox.show_error("The pack could not be saved", _friendly_any(exc), parent=self.controller)
+            return
+        QApplication.restoreOverrideCursor()
+        problems = len(data["gstr1"]["check"])
+        text = f"The Accountant Pack for {data['sales']['title']} was saved to:\n{path}"
+        if problems:
+            text += (f"\n\nThe sheet “To check” lists {problems} thing{'s' if problems != 1 else ''} worth a look before the "
+                     "return is filed, such as a customer without a GSTIN or a gap in the invoice numbers.")
+        Messagebox.show_info("Accountant Pack saved", text, parent=self.controller)
+
+    def open_purchases(self) -> None:
+        """The Purchases button: the page where the bills from suppliers are written down."""
+        self.controller.show_frame(PurchasesFrame)
+
+    def _open_purchase(self, row: int) -> None:
+        """A purchase was double-clicked in the Purchases list: the window to change it opens."""
+        item = self._tables["purchases"].item(row, 0)
+        purchase_id = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not purchase_id:
+            return
+        purchase = self.db_manager.get_purchase_by_id(int(purchase_id))
+        if purchase is not None:
+            run_dialog(PurchaseDialog(self.controller, self.db_manager, purchase, lambda _purchase_id: self._refresh()))
 
 
 class InvoicePickerDialog(QDialog):
@@ -22999,7 +25021,7 @@ class ShortcutManager:
                    "QuotationFormFrame": "Quotation form", "RecurringFrame": "Recurring Invoices page",
                    "RecurringFormFrame": "Recurring invoice form", "ReportsFrame": "Reports page", "SettingsFrame": "Settings",
                    "MultiManagerFrame": "Multi Manager page", "CreditNotesFrame": "Credit Notes page",
-                   "CreditNoteFormFrame": "Credit note form"}
+                   "CreditNoteFormFrame": "Credit note form", "PurchasesFrame": "Purchases page"}
 
     def register_contextual(self, sequences, frame_class: Type, handler: Callable[[], None],
                             description: str, group: str, display: Optional[str] = None,
@@ -23387,7 +25409,8 @@ class InvoiceApp(QMainWindow):
 
         self.frames: Dict[Type, QWidget] = {}
         for FrameClass, done in ((DashboardFrame, 0.45), (ClientsFrame, 0.52), (CatalogFrame, 0.56), (MultiManagerFrame, 0.60),
-                                 (QuotationsFrame, 0.62), (RecurringFrame, 0.66), (CreditNotesFrame, 0.69), (ReportsFrame, 0.72),
+                                 (QuotationsFrame, 0.62), (RecurringFrame, 0.66), (CreditNotesFrame, 0.69), (PurchasesFrame, 0.705),
+                                 (ReportsFrame, 0.72),
                                  (InvoiceFormFrame, 0.76), (QuotationFormFrame, 0.80), (RecurringFormFrame, 0.84),
                                  (CreditNoteFormFrame, 0.88)):
             frame = FrameClass(self.container, self)
@@ -23431,6 +25454,7 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+N", RecurringFormFrame, self._sc_new_recurring, "New Recurring Invoice", around,
                                show_in_reference=False)
         sc.register_contextual("Ctrl+N", CreditNotesFrame, self._sc_new_credit_note, "New Credit Note", around, display="Ctrl+N")
+        sc.register_contextual("Ctrl+N", PurchasesFrame, self._sc_new_purchase, "New Purchase", around, display="Ctrl+N")
         # Also meaningful while already on the invoice form (start another blank one); kept out of the reference card
         # to avoid a confusing near-duplicate line right under "New Invoice (Invoices page)".
         sc.register_contextual("Ctrl+N", InvoiceFormFrame, self._sc_new_invoice,      "New Invoice", around, show_in_reference=False)
@@ -23455,12 +25479,17 @@ class InvoiceApp(QMainWindow):
         # Ctrl+Z takes back the delete that was just made (the "Undo" on the message); typing in a box keeps its own Ctrl+Z
         sc.register_contextual("Ctrl+Z", DashboardFrame, self._sc_undo, "Undo the Last Delete", around, display="Ctrl+Z")
         sc.register_contextual("Ctrl+Z", ClientsFrame, self._sc_undo, "Undo the Last Delete", around, display="Ctrl+Z")
+        sc.register_contextual("Ctrl+Z", PurchasesFrame, self._sc_undo, "Undo the Last Delete", around, display="Ctrl+Z")
 
         # ---- Contextual: the Reports page -----------------------------------
         sc.register_contextual("Ctrl+P", ReportsFrame, lambda: self.frames[ReportsFrame].view_pdf(), "View or Print the Report", around,
                                display="Ctrl+P")
         sc.register_contextual("Ctrl+E", ReportsFrame, lambda: self.frames[ReportsFrame].save_spreadsheet(),
                                "Save the Report as a Spreadsheet", around, display="Ctrl+E")
+        sc.register_contextual("Ctrl+Shift+E", ReportsFrame, lambda: self.frames[ReportsFrame].save_accountant_pack(),
+                               "Save the Accountant Pack", around, display="Ctrl+Shift+E")
+        sc.register_contextual("Ctrl+Shift+U", ReportsFrame, lambda: self.frames[ReportsFrame].open_purchases(),
+                               "Open the Purchases Page", around, display="Ctrl+Shift+U")
 
         # ---- Contextual: Clients / Items search boxes -----------------------
         sc.register_contextual("Ctrl+F", ClientsFrame, lambda: self.frames[ClientsFrame].focus_search(), "Search", around, display="Ctrl+F")
@@ -23470,6 +25499,8 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+F", RecurringFrame, lambda: self.frames[RecurringFrame].focus_search(), "Search", around,
                                display="Ctrl+F")
         sc.register_contextual("Ctrl+F", CreditNotesFrame, lambda: self.frames[CreditNotesFrame].focus_search(), "Search", around,
+                               display="Ctrl+F")
+        sc.register_contextual("Ctrl+F", PurchasesFrame, lambda: self.frames[PurchasesFrame].focus_search(), "Search", around,
                                display="Ctrl+F")
 
         # ---- Contextual: Invoice Form -------------------------------------
@@ -23607,6 +25638,10 @@ class InvoiceApp(QMainWindow):
     def _sc_open_credit_notes(self):
         self.show_frame(CreditNotesFrame)
 
+    def _sc_new_purchase(self):
+        """Ctrl+N on the Purchases page: the window to write down a bill from a supplier."""
+        self.frames[PurchasesFrame].new_purchase()
+
     def _sc_save_credit_note(self):
         self.frames[CreditNoteFormFrame].save()
 
@@ -23623,7 +25658,7 @@ class InvoiceApp(QMainWindow):
         self.show_frame(CreditNotesFrame)
 
     def _sc_undo(self):
-        """Ctrl+Z on the Invoices and Clients pages: does what the “Undo” on the message of the last delete does."""
+        """Ctrl+Z on the Invoices, Clients and Purchases pages: does what the “Undo” on the message of the last delete does."""
         if not Toast.run_current_action():
             notify(self, "There is nothing to undo. Anything you deleted lately is in the Recycle Bin.", "info")
 
@@ -23708,10 +25743,12 @@ class InvoiceApp(QMainWindow):
         page_changed = frame_class is not previous
         self.container.setCurrentWidget(frame)
         # The invoice form belongs to the Invoices page in the menu (that button stays highlighted while it is open), the
-        # quotation form to the Quotations page; the Recurring Invoices page and its form belong to Invoices again.
+        # quotation form to the Quotations page; the Recurring Invoices page and its form belong to Invoices again. The
+        # Purchases page is reached from Reports and belongs to it.
         active = (frame_class.__name__ if frame_class in (DashboardFrame, ClientsFrame, CatalogFrame, MultiManagerFrame,
                                                            QuotationsFrame, ReportsFrame) else
-                  "QuotationsFrame" if frame_class is QuotationFormFrame else "DashboardFrame")
+                  "QuotationsFrame" if frame_class is QuotationFormFrame else
+                  "ReportsFrame" if frame_class is PurchasesFrame else "DashboardFrame")
         self.sidebar.set_active(active)
         self._current_frame_class = frame_class
         if refresh and hasattr(frame, "on_show"):
@@ -23731,6 +25768,7 @@ class InvoiceApp(QMainWindow):
             "RecurringFrame": RecurringFrame,
             "RecurringFormFrame": RecurringFormFrame,
             "CreditNotesFrame": CreditNotesFrame,
+            "PurchasesFrame": PurchasesFrame,
             "ReportsFrame": ReportsFrame,
         }
         self.show_frame(mapping[name])

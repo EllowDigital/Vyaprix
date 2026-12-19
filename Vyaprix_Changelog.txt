@@ -2,14 +2,14 @@
 VYAPRIX - CHANGELOG
 ====================================================================================================
   Latest version : v2.7
-  Latest build   : 2.7.183
-  Released on    : 15 December 2026
+  Latest build   : 2.7.199
+  Released on    : 19 December 2026
 
-  A build number such as 2.7.183 is the version (v2.7) plus a running count of every change made
+  A build number such as 2.7.199 is the version (v2.7) plus a running count of every change made
   since v1.5 (build 1.5.2). Each change adds one; the count never goes back. Newest first.
 
 VERSIONS AT A GLANCE
-  v2.7 15 December 2026 2.7.183  37 changes   Series, credit notes, QR, TDS, instalments
+  v2.7 19 December 2026 2.7.199  53 changes   Credit notes, TDS, instalments, purchases, GST to pay
   v2.6 7 December 2026  2.6.146  12 changes   Multi Manager: your own lists
   v2.5 5 December 2026  2.5.134  52 changes   Reminders, statements, quotations, recurring, reports
   v2.4 23 November 2026 2.4.82   46 changes   Friendlier: payments, settings, plain words
@@ -19,8 +19,25 @@ VERSIONS AT A GLANCE
   v2.0 6 November 2026  2.0.7     7 changes   The whole app rebuilt
   v1.5 22 October 2026  1.5.2                 Starting point of this record (Tkinter build)
 ----------------------------------------------------------------------------------------------------
-v2.7 | 15 December 2026 | newest build 2.7.183 | 37 changes
-Number series, credit notes, Recycle Bin, exact-amount QR, TDS, instalments, event details
+v2.7 | 19 December 2026 | newest build 2.7.199 | 53 changes
+Number series, credit notes, Recycle Bin, QR, TDS, instalments, events, purchases, accountant pack
+19 December 2026 - builds 2.7.184 to 2.7.199: stage C, purchases, GST to pay and the Accountant Pack
+  2.7.199  Report PDF tables keep the Total row with the last row; it is never alone on a page.
+  2.7.198  Keys Ctrl+Shift+U (Purchases) and Ctrl+Shift+E (Accountant Pack); Help has a new topic.
+  2.7.197  Reports arrows reach back to the oldest date and forward to the newest, purchases too.
+  2.7.196  Reports spreadsheet and PDF add Purchases and GST To Pay when you have purchases.
+  2.7.195  Reports: Purchases and Accountant Pack buttons; wording shrinks in a small window.
+  2.7.194  Reports: a fifth box, GST To Pay, and two new lists, Purchases and GST To Pay.
+  2.7.193  Purchases page: search, period filter, Recycle Bin, Undo; Ctrl+N, Ctrl+F, Ctrl+Z.
+  2.7.192  Purchase window: CGST+SGST or IGST from the two GSTINs, a credit switch, known suppliers.
+  2.7.191  Accountant Pack: one spreadsheet file (.xlsx) with every table; prints one page wide.
+  2.7.190  A To check list for your accountant: what Vyaprix could not decide by itself.
+  2.7.189  GSTR-1 style tables: B2B, B2C large and small, credit notes, nil rated, HSN, documents.
+  2.7.188  GST to pay: sales GST less credit notes, minus purchases GST, in the order the law sets.
+  2.7.187  Recycle Bin also keeps deleted purchases; Bring Back restores them.
+  2.7.186  The same bill number from the same supplier is caught; you are asked before saving.
+  2.7.185  Purchases: bills and credit notes from suppliers, with GST by rate and the GST credit.
+  2.7.184  Data format 5: older data upgrades by itself after a safety copy; 2.7.183 refuses it.
 15 December 2026 - builds 2.7.163 to 2.7.183: stage B, event work, TDS and the QR code
   2.7.183  Cancel Invoice refuses when TDS is recorded; Help adds deposit, TDS and QR topics.
   2.7.182  Repeat This Invoice moves plan dates on; TDS, event details and payments are not copied.
@@ -240,7 +257,7 @@ Rebuilt for a sharper, faster app
 FOR THE DEVELOPER   (not needed by users; delete this part before publishing the file online)
 ====================================================================================================
 Recording the next build
-  - Next build: 2.7.184. A new version (v2.8) would start at 2.8.184: the last part only counts up.
+  - Next build: 2.7.200. A new version (v2.8) would start at 2.8.200: the last part only counts up.
   - Change APP_VERSION, APP_BUILD_VERSION and APP_RELEASE_DATE in section 1 of Vyaprix.py, add one
     short line per change here (newest first, about 90 characters, plain words), update the top
     lines and the table. Keep this file compact.
@@ -251,62 +268,69 @@ Recording the next build
 
 Version 2.7 is handed over in stages
   - Stage A (builds 2.7.147 to 2.7.162) was handed over on 13 December 2026: number series, credit
-    notes, cancel invoice, Recycle Bin.
-  - Stage B is this file (builds 2.7.163 to 2.7.183): exact-amount UPI QR, TDS received, payment
-    plans (a booking deposit and instalments with their own due dates), event date and venue,
-    reminders per instalment.
-  - Still to come in v2.7, none of it in this file: C accountant pack (GSTR-1-style export,
-    purchases, input GST, tax payable); D customer defaults, custom invoice fields, A5 and 80 mm
-    sizes, Bill of Supply, Excel import; E dashboard charts and a What's New link. Regional-language
-    invoices are likely to be declined: reportlab does not shape complex scripts such as Devanagari
-    (to be checked before saying so for good).
+    notes, cancel invoice, Recycle Bin. Stage B (builds 2.7.163 to 2.7.183) on 16 December 2026:
+    exact-amount UPI QR, TDS received, payment plans, event date and venue, reminders per
+    instalment.
+  - Stage C is this file (builds 2.7.184 to 2.7.199): purchases, the GST to pay, the GSTR-1 style
+    tables and the Accountant Pack.
+  - Still to come in v2.7, none of it in this file: D customer defaults, custom invoice fields, A5
+    and 80 mm sizes, Bill of Supply, Excel import; E dashboard charts and a What's New link.
+    Regional-language invoices are likely to be declined: reportlab does not shape complex scripts
+    such as Devanagari (to be checked before saying so for good).
 
-Inside build 2.7.183 (stage B, builds 2.7.163 to 2.7.183)
-  - One file, no new package, nothing removed. The upgrade only adds: it changes no invoice,
-    quotation, client, item, payment or setting.
-  - Data format 4 (PRAGMA user_version = 4), set inside the single _init_db transaction after a copy
-    Vyaprix-before-upgrade-<time>.db: invoices gain tds_total, event_date, event_venue, plan (the
-    parts as text: name, share, amount, due date) and next_due, added after credit_total so that the
-    spreadsheet export keeps every earlier column where it was; payments gain tds (REAL NOT NULL
-    DEFAULT 0); quotations gain event_date, event_venue and plan. Build 2.7.162 and older refuse a
-    format 4 file in plain words (DatabaseTooNewError); validate_import_database accepts 4 and
-    older, so files and backups of 2.4.82, 2.5.134, 2.6.146 and 2.7.162 open and restore.
-  - One rule closes an invoice: DatabaseManager.settle_invoice(grand_total, credit, paid, tds)
-    returns (status, balance, advance, credit_used). The database (_recompute_one), the invoice
-    form, the printed invoice (PDFGenerator._position) and the hover tips on the Invoices page all
-    call it, so they cannot disagree. TDS counts towards the invoice but is not money received
-    (invoices.total_paid and 'Received So Far' leave it out; get_dashboard_stats has total_tds and
-    the card says so).
-  - Payment plans: plan_fit keeps the parts adding up to the total when it changes; plan_progress
-    puts money, TDS and credit notes against the first part, then the next; invoices.next_due is the
-    date of the first part not yet covered, and overdue lists, sorting and the Due On column use it
-    (else due_date). The form and Make Invoice move a due date that is earlier than the last part to
-    that part. Make Invoice carries plan and event over and moves a part that would fall before the
-    invoice date to that date. invoice_dues() gives owed, due now, next date and the late parts.
-  - Reminders: group_overdue_by_client adds up late_amount (the late parts only) and goes by
-    late_since; build_reminder_message names the part (for example Booking deposit) after the
-    invoice number. An invoice without a plan gets exactly the old wording and figures.
-  - Exact-amount QR: upi_pay_link builds upi://pay (pa, pn of at most 30 characters, am, cu=INR,
-    tn=Invoice <number>) and reportlab's own QrCodeWidget (level M) draws it: no new package, no
-    network. It is drawn only when Settings > Payment's switch is on (default), the UPI ID is valid
-    and not the sample one, the currency symbol is a rupee, the invoice has something left to pay
-    and is not a sample. The amount is the smaller of the balance and what is due now (the whole
-    balance without a plan). Your uploaded QR picture stays as the fallback. Quotations, statements
-    and credit notes never print it.
-  - Printed documents: new rows appear only when there is something to show (event line, Payment
-    Schedule, Credit Notes, TDS Deducted, TDS column), so an invoice without them prints exactly as
-    before. Statements get a TDS line, 'TDS deducted by the customer' in the activity and a closing
-    balance that matches every invoice.
-  - Screens: the event and plan card on the invoice and quotation forms (hidden on credit notes and
-    recurring invoices), PaymentPlanDialog, the TDS link and box in RecordPaymentDialog, the TDS
-    switch and column in the form's payment rows, the Due On column and its tips, the note on the
-    Received So Far card, the switch in Settings. Repeat This Invoice moves plan dates by the days
-    between the old and the new invoice date and leaves TDS, event details and payments behind.
-    Cancel Invoice refuses while TDS is recorded.
-  - Fault of stage A found and fixed here: the printed invoice and the invoice form ignored credit
-    notes (the Invoices page owed 500.00, the PDF said 800.00). Both now use settle_invoice. Found
-    by review: the dashboard cards did not add up once TDS was recorded; the Received card now notes
-    the TDS.
+Inside build 2.7.199 (stage C, builds 2.7.184 to 2.7.199)
+  - One file, no new package, nothing removed. The upgrade only adds one table: it changes no
+    invoice, quotation, client, item, payment or setting. The Accountant Pack is a .xlsx written
+    with the standard library's zipfile (write_xlsx); no spreadsheet package was added.
+  - Data format 5 (PRAGMA user_version = 5), set inside the single _init_db transaction after a copy
+    Vyaprix-before-upgrade-<time>.db: one new table, purchases (kind bill or credit_note, supplier,
+    supplier GSTIN, bill number and date, GST type, the lines as text, taxable, cgst, sgst, igst,
+    total, a claim flag, a note), indexed by date and supplier. Build 2.7.183 and older refuse a
+    format 5 file in plain words (DatabaseTooNewError); validate_import_database accepts 5 and
+    older, so files and backups of 2.4.82, 2.5.134, 2.6.146, 2.7.162 and 2.7.183 open and restore.
+  - Purchases: a purchase is lines (what, taxable value, rate). purchase_figures works the tax out
+    line by line in Decimal: CGST and SGST equal, IGST their sum, as everywhere in Vyaprix; a
+    supplier's credit note has every figure below zero. The window picks CGST+SGST or IGST from the
+    two state codes (the first two digits of the GSTINs) and lets you change it; the credit switch
+    starts on only when the supplier's GSTIN is valid, and a bill whose switch is off is kept but
+    not claimed. The same supplier and bill number asks 'Save this one as well?'
+    (find_purchase_duplicate): it is not refused. Deleted purchases go to the Recycle Bin with
+    invoices and clients.
+  - GST to pay (build_tax_payable, gst_set_off): the GST on sales with credit notes taken off
+    (reverse-charge invoices are left out and counted separately; credit notes beyond the sales
+    count as nothing), less the credit on purchases that are claimed. Credit is used in the order
+    the GST law sets: IGST credit against IGST, then CGST, then SGST; CGST credit against CGST, then
+    IGST; SGST credit against SGST, then IGST; CGST and SGST credit never pay each other, so the
+    result can differ from a plain subtraction. A supplier's credit notes beyond the bills become
+    tax to give back. check_tax_payable checks that the figures add up. One period at a time: credit
+    left over is shown, never carried forward.
+  - GSTR-1 style tables (build_gstr1): b2b, b2cl (inter-State, no GSTIN, above B2CL_LIMIT of Rs.
+    1,00,000, the limit since 1 August 2024: a constant to check against the rules in force), b2cs
+    (by place and rate, credit notes taken off), cdnr, cdnur, exemp, hsn(b2b), hsn(b2c) and docs,
+    named and ordered like the portal's tables. Their totals are compared with the Reports page and
+    the pack says Yes or lists the difference. A 'To check' sheet lists what Vyaprix cannot decide
+    by itself (nil-rated sales that may be exempt or non-GST, and so on).
+  - Accountant Pack (write_accountant_pack): Summary, To check, the tables above, Purchases and Tax
+    payable. Real numbers and dates, column widths, heading rows kept on screen, printed on A4
+    landscape one page wide. The Summary repeats the Reports page's figures and says whether the
+    tables agree with them.
+  - Screens: Purchases page (reached from Reports; search, period filter, Recycle Bin, Undo,
+    Ctrl+Z), the Purchase window, and on Reports a fifth box (GST To Pay, dark writing on the amber
+    box), the lists Purchases and GST To Pay, the buttons Purchases and Accountant Pack, and
+    Ctrl+Shift+U / Ctrl+Shift+E. In small windows the figures shrink in steps (a new 11 px size fits
+    amounts up to about 1,000 crore), buttons take shorter words and the notes and the Period line
+    pick a shorter wording. The Reports arrows reach the dates of purchases too (get_report_dates).
+    Every manager page's hint line is now cut with '...' instead of being clipped.
+  - Reports output: the spreadsheet (CSV) and the PDF add Purchases and GST To Pay only when the
+    period has purchases, so a report without purchases is as before. In the PDF every table of the
+    Sales and GST report keeps its last row together with its Total row (NOSPLIT), the three older
+    tables too.
+  - Found and fixed in stage C testing: the Reports page cut off the Period line, the GST charged
+    note, the subtitle and the Purchases summary line in the smallest windows; the amber box had
+    white writing at about 1.95 to 1 contrast; a report PDF could leave a Total row alone on a page.
+    Observation, not changed: the four older coloured boxes (Dashboard and Reports) keep white
+    writing; in the worst of the eight looks each reads between 2.07 to 1 and 2.93 to 1 (guidance
+    asks 4.5 to 1); darker box colours would fix it.
 
 Packages (tested at exactly these versions; pin them, ideally with hashes)
   - Python 3.15.0b4, a beta (PEP 810 lazy import: older Pythons cannot read the program; test again
@@ -314,7 +338,7 @@ Packages (tested at exactly these versions; pin them, ideally with hashes)
     6.12.0, reportlab 5.1.0, pypdf 7.1.1, python-barcode 0.16.1, pillow 13.0.0, charset-normalizer
     3.5.2. No package changed since build 2.6.146 and none was added.
   - Known vulnerabilities: pip-audit could not be installed here, so PyPI's own vulnerability data
-    (the source pip-audit reads by default) was read for these exact versions on 15 December 2026:
+    (the source pip-audit reads by default) was read for these exact versions on 19 December 2026:
     none listed for any of them. New advisories appear all the time: run pip-audit before every
     release.
 
@@ -322,13 +346,13 @@ Data location - decide before the Microsoft Store
   - All data is in one shared folder, C:\Users\Public\EllowDigital\Vyaprix (PUBLIC variable):
     Vyaprix.db, config.json (+ .bak) and the folders invoices, quotations, statements, reports,
     logs, backups, damaged, assets and fonts. This build moves nothing. The Multi Manager lists,
-    number series, credit notes, the Recycle Bin, TDS, payment plans and event details are rows of
-    Vyaprix.db, so backups carry them and everyone using the folder shares them.
+    number series, credit notes, the Recycle Bin, TDS, payment plans, event details and purchases
+    are rows of Vyaprix.db, so backups carry them and everyone using the folder shares them.
   - Privacy: the Public folder is readable by every Windows account on the computer (check with
     icacls) and stays after an uninstall (test it). Nothing is encrypted; Store policy 10.5.4 asks
     for modern cryptography for stored personal information, and BitLocker does not separate
-    accounts. The Recycle Bin keeps deleted customers and invoices inside the same file until it is
-    emptied.
+    accounts. The Recycle Bin keeps deleted customers, invoices and purchases inside the same file
+    until it is emptied.
   - Choice: keep it shared (staff share one set of invoices) or give each account its own folder,
     for example %LOCALAPPDATA%\EllowDigital\Vyaprix (private, removed by an uninstall). To move:
     COPY, run the data check on the copy, switch, keep the old folder until the owner confirms. Not
@@ -336,7 +360,7 @@ Data location - decide before the Microsoft Store
 
 Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run on Windows)
   - Nothing here says Vyaprix is, or will be, certified or accepted by the Store.
-  - Package version has four parts and the Store reserves the last (use 2.7.183.0). Name and
+  - Package version has four parts and the Store reserves the last (use 2.7.199.0). Name and
     Publisher must match Partner Center. A Python program must first be made a Windows program
     (PyInstaller, Nuitka) carrying the assets and fonts folders, normally with runFullTrust: not
     checked against Microsoft's pages, so check when the manifest is written.
@@ -350,56 +374,58 @@ Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run
     Run the Windows App Certification Kit on the packaged app (Windows 10 or 11); it was not run
     here.
 
-What was tested for build 2.7.183 (final file; Linux, Python 3.15.0b4, PySide6 6.12.0, offscreen)
-  - Full test script 119 of 119: the 119 of build 2.7.162, of which three were changed for the new
-    last columns of the invoice table and of the export (five more after stage A's four).
-  - Checks written for stage B, each run against the final file: database 134 of 134 (TDS, plans,
-    event details, overdue per instalment, the exact-amount link, credit notes with plans and TDS,
-    the Recycle Bin; files of builds 2.7.162, 2.6.146, 2.5.134 and 2.4.82 upgrade with every figure
-    unchanged; build 2.7.162 refuses the new file in plain words); invoice and quotation forms, plan
-    window, Record Payment 65; reminders, Overdue list, Due On, dashboard, duplicate, cancel, Help,
-    Settings 64; printed documents 71 of 71 (the QR codes were drawn to a picture and read back with
-    a decoder: UPI ID, amount, invoice number).
-  - Stage A's own checks, run again on this file: screen checks 258 of 258 and version 2.7 database
-    checks 214 of 214 (format numbers changed for format 4).
+What was tested for build 2.7.199 (final file; Linux, Python 3.15.0b4, PySide6 6.12.0, offscreen)
+  - Full test script 119 of 119 (the 119 of stage B; the Reports checks were changed for the fifth
+    box, the two new lists and the new buttons).
+  - Checks written for stage C, each run against the final file: database 178 of 178 (purchases, the
+    Recycle Bin, duplicates, the GST to pay on hand-worked figures, every GSTR-1 table against the
+    Reports page, the pack read back, files of builds 2.7.183, 2.7.162, 2.6.146, 2.5.134 and 2.4.82
+    upgrade with every figure unchanged, build 2.7.183 refuses the new file in plain words);
+    Purchases page and window, Reports page, pack button, shortcuts, Help 98; the report PDF cut
+    over many pages 141 of 141 (no Total row alone on a page, headings repeat, every row once).
+  - Stage A and B checks, run again on this file: database checks for 2.7 214 of 214 and for stage B
+    134 of 134; screen checks 258 of 258 (stage A) and 65 + 64 (stage B); printed documents 71 of 71
+    (the QR codes read back with a decoder). Format numbers in the older database checks were
+    changed for format 5.
   - Start-up scenarios 48 of 48; one-copy-at-a-time 17 of 17; database scenarios 61 of 61; list
     checks at database level 90 of 90.
-  - Two 150-round runs through every page and window, now also with a plan invoice carrying TDS and
-    an event: its payment with TDS, the overdue list and a reminder, a printed invoice with the
-    exact-amount QR, the plan window, Record Payment, both reminder windows and the event and plan
-    card on both forms in every round. The counts of widgets, windows, Qt objects, timers, workers,
-    open files and database connections stayed exactly flat from the first round to the last in run
-    1. In run 1 the memory the process holds grew about 11.4 MB (95 KB a round); in run 2 (memory
-    allocator trimmed) about 10.8 MB (93 KB a round).
+  - Two 150-round runs through every page and window, now also writing down, searching, deleting,
+    restoring and purging purchases, opening the Reports lists, saving the spreadsheet, the PDF and
+    the pack in every round. The counts of widgets, windows, Qt objects, timers, workers, open files
+    and database connections stayed exactly flat from the first round to the last in run 1. In run 1
+    the memory the process holds grew about 13.7 MB (125 KB a round); in run 2 (memory allocator
+    trimmed) about 13.5 MB (119 KB a round).
   - 22 of 22 test invoice PDFs (every look and status, a 70-line invoice, odd data) are
-    byte-identical to build 2.7.162's (the same version, build and date set in both, the
-    exact-amount QR switched off); opening time about 1670 ms against 1630 ms (average of three runs
-    each).
-  - Text clipping sweep of 12 pages and forms, the two forms filled in with an event, a plan and TDS
-    at long names, five new windows and the six Settings pages, in the light and dark looks and at a
-    150 percent display scale: 0 clipped labels.
+    byte-identical to build 2.7.183's (the same version, build and date set in both); opening time
+    about 1980 ms against 1880 ms (average of three runs each; runs of the same file differed by up
+    to 400 ms, so the difference is within that spread).
+  - Text clipping sweep of 14 pages and forms (now with Purchases, its window and Reports at
+    ordinary, one-crore, ten-crore and hundred-crore amounts in four window sizes), in the light and
+    dark looks and at a 150 percent display scale: 0 clipped labels. Contrast of the five Reports
+    boxes measured on the drawn pictures in all eight looks: GST To Pay 5.46 to 1 or better.
   - pyflakes: only two unused imports (QFormLayout, QTabWidget), both there before; attribute and
     call check: four findings, all names that the reportlab canvas provides itself (_startPage,
     _pageNumber).
-  - Not tested (needs Windows or real devices): a phone scanning the QR code from a screen or a
-    printed page, real Public-folder permissions, the pipe in a package, 125 / 150 / 200 percent
-    scaling on a real screen, a real printer, Narrator, antivirus, a restart or real power cut
-    during a save, the Windows program, MSIX package, install / uninstall, the Certification Kit, a
-    Store submission. The longest run lasted minutes, not days.
+  - Not tested (needs Windows or real devices): Microsoft Excel opening the pack (it was read back
+    with a spreadsheet library and converted by LibreOffice), the tables in the real GST portal or
+    its offline tool, a phone scanning the QR code, real Public-folder permissions, the pipe in a
+    package, 125 / 150 / 200 percent scaling on a real screen, a real printer, Narrator, antivirus,
+    a restart or real power cut during a save, the Windows program, MSIX package, install /
+    uninstall, the Certification Kit, a Store submission. The longest run lasted minutes, not days.
 
 Known limits and next steps
   1. Decide the data location and encryption questions before any Store submission: the biggest open
      risk.
   2. Build the package on Windows; run the Certification Kit and the two-launch test; fix what they
      report.
-  3. Run for days on real Windows and watch memory in Task Manager (Linux: about 11 MB over the 150
-     rounds, about 93 KB a round, every window, timer and worker count flat; that points at Qt, not
+  3. Run for days on real Windows and watch memory in Task Manager (Linux: about 14 MB over the 150
+     rounds, about 119 KB a round, every window, timer and worker count flat; that points at Qt, not
      the program).
   4. Two Windows accounts open at once share the data: saves are all or nothing and wait up to ten
      seconds; an open page shows what it read when it opened.
   5. Sign the program and package for copies given out outside the Store.
-  6. Credit notes, cancelling, Number series, the payment plan window, the event and plan card, the
-     TDS boxes and the reminder windows were driven by test scripts on a simulated screen; nobody
+  6. Credit notes, Number series, payment plans, TDS, the Purchases page and window, the Reports
+     page and the Accountant Pack button were driven by test scripts on a simulated screen; nobody
      has used them by hand on real Windows, with a screen reader or at a high display scale. Do that
      before handing the build out.
   7. Credit notes, cancelling, TDS and GST: the program follows the usual practice (a credit note
@@ -413,12 +439,27 @@ Known limits and next steps
      the amount due on the day the PDF was made: print or send the invoice again after a payment.
   10. A customer statement still ages an invoice that has a payment plan by the invoice's last due
      date; the Invoices page, the reminders and the Overdue list go part by part.
+  11. The GSTR-1 style tables follow the portal's table names and column order as known when this
+     was written, but were never loaded into the real GST portal or its offline tool. Treat the pack
+     as a working file: your accountant decides how each sale is reported and files the return.
+     Check B2CL_LIMIT and the rate rules against the rules in force.
+  12. Purchases are plain bills and credit notes: no reverse-charge purchases, imports,
+     blocked-credit rules (beyond the credit switch), matching with the suppliers' own filings
+     (GSTR-2B) or credit brought forward from an earlier period. The GST to pay is a working figure
+     for one period; your accountant confirms it.
+  13. The pack was never opened in Microsoft Excel. If Excel ever reports a problem with it,
+     write_xlsx is the place to look (it writes the .xlsx XML by hand).
+  14. Contrast: white writing on the four older coloured boxes reads between 2.07 to 1 and 2.93 to 1
+     in the worst of the eight looks; WCAG AA asks for 4.5 to 1. Darker box colours (or dark writing
+     as on GST To Pay) would fix it for people with weak sight.
 
-Build 2.7.162 (stage A, 13 December 2026), as handed over
-  - Builds 2.7.147 to 2.7.162; one file, no new package; data format 3. Tested then: full script 119
+Build 2.7.183 (stage B, 16 December 2026), as handed over
+  - Builds 2.7.163 to 2.7.183; one file, no new package; data format 4: exact-amount UPI QR, TDS
+    received, payment plans, event date and venue, reminders per instalment; one rule
+    (settle_invoice) closes an invoice on every screen and in the PDF. Tested then: full script 119
     of 119, start-up 48 of 48, one-copy 17 of 17, database 61 of 61, list checks 90 of 90, version
-    2.7 database checks 209 of 209, screen checks 258 of 258, two 150-round runs (memory +7 MB,
-    about 70 KB a round), 22 PDFs identical to build 2.6.146. Stage B found one fault in it, fixed
-    in build 2.7.181: printed invoices and the invoice form ignored credit notes.
+    2.7 database checks 214 of 214, stage B database checks 134 of 134, screen checks 258 + 65 + 64,
+    printed documents 71 of 71, two 150-round runs (memory about 11 MB over the run, 93 KB a round),
+    22 PDFs identical to build 2.7.162.
 
 End of file.
