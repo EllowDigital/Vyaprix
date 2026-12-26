@@ -47,8 +47,10 @@ lazy import subprocess
 lazy import tempfile
 lazy import threading
 lazy import time
+lazy import unicodedata
 lazy import urllib.parse
 lazy import webbrowser
+lazy import xml.etree.ElementTree as ElementTree
 lazy import zipfile
 
 # --- GUI Dependencies (PySide6 / Qt) ---
@@ -77,7 +79,7 @@ from PySide6.QtWidgets import (
 lazy from reportlab.lib import colors
 lazy from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 lazy from reportlab.lib.fonts import addMapping
-lazy from reportlab.lib.pagesizes import A4, landscape
+lazy from reportlab.lib.pagesizes import A4, A5, landscape
 lazy from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 lazy from reportlab.lib.units import cm
 lazy from reportlab.lib.utils import simpleSplit
@@ -134,8 +136,8 @@ else:
 # build to that file.
 APP_NAME: str          = "Vyaprix"
 APP_VERSION: str       = "v2.7"
-APP_BUILD_VERSION: str = "2.7.199"
-APP_RELEASE_DATE: str  = "19 December 2026"
+APP_BUILD_VERSION: str = "2.7.225"
+APP_RELEASE_DATE: str  = "26 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 
 APP_ATTRIBUTION: str = (
@@ -409,6 +411,89 @@ def ensure_pdf_fonts() -> str:
     return PDF_FONT
 
 
+# ---- letters a printed PDF cannot show properly ---------------------------------------------------------------------- #
+#: Scripts whose letters must be joined, reordered or turned around before they can be printed (the Hindi "i" sign goes before
+#: the letter it follows, many letters fuse into one). The PDF engine draws every letter on its own, so even where the font has
+#: the letters (it has Hindi's) the words come out spelled wrongly. Hebrew to Sinhala (Arabic, Hindi, Bengali, Tamil ...), Thai to
+#: Tibetan, Myanmar, Khmer and Mongolian, the Hindi extensions and the Arabic and Hebrew special forms.
+_NEEDS_JOINING = ((0x0590, 0x0DFF), (0x0E00, 0x0FFF), (0x1000, 0x109F), (0x1780, 0x18AF), (0x1CD0, 0x1CFF),
+                  (0xA8E0, 0xA8FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF))
+_PDF_LETTERS: Optional[Any] = None          # the letters the invoice font can draw (something `in` works on); None until looked up
+UNPRINTABLE_WORDS_MAX = 200                 # looking for more than this many would only slow a long import down
+
+
+def _pdf_letters() -> Any:
+    """The letters the invoice font can draw. The Helvetica stand-in (used when the font files are missing) draws Western letters
+    only. When this cannot be found out, every letter counts as drawable: better no warning than a false one."""
+    global _PDF_LETTERS
+    if _PDF_LETTERS is None:
+        try:
+            if ensure_pdf_fonts() == "Helvetica":
+                letters = set(range(32, 127))
+                for byte in range(128, 256):
+                    try:
+                        letters.add(ord(bytes([byte]).decode("cp1252")))
+                    except UnicodeDecodeError:
+                        pass
+                _PDF_LETTERS = letters
+            else:
+                _PDF_LETTERS = pdfmetrics.getFont(PDF_FONT).face.charToGlyph
+        except Exception:
+            logger.warning("Could not look up the letters of the invoice font", exc_info=True)
+            _PDF_LETTERS = range(0x110000)
+    return _PDF_LETTERS
+
+
+def _cannot_print(char: str) -> bool:
+    """True when `char` would be left out of a PDF or printed wrongly."""
+    code = ord(char)
+    if code < 0x80 or char.isspace() or 0xFE00 <= code <= 0xFE0F or unicodedata.category(char) in ("Cc", "Cf"):
+        return False                        # plain letters and digits, spaces, line breaks, joiners: nothing to go wrong
+    return any(low <= code <= high for low, high in _NEEDS_JOINING) or code not in _pdf_letters()
+
+
+def unprintable_words(*texts: Any) -> List[str]:
+    """The words in `texts` that a printed PDF cannot show properly, each once and in the order they come: words with letters that
+    are left out (Tamil, Bengali, emoji ...) or joined wrongly (Hindi). Empty when everything prints well. Anything that is not
+    text is skipped."""
+    found: List[str] = []
+    for text in texts:
+        if not isinstance(text, str) or text.isascii():
+            continue                        # (the usual case, and the quick one: nothing but plain letters)
+        for word in text[:20000].split():
+            if not word.isascii() and word not in found and any(_cannot_print(char) for char in word):
+                found.append(word)
+                if len(found) >= UNPRINTABLE_WORDS_MAX:
+                    return found
+    return found
+
+
+def strings_in(*things: Any) -> List[str]:
+    """Every piece of text inside `things` (texts, and lists, tuples or dictionaries holding texts)."""
+    out: List[str] = []
+    for thing in things:
+        if isinstance(thing, str):
+            out.append(thing)
+        elif isinstance(thing, dict):
+            out.extend(strings_in(*thing.values()))
+        elif isinstance(thing, (list, tuple)):
+            out.extend(strings_in(*thing))
+    return out
+
+
+def print_warning(*texts: Any) -> str:
+    """"" when everything in `texts` prints well on a PDF; otherwise one short sentence naming the first word that does not."""
+    words = unprintable_words(*texts)
+    if not words:
+        return ""
+    first = words[0] if len(words[0]) <= 12 else words[0][:11] + "\u2026"
+    more = len(words) - 1
+    extra = ""
+    if more:
+        extra = " and more words" if len(words) >= UNPRINTABLE_WORDS_MAX else f" and {more} more {'word' if more == 1 else 'words'}"
+    return f"\u201c{first}\u201d{extra} cannot be printed properly on a PDF."
+
+
 # =============================================================================
 #  6. UI CONSTANTS & FORMATTING
 # =============================================================================
@@ -586,6 +671,7 @@ def get_default_config() -> Dict[str, Any]:
                             "default_terms": "",                # terms & conditions every new invoice starts with
                             "template": "classic",              # the invoice look (see PDF_TEMPLATES)
                             "accent_color": "",                 # brand colour for the templates that take one ("" = the template's own)
+                            "paper": "a4",                      # the paper a new invoice prints on: a4, a5 or receipt (80 mm)
                             "status_watermark": True},          # the faint PAID / BALANCE DUE ... stamp across the page
         "currency_symbol": "₹",
         "animations": True,                 # smooth movement: the sliding menu, fading pages, pop-up messages
@@ -950,6 +1036,7 @@ QUOTE_VALID_CHOICES: List[Tuple[str, int]] = [("7 days", 7), ("15 days", 15), ("
 # data file has not been read (or cannot be read).
 KIND_UNIT, KIND_GST, KIND_TERMS, KIND_METHOD, KIND_NOTE, KIND_CONDITIONS = (
     "unit", "gst_rate", "payment_terms", "payment_method", "saved_note", "saved_terms")
+KIND_FIELD = "extra_detail"             # the extra details printed with the other details of a document (a booking number ...)
 
 #: What a payment method asks for in the "Reference" box of a payment: key -> (how the choice is worded in the editor,
 #: (caption, hint shown in the empty box, digits only, longest entry), or None when no box is shown at all).
@@ -980,6 +1067,7 @@ STANDARD_PAYMENT_TERMS: List[Tuple[str, str]] = [
     ("Advance payment", "0"),
 ]
 UNIT_NAME_MAX, GST_NAME_MAX, TERM_NAME_MAX, METHOD_NAME_MAX, TITLE_MAX = 14, 6, 60, 24, 40
+FIELD_LABEL_MAX, FIELD_VALUE_MAX, FIELD_MAX_COUNT = 24, 60, 6        # extra details: the longest label, the longest entry, how many
 MEANING_MAX, NOTE_TEXT_MAX, CONDITIONS_TEXT_MAX, TERM_DAYS_MAX = 40, 600, 2000, 365
 
 
@@ -1058,6 +1146,15 @@ LIST_SPECS: Tuple[ListSpec, ...] = (
         ("Title", "Terms & conditions", ""),
         extra_caption="Terms & conditions", extra_hint="The words printed on the invoice", extra_max=CONDITIONS_TEXT_MAX,
         extra_input="paragraph", extra_required=True),
+    ListSpec(
+        KIND_FIELD, "Extra details", "Extra details on documents",
+        "Details of your own to print on your invoices and quotations, such as a booking number, a vehicle number or a site "
+        "name. Each one gets a box on the invoice form. A box you leave empty prints nothing.",
+        "extra detail", "an extra detail", "Label", "e.g. Booking ID", FIELD_LABEL_MAX, ("Label", "Usual entry", "Used on invoices"),
+        extra_caption="Usual entry (optional)", extra_hint="e.g. Standard package", extra_max=FIELD_VALUE_MAX, extra_input="text",
+        extra_help="Filled in for you on every new document, and you can change it each time. Leave it empty to type it in "
+                   "each time.",
+        note=f"You can have up to {FIELD_MAX_COUNT} extra details. Renaming one does not change documents you have already made."),
 )
 LIST_KINDS: Tuple[str, ...] = tuple(spec.kind for spec in LIST_SPECS)
 LIST_SPEC_BY_KIND: Dict[str, ListSpec] = {spec.kind: spec for spec in LIST_SPECS}
@@ -1128,7 +1225,7 @@ def clean_list_entry(kind: str, name: Any, extra: Any = "") -> Tuple[str, str, s
     elif spec.extra_input == "text":
         second = _one_line(second)
         if len(second) > spec.extra_max:
-            return "", "", f"The meaning can have at most {spec.extra_max} characters."
+            return "", "", f"The {'usual entry' if kind == KIND_FIELD else 'meaning'} can have at most {spec.extra_max} characters."
     else:
         second = ""
     return clean, second, ""
@@ -1209,6 +1306,11 @@ def payment_reference_spec(mode: Any) -> Optional[Tuple[str, str, bool, int]]:
 def saved_texts(kind: str) -> List[ListEntry]:
     """The saved notes (KIND_NOTE) or saved terms (KIND_CONDITIONS) of the person, in their order."""
     return list(MANAGED.entries(kind))
+
+
+def extra_detail_entries() -> List[Tuple[str, str]]:
+    """The extra details the person set up in Multi Manager, as (label, usual entry), in their order."""
+    return [(entry.name, entry.extra) for entry in MANAGED.entries(KIND_FIELD)]
 
 #: GST state / union-territory codes (the first two digits of a GSTIN) -- the "place of supply" list
 INDIAN_STATES: List[Tuple[str, str]] = [
@@ -1573,12 +1675,141 @@ def quote_display_status(status: Optional[str], valid_until: Optional[str], toda
     return status
 
 
+# --- The paper a document prints on, the kind of bill, the extra details, and what a customer is usually billed ------------
+PAPER_A4, PAPER_A5, PAPER_RECEIPT = "a4", "a5", "receipt"
+PAPER_KEYS: Tuple[str, ...] = (PAPER_A4, PAPER_A5, PAPER_RECEIPT)
+PAPER_NAMES: Dict[str, str] = {PAPER_A4: "A4 page", PAPER_A5: "A5 page", PAPER_RECEIPT: "80 mm receipt"}
+#: the kind of bill: a tax invoice (the way every invoice has always been), or a Bill of Supply -- what a seller whose supplies are
+#: exempt from GST, or who is in the composition scheme, has to give instead of a tax invoice (no tax is charged on it)
+BILL_TAX, BILL_EXEMPT, BILL_COMPOSITION = "", "exempt", "composition"
+BILL_KINDS: Dict[str, str] = {BILL_TAX: "Tax Invoice", BILL_EXEMPT: "Bill of Supply (exempt)",
+                              BILL_COMPOSITION: "Bill of Supply (composition)"}
+#: the words a composition dealer has to print at the top of every bill of supply
+COMPOSITION_NOTICE = "Composition taxable person, not eligible to collect tax on supplies"
+#: the columns every kind of document (invoice, quotation, recurring invoice, credit note) has for them
+DOC_LOOK_COLUMNS: Tuple[str, ...] = ("bill_kind", "paper", "custom_fields")
+
+
+def bill_kind_of(data: Optional[Mapping[str, Any]]) -> str:
+    """The kind of bill a document is: BILL_EXEMPT or BILL_COMPOSITION for a Bill of Supply, else BILL_TAX ("")."""
+    kind = str((data or {}).get("bill_kind") or "").strip().lower()
+    return kind if kind in (BILL_EXEMPT, BILL_COMPOSITION) else BILL_TAX
+
+
+def is_bill_of_supply(data: Optional[Mapping[str, Any]]) -> bool:
+    return bool(bill_kind_of(data))
+
+
+def paper_for(config: Optional[Mapping[str, Any]], data: Optional[Mapping[str, Any]] = None,
+              allowed: Tuple[str, ...] = PAPER_KEYS) -> str:
+    """The paper a document prints on: its own choice, else the one picked in Settings, else A4. A kind of document that
+    cannot print on the chosen paper (a quotation or a credit note as a receipt, a statement or a report on anything but
+    A4) takes A4 instead -- `allowed` lists the papers it can print on."""
+    chosen = str((data or {}).get("paper") or "").strip().lower()
+    if chosen not in PAPER_KEYS:
+        chosen = str(((config or {}).get("pdf_settings") or {}).get("paper") or "").strip().lower()
+    return chosen if (chosen in PAPER_KEYS and chosen in allowed) else PAPER_A4
+
+
+def custom_field_pairs(raw: Any) -> List[Tuple[str, str]]:
+    """The extra details of a document as (label, entry) pairs: `raw` is the text kept in the data file (a JSON list of
+    [label, entry]) or a list of pairs. A pair without a label or without an entry is left out, every text is put on one line
+    and cut to its longest, and no more than FIELD_MAX_COUNT are kept."""
+    if isinstance(raw, (str, bytes)):
+        try:
+            raw = json.loads(raw) if str(raw).strip() else []
+        except ValueError:
+            raw = []
+    pairs: List[Tuple[str, str]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, Mapping):
+            label, value = item.get("label"), item.get("value")
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            label, value = item
+        else:
+            continue
+        label, value = _one_line(label)[:FIELD_LABEL_MAX].strip(), _one_line(value)[:FIELD_VALUE_MAX].strip()
+        if label and value and len(pairs) < FIELD_MAX_COUNT:
+            pairs.append((label, value))
+    return pairs
+
+
+def custom_fields_json(pairs: Any) -> str:
+    """The extra details as the text the data file keeps ("" when there are none)."""
+    rows = custom_field_pairs(pairs)
+    return json.dumps([[label, value] for label, value in rows], separators=(",", ":"), ensure_ascii=False) if rows else ""
+
+
+def clean_client_defaults(terms: Any = "", tax_rate: Any = None, discount: Any = 0, discount_type: Any = "amount"
+                          ) -> Tuple[Dict[str, Any], str]:
+    """What a customer is usually billed, ready for the data file: ({def_terms, def_tax_rate (None: no usual rate),
+    def_discount, def_discount_type ("amount" or "%")}, "") -- or ({}, a plain sentence saying what to correct)."""
+    words = _one_line(terms)
+    if len(words) > TERM_NAME_MAX:
+        return {}, f"The payment terms can have at most {TERM_NAME_MAX} characters."
+    rate: Optional[float] = None
+    if str(tax_rate if tax_rate is not None else "").strip() not in ("", "None"):
+        name = gst_rate_name(tax_rate)
+        if name is None:
+            return {}, "Please type the usual GST rate as a number between 0 and 100 (up to two decimals), or leave it empty."
+        rate = float(name)
+    kind = "%" if str(discount_type or "").strip().lower() in ("%", "percent", "per cent", "percentage") else "amount"
+    text = str(discount if discount is not None else "").replace(",", "").replace("%", "").strip()
+    try:
+        value = Decimal(text) if text else Decimal(0)
+    except (InvalidOperation, ValueError):
+        return {}, "Please type the usual discount as a number, or leave it empty."
+    if not value.is_finite():                                  # ("nan" and "inf" are not amounts)
+        return {}, "Please type the usual discount as a number, or leave it empty."
+    if value < 0:
+        return {}, "The usual discount cannot be below zero."
+    if kind == "%" and value > 100:
+        return {}, "A usual discount in per cent cannot be more than 100."
+    if value > Decimal("99999999.99"):
+        return {}, "That usual discount is too large."
+    return {"def_terms": words, "def_tax_rate": rate, "def_discount": float(value.quantize(Decimal("0.01"))),
+            "def_discount_type": kind}, ""
+
+
+def client_defaults_text(client: Optional[Mapping[str, Any]]) -> str:
+    """What a customer is usually billed, in a few words ("Net 15  ·  GST 5%  ·  10% off"), or "" when nothing is set."""
+    if not client:
+        return ""
+    parts: List[str] = []
+    if terms := _one_line(client.get("def_terms")):
+        parts.append(terms)
+    if client.get("def_tax_rate") is not None and str(client.get("def_tax_rate")).strip() != "":
+        parts.append(f"GST {safe_float(client.get('def_tax_rate')):g}%")
+    if (discount := safe_float(client.get("def_discount"))) > 0:
+        parts.append(f"{discount:g}% off" if str(client.get("def_discount_type") or "") == "%" else f"{fmt_money(discount)} off")
+    return "  ·  ".join(parts)
+
+
+def clean_document_look(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """A copy of the `data` of a document that is about to be saved, with the kind of bill, the paper and the extra details put
+    in order: a kind of bill or a paper that is not one of ours is the usual one ("") and the extra details are the text the
+    data file keeps. A Bill of Supply never charges GST, whatever else `data` says -- so what is saved, shown and printed can
+    never disagree. Keys the document does not have are not added."""
+    out = dict(data)
+    if "bill_kind" in out:
+        out["bill_kind"] = bill_kind_of(out)
+    if bill_kind_of(out):
+        out.update(is_gst_invoice=0, reverse_charge=0, tax_mode=TAX_MODE_OVERALL)
+    if "paper" in out:
+        paper = str(out["paper"] or "").strip().lower()
+        out["paper"] = paper if paper in PAPER_KEYS else ""
+    if "custom_fields" in out:
+        out["custom_fields"] = custom_fields_json(out["custom_fields"])
+    return out
+
+
 #: The columns a quotation and an invoice have in common (same names, same meaning): what is copied when a quotation
 #: is turned into an invoice, and what the quotation form saves.
 QUOTE_SHARED_COLUMNS: Tuple[str, ...] = (
     "bill_to", "client_contact", "client_gstin", "your_name", "your_contact", "items", "tax_rate", "payment_terms",
     "is_gst_invoice", "global_discount_value", "global_discount_type", "gst_type", "notes", "tax_mode", "round_off",
     "place_of_supply", "po_number", "reverse_charge", "customer_notes", "terms", "pdf_template", "print_extras",
+    "bill_kind", "paper", "custom_fields",
 )
 
 
@@ -2032,12 +2263,14 @@ def number_length_warning(number: str) -> str:
 # =============================================================================
 #  9. DATABASE LAYER
 # =============================================================================
-SCHEMA_VERSION: int = 5         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
+SCHEMA_VERSION: int = 6         # the layout of the data file, written inside it (PRAGMA user_version). Raise it when a build adds a
                                 # migration step to DatabaseManager._init_db; a build never opens a file with a higher number.
                                 # 1 = first numbered layout; 2 = adds the Multi Manager lists (table list_entries);
                                 # 3 = adds number series, credit notes, cancelled invoices and the recycle bin
                                 # 4 = adds TDS on payments, payment plans (instalments) and the event date and venue
                                 # 5 = adds purchases (the bills from suppliers, for the GST paid on them)
+                                # 6 = adds what a customer is usually billed (clients.def_*) and, on every kind of document, the
+                                #     kind of bill (Bill of Supply), the paper size and the extra details (DOC_LOOK_COLUMNS)
 RECYCLE_KEEP: int = 500         # how many deleted invoices and clients the recycle bin keeps (the newest ones)
 DB_BUSY_SECONDS: float = 10.0   # how long a save waits for another copy of Vyaprix that is saving at the very same moment
 AUTO_BACKUP_KEEP: int = 7       # how many daily automatic backups are kept
@@ -2309,6 +2542,17 @@ class DatabaseManager:
                     if col not in existing_catalog:
                         c.execute(f"ALTER TABLE catalog ADD COLUMN {col} {ctype}")
 
+                # --- clients: what the customer is usually billed (a new invoice for them starts with it) -----------------------
+                existing_clients = {r["name"] for r in c.execute("PRAGMA table_info(clients)").fetchall()}
+                for col, ctype in {
+                    "def_terms":         "TEXT DEFAULT ''",          # the payment term they usually get ('' = none)
+                    "def_tax_rate":      "REAL",                     # their usual GST rate (NULL = none)
+                    "def_discount":      "REAL DEFAULT 0",           # their usual overall discount ...
+                    "def_discount_type": "TEXT DEFAULT 'amount'",    # ... as an amount ('amount') or a share ('%')
+                }.items():
+                    if col not in existing_clients:
+                        c.execute(f"ALTER TABLE clients ADD COLUMN {col} {ctype}")
+
                 # --- payments table (multiple partial payments per invoice) -
                 c.execute("""
                     CREATE TABLE IF NOT EXISTS payments (
@@ -2498,6 +2742,17 @@ class DatabaseManager:
                 """)
                 c.execute("CREATE INDEX IF NOT EXISTS idx_credit_notes_invoice ON credit_notes(invoice_number)")
                 c.execute("CREATE INDEX IF NOT EXISTS idx_credit_notes_date    ON credit_notes(credit_note_date)")
+
+                # --- the kind of bill, the paper and the extra details: on every kind of document -----------------------------
+                for table in ("invoices", "quotations", "recurring_invoices", "credit_notes"):
+                    have_columns = {r["name"] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+                    for col, ctype in {
+                        "bill_kind":     "TEXT DEFAULT ''",          # '' = tax invoice | 'exempt' | 'composition' (a Bill of Supply)
+                        "paper":         "TEXT DEFAULT ''",          # '' = the paper Settings says | 'a4' | 'a5' | 'receipt'
+                        "custom_fields": "TEXT DEFAULT ''",          # JSON [[label, entry], ...]: extra details printed with the rest
+                    }.items():
+                        if col not in have_columns:
+                            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ctype}")
 
                 # --- recycle bin: what was deleted (an invoice with its payments and credit notes, or a client), kept as a
                 #     snapshot so it can be brought back. Only the newest RECYCLE_KEEP are kept.
@@ -2881,10 +3136,18 @@ class DatabaseManager:
                     contact=excluded.contact, gstin=excluded.gstin
                 """, (name, contact, gstin))
 
-    def upsert_client_by_id(self, client_id: Optional[int], name: str, contact: str, gstin: str) -> Tuple[bool, Optional[str]]:
-        """Used by the dedicated Clients manager screen -- supports renames."""
+    def upsert_client_by_id(self, client_id: Optional[int], name: str, contact: str, gstin: str,
+                            defaults: Optional[Mapping[str, Any]] = None) -> Tuple[bool, Optional[str]]:
+        """Used by the dedicated Clients manager screen -- supports renames. `defaults` is what the customer is usually billed
+        ({"terms", "tax_rate", "discount", "discount_type"}, see clean_client_defaults); left out, whatever is saved stays."""
         if not name.strip():
             return False, "Client name is required."
+        usual: Dict[str, Any] = {}
+        if defaults is not None:
+            usual, problem = clean_client_defaults(defaults.get("terms"), defaults.get("tax_rate"), defaults.get("discount"),
+                                                   defaults.get("discount_type"))
+            if problem:
+                return False, problem
         try:
             with closing(self._write_conn()) as c:
                 with c:
@@ -2895,11 +3158,13 @@ class DatabaseManager:
                     if dupe:
                         return False, f"A client named '{name}' already exists."
                     if client_id is None:
-                        c.execute("INSERT INTO clients (name, contact, gstin) VALUES (?,?,?)",
-                                  (name, contact, gstin))
+                        columns = ["name", "contact", "gstin", *usual]
+                        c.execute(f"INSERT INTO clients ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+                                  [name, contact, gstin, *usual.values()])
                     else:
-                        c.execute("UPDATE clients SET name=?, contact=?, gstin=? WHERE id=?",
-                                  (name, contact, gstin, client_id))
+                        sets = ["name=?", "contact=?", "gstin=?", *(f"{key}=?" for key in usual)]
+                        c.execute(f"UPDATE clients SET {', '.join(sets)} WHERE id=?",
+                                  [name, contact, gstin, *usual.values(), client_id])
             return True, None
         except sqlite3.Error as exc:
             return False, friendly_db_error(exc)
@@ -3030,6 +3295,55 @@ class DatabaseManager:
                 c.executemany("DELETE FROM catalog WHERE id=?", [(i,) for i in item_ids])
 
     # ------------------------------------------------------------------ #
+    #  Bringing in clients and items from a file (see ImportDialog)
+    # ------------------------------------------------------------------ #
+    def import_clients(self, rows: Iterable[Mapping[str, Any]]) -> Tuple[bool, Any]:
+        """Adds clients read from a file: every one in one step or none at all. Returns (True, (added, skipped)), or
+        (False, a message in plain words) with nothing added. Only what is new is added: a client whose name the list already has
+        (in any capital letters) is left exactly as it is. The names are looked at again inside the step that writes, so a client
+        saved a moment ago is never added twice."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    have = {str(row[0]).casefold() for row in c.execute("SELECT name FROM clients")}
+                    added = skipped = 0
+                    for row in rows:
+                        name = str(row.get("name") or "").strip()
+                        if not name or name.casefold() in have:
+                            skipped += 1
+                            continue
+                        c.execute("INSERT INTO clients (name, contact, gstin) VALUES (?, ?, ?)",
+                                  (name, str(row.get("contact") or ""), str(row.get("gstin") or "")))
+                        have.add(name.casefold())
+                        added += 1
+            return True, (added, skipped)
+        except sqlite3.Error as exc:
+            return False, friendly_db_error(exc)
+
+    def import_catalog_items(self, rows: Iterable[Mapping[str, Any]]) -> Tuple[bool, Any]:
+        """Adds items read from a file, all or nothing, the way import_clients adds clients: an item whose name the list already
+        has is left exactly as it is. Returns (True, (added, skipped)) or (False, a message in plain words)."""
+        try:
+            with closing(self._write_conn()) as c:
+                with c:
+                    have = {str(row[0]).casefold() for row in c.execute("SELECT title FROM catalog")}
+                    added = skipped = 0
+                    for row in rows:
+                        title = str(row.get("title") or "").strip()
+                        if not title or title.casefold() in have:
+                            skipped += 1
+                            continue
+                        tax = row.get("tax_rate")
+                        c.execute("INSERT INTO catalog (title, description, amount, unit, hsn, tax_rate) VALUES (?, ?, ?, ?, ?, ?)",
+                                  (title, str(row.get("description") or ""), safe_float(row.get("amount")),
+                                   str(row.get("unit") or ""), str(row.get("hsn") or ""), None if tax is None else safe_float(tax)))
+                        have.add(title.casefold())
+                        added += 1
+            return True, (added, skipped)
+        except sqlite3.Error as exc:
+            return False, friendly_db_error(exc)
+
+    # ------------------------------------------------------------------ #
     #  Multi Manager lists: units, GST rates, payment terms, payment methods, saved notes and saved terms
     # ------------------------------------------------------------------ #
     @staticmethod
@@ -3134,6 +3448,9 @@ class DatabaseManager:
                     rows = self._list_rows(c, kind)
                     if self._taken_name(rows, name):
                         return None, f"You already have {spec.a_noun} called “{name}”."
+                    if kind == KIND_FIELD and len(rows) >= FIELD_MAX_COUNT:
+                        return None, (f"You can have up to {FIELD_MAX_COUNT} extra details. Remove one you do not use before "
+                                      "adding another.")
                     position = max((int(r["position"]) for r in rows), default=0) + 1
                     entry_id = c.execute(
                         "INSERT INTO list_entries (kind, name, extra, position, standard_name) VALUES (?,?,?,?,'')",
@@ -3320,6 +3637,10 @@ class DatabaseManager:
                 elif kind == KIND_METHOD:
                     for row in c.execute("SELECT mode AS t, COUNT(*) AS n FROM payments GROUP BY mode").fetchall():
                         add(_one_line(row["t"]).casefold(), row["n"])
+                elif kind == KIND_FIELD:
+                    for row in c.execute("SELECT custom_fields FROM invoices WHERE COALESCE(custom_fields, '') != ''").fetchall():
+                        for label in {label.casefold() for label, _entry in custom_field_pairs(row["custom_fields"])}:
+                            add(label, 1)
         except sqlite3.Error as exc:
             logger.warning("Could not count what uses a list kept in Multi Manager: %s", exc)
         return counts
@@ -3700,7 +4021,7 @@ class DatabaseManager:
         """Writes one invoice (and its payments) inside the caller's transaction, so a caller can do other writes in the
         same all-or-nothing step (a quotation being turned into an invoice). Returns (True, None) or (False, reason);
         a refusal has written nothing."""
-        data = dict(data)
+        data = clean_document_look(data)
         data.setdefault("created_ts", time.time())
         if "event_date" in data:
             data["event_date"] = str(data["event_date"] or "").strip() if _db_date(data["event_date"]) else ""
@@ -3900,6 +4221,7 @@ class DatabaseManager:
         the valid-until day, and the columns in QUOTE_SHARED_COLUMNS); anything else in it is left out. A quotation that
         has already been made into an invoice is closed for changes. Its status is kept as it was."""
         try:
+            data = clean_document_look(data)
             number = str(data["invoice_number"])
             row = {col: data[col] for col in QUOTE_SHARED_COLUMNS + QUOTE_EVENT_COLUMNS if col in data}
             row.update(quotation_number=number, quotation_date=data.get("invoice_date"), valid_until=data.get("due_date"),
@@ -3997,6 +4319,8 @@ class DatabaseManager:
         if str(template.get("notes") or "").strip():
             note += "\n" + str(template["notes"]).strip()
         data = {col: template.get(col) for col in QUOTE_SHARED_COLUMNS}
+        for col in DOC_LOOK_COLUMNS:                # (a quotation or recurring invoice from before format 6 has none of these)
+            data[col] = str(data.get(col) or "")
         plan = plan_rows(template.get("plan"))
         if plan:                                    # an offer's payment plan goes with it: nothing falls due before the invoice
             for step in plan:
@@ -4074,6 +4398,7 @@ class DatabaseManager:
         the date of its NEXT invoice: left alone, the schedule goes on exactly as it was; moved, or with a new rhythm, it
         carries on from that date. Invoices already made are never touched."""
         try:
+            data = clean_document_look(data)
             number = str(data["invoice_number"])
             row = {col: data[col] for col in QUOTE_SHARED_COLUMNS if col in data}
             row.update(recurring_number=number, show_qr_code=int(bool(data.get("show_qr_code", 1))),
@@ -4498,6 +4823,7 @@ class DatabaseManager:
         brought up to date. Refused (with a plain sentence) when the invoice is gone, cancelled or free of charge, when the
         credit note is for nothing, or when the credit notes of the invoice would come to more than the invoice itself."""
         try:
+            data = clean_document_look(data)
             number = str(data["invoice_number"])
             against = str(against or data.get("against_invoice") or "")
             totals = self.totals_for(data)
@@ -4800,7 +5126,7 @@ class DatabaseManager:
                 originals: Dict[str, Dict[str, Any]] = {}
                 for start in range(0, len(against), 400):
                     chunk = against[start:start + 400]
-                    for r in c.execute("SELECT invoice_number, grand_total, client_gstin, gst_type, is_gst_invoice FROM invoices "
+                    for r in c.execute("SELECT invoice_number, grand_total, client_gstin, gst_type, is_gst_invoice, bill_kind FROM invoices "
                                        f"WHERE invoice_number IN ({','.join('?' * len(chunk))})", chunk):
                         originals[str(r["invoice_number"])] = dict(r)
                 found["originals"] = originals
@@ -5009,7 +5335,8 @@ class DatabaseManager:
 # Every copy of the database goes through SQLite's own online-backup API instead of a raw file copy. A raw copy of a
 # WAL-mode database can silently miss recent changes that still sit in the -wal file; the backup API always produces
 # a complete, consistent file, and it works while the application has the database open.
-_FILE_DIALOG_STATE: Dict[str, Optional[str]] = {"backup_dir": None, "import_dir": None, "asset_dir": None, "report_dir": None}
+_FILE_DIALOG_STATE: Dict[str, Optional[str]] = {"backup_dir": None, "import_dir": None, "asset_dir": None, "report_dir": None,
+                                                "list_dir": None}
 
 
 def _start_dir(key: str) -> Path:
@@ -5537,12 +5864,21 @@ class PDFGenerator:
     CLIENT_LABEL = "BILL TO"          # the small heading above the customer's name
     EXACT_QR     = True               # the QR code may ask for the exact amount still due (a quotation or a statement never does)
     PLAN_CAPTION = "Payment Schedule" # the heading of the instalment table
+    PAPERS: Tuple[str, ...] = (PAPER_A4, PAPER_A5)       # the papers this kind of document can print on
+    SHOW_COMPOSITION_NOTICE = True    # a composition dealer's Bill of Supply carries its notice at the top
+    QR_SIZE = 2.4                     # the exact-amount QR code, in centimetres
+    QR_CAPTION_SIZE = 7               # and the type size of the words under it
 
     def __init__(self, data: Dict[str, Any], config: Dict[str, Any],
                  payments: Optional[List[Dict]] = None, out_dir: Optional[Path] = None, sample: bool = False):
+        self.bill_kind = bill_kind_of(data)                    # "" for an ordinary tax invoice
+        if self.bill_kind:                                     # no tax is ever charged on a Bill of Supply
+            data = dict(data, is_gst_invoice=0, tax_mode=TAX_MODE_OVERALL)
         self.data     = data
         self.config   = config
         self.payments = payments or []
+        self.paper    = self._resolve_paper()   # the paper it prints on
+        self._apply_paper()
         self.sample   = sample          # True for the made-up invoice of the template preview: it never asks for real money
         self.tpl      = pdf_template_for(config, data)
         font          = ensure_pdf_fonts()
@@ -5581,9 +5917,26 @@ class PDFGenerator:
         self.page_count = 0                      # pages of the last layout
         self._room_left = 0.0                    # room left under the last flowable of the last layout, in points
 
+    def _resolve_paper(self) -> str:
+        """The paper this document prints on (see paper_for): its own choice, else the one picked in Settings, else A4."""
+        return paper_for(self.config, self.data, self.PAPERS)
+
+    def _apply_paper(self) -> None:
+        """Sets what depends on the paper: the margins, how much of the width the totals box takes and how much room the
+        page footer and the running header give their words (an A5 page is narrower than an A4 one)."""
+        self._footer_ref_w, self._footer_note_w = 4.0 * cm, 9.5 * cm
+        self._run_name_w, self._run_ref_w = 9.0 * cm, 8.0 * cm
+        self._head_split = 0.5                         # the share of the width the letterhead takes (the title takes the rest)
+        if self.paper == PAPER_A5:
+            self._head_split = 0.56
+            self.MARGIN_X, self.MARGIN_TOP, self.MARGIN_BOTTOM = 1.0, 1.7, 2.3
+            self.SUMMARY_SHARE = 0.62
+            self._footer_ref_w, self._footer_note_w = 2.8 * cm, 6.6 * cm
+            self._run_name_w, self._run_ref_w = 5.8 * cm, 5.4 * cm
+
     def _page_size(self) -> Tuple[float, float]:
-        """The size of a page in points: A4 upright (the sales report prints on a landscape one)."""
-        return A4
+        """The size of a page in points: A4 or A5 upright (the sales report prints on a landscape A4 one)."""
+        return A5 if self.paper == PAPER_A5 else A4
 
     def _g(self, points: float) -> float:
         """A gap or padding: as designed, or scaled down in the auto-fit pass."""
@@ -5648,7 +6001,10 @@ class PDFGenerator:
     #  Letterhead, parties, reference details
     # ------------------------------------------------------------------ #
     def _document_title(self) -> str:
-        """The big word at the top right of the first page: INVOICE, RECEIPT (paid in full) or COMPLIMENTARY (free)."""
+        """The big word at the top right of the first page: INVOICE, RECEIPT (paid in full) or COMPLIMENTARY (free) -- or
+        BILL OF SUPPLY, whatever has been paid, for a seller who charges no tax."""
+        if self.bill_kind:
+            return "BILL OF SUPPLY"
         status = self.data.get("status")
         return ("RECEIPT"       if status in (InvoiceStatus.PAID.value, InvoiceStatus.OVERPAID.value) else
                 "COMPLIMENTARY" if status == InvoiceStatus.COMPLIMENTARY.value else "INVOICE")
@@ -5656,6 +6012,37 @@ class PDFGenerator:
     def _barcode_text(self) -> Optional[str]:
         """What the small barcode under the letterhead holds -- the invoice number. None prints no barcode."""
         return str(self.data.get("invoice_number") or "000")
+
+    def _barcode_flowable(self, width: float, height: float) -> Optional[Any]:
+        """The barcode of the invoice number as a picture of `width` x `height` points -- or None when there is nothing to
+        print or it cannot be made.
+
+        Code128 only supports a limited ASCII character set, and invoice numbers are user-editable free text -- so this
+        must never be able to take down the whole PDF. If it fails for any reason, the barcode is simply left out instead
+        of aborting invoice generation."""
+        barcode_text = self._barcode_text()
+        if not (BARCODE_AVAILABLE and barcode_text is not None):
+            return None
+        try:
+            code128 = barcode.get('code128', barcode_text, writer=ImageWriter())
+            buffer = io.BytesIO()
+            code128.write(buffer, options={"write_text": False, "module_width": 0.2, "module_height": 5.0})
+            buffer.seek(0)
+            return Image(buffer, width=width, height=height)
+        except Exception as exc:
+            logger.warning(f"Skipping barcode for invoice "
+                        f"{self.data.get('invoice_number')!r}: {exc}")
+            return None
+
+    def _title_style(self, room: float) -> ParagraphStyle:
+        """The style of the big word at the top right: the template's size -- or a smaller one only when the word (BILL OF
+        SUPPLY on a narrow page, say) would not fit in `room` points."""
+        base = self.styles["InvoiceTitle"]
+        need = pdfmetrics.stringWidth(self._document_title(), base.fontName, base.fontSize)
+        if need <= room:
+            return base
+        size = max(8.0, base.fontSize * room / need)
+        return ParagraphStyle("InvoiceTitleFit", parent=base, fontSize=size, leading=size + 4)
 
     def _build_header(self, width: float) -> Table:
         comp  = self.config.get("company_details", {})
@@ -5665,32 +6052,17 @@ class PDFGenerator:
 
         doc_title = self._document_title()
 
-        # --- BARCODE GENERATION ---
-        # Code128 only supports a limited ASCII character set, and invoice
-        # numbers are user-editable free text -- so this must never be able
-        # to take down the whole PDF. If it fails for any reason, we simply
-        # skip the barcode instead of aborting invoice generation.
         title_block_rows = []
-        barcode_text = self._barcode_text()
-        if BARCODE_AVAILABLE and barcode_text is not None:
-            try:
-                code128 = barcode.get('code128', barcode_text, writer=ImageWriter())
-                buffer = io.BytesIO()
-                code128.write(buffer, options={"write_text": False, "module_width": 0.2, "module_height": 5.0})
-                buffer.seek(0)
-                title_block_rows.append([Image(buffer, width=3.5*cm, height=0.8*cm)])
-            except Exception as exc:
-                logger.warning(f"Skipping barcode for invoice "
-                            f"{self.data.get('invoice_number')!r}: {exc}")
-        # --------------------------
-
-        # Stack the barcode ABOVE the status title (barcode omitted if it failed)
-        title_block_rows.append([Paragraph(doc_title, self.styles["InvoiceTitle"])])
-        title_block = Table(title_block_rows, style=[("ALIGN", (0,0), (-1,-1), "RIGHT")])
+        if (code := self._barcode_flowable(3.5*cm, 0.8*cm)) is not None:
+            title_block_rows.append([code])
 
         t = self.tpl
         band = t.header == "band"
-        half = width / 2.0
+        half = width * self._head_split                    # (the letterhead's share: half of the page, but more on a narrow one)
+        other = width - half
+        # Stack the barcode ABOVE the status title (barcode omitted if it failed)
+        title_block_rows.append([Paragraph(doc_title, self._title_style(other - (24 if band else 0) - 12))])
+        title_block = Table(title_block_rows, style=[("ALIGN", (0,0), (-1,-1), "RIGHT")])
         if logo := self._asset("logo"):
             try:
                 img = Image(str(logo), 2.0*cm, 2.0*cm, kind="proportional")
@@ -5705,23 +6077,35 @@ class PDFGenerator:
             left_side = left
 
         if band:
-            return Table([[left_side, title_block]], colWidths=[half, half], style=[
+            return Table([[left_side, title_block]], colWidths=[half, other], style=[
                 ("BACKGROUND",(0,0),(-1,-1),colors.HexColor(t.band_bg)),
                 ("VALIGN",(0,0),(-1,-1),"MIDDLE"), ("ALIGN",(1,0),(1,-1),"RIGHT"),
                 ("LEFTPADDING",(0,0),(-1,-1),12),   ("RIGHTPADDING",(0,0),(-1,-1),12),
                 ("TOPPADDING",(0,0),(-1,-1),self._g(12)),    ("BOTTOMPADDING",(0,0),(-1,-1),self._g(12)),
             ])
-        return Table([[left_side, title_block]], colWidths=[half, half], style=[
+        return Table([[left_side, title_block]], colWidths=[half, other], style=[
             ("VALIGN",(0,0),(-1,-1),"TOP"), ("ALIGN",(1,0),(1,-1),"RIGHT"),
             ("LEFTPADDING",(0,0),(-1,-1),0),   ("RIGHTPADDING",(0,0),(-1,-1),0),
             ("LINEBELOW",(0,0),(-1,-1),t.rule_width,colors.HexColor(t.rule)),
             ("BOTTOMPADDING",(0,0),(-1,-1),self._g(10)),
         ])
 
+    def _notice_flowables(self, width: float) -> List[Any]:
+        """The line a composition dealer has to print at the top of every Bill of Supply, in a box across the page (nothing
+        on any other document)."""
+        if self.bill_kind != BILL_COMPOSITION or not self.SHOW_COMPOSITION_NOTICE:
+            return []
+        style = ParagraphStyle("CompositionNotice", parent=self.styles["NC"], fontName=self.bold, fontSize=9.5, leading=12,
+                               alignment=TA_CENTER)
+        box = Table([[Paragraph(COMPOSITION_NOTICE, style)]], colWidths=[width],
+                    style=TableStyle([("BOX",(0,0),(-1,-1),1,colors.HexColor("#111827")),
+                                      ("TOPPADDING",(0,0),(-1,-1),self._g(5)), ("BOTTOMPADDING",(0,0),(-1,-1),self._g(5))]))
+        return [box, Spacer(1, self._g(0.4 * cm))]
+
     def _build_parties(self, width: float) -> Table:
         """BILL TO and FROM, side by side."""
         cg = yg = ""
-        if self.is_gst:
+        if self.is_gst or self.bill_kind:                  # (a Bill of Supply names the GSTINs too, though it charges no tax)
             if cgstin := self.data.get("client_gstin"):
                 cg = f"GSTIN: {safe_markup(cgstin)}"
             if ygstin := _real_value(self.config.get("company_details", {}).get("gstin"), _SAMPLE_GSTIN):
@@ -5758,9 +6142,15 @@ class PDFGenerator:
         text = "  ·  ".join(part for part in (when, where) if part)
         return ("Event", text) if text else None
 
+    def _extra_cells(self) -> List[Tuple[str, str]]:
+        """The extra details filled in on this document (see Multi Manager > Extra details), as cells of the reference strip --
+        only the ones that have an entry."""
+        return [(safe_markup(label), safe_markup(value)) for label, value in custom_field_pairs(self.data.get("custom_fields"))]
+
     def _meta_cells(self) -> List[Tuple[str, str]]:
         """(label, value) of every cell of the reference strip: invoice number and date, due date, payment terms and,
-        when they are used, the customer's PO number, the place of supply and the reverse-charge flag."""
+        when they are used, the customer's PO number, the place of supply and the reverse-charge flag -- and the extra
+        details of the document."""
         date_str = parse_date(self.data.get("invoice_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)
         billable = not self.data.get("is_complimentary")                  # a free (complimentary) invoice is not billable
         cells    = [("Invoice #", safe_markup(self.data.get("invoice_number"))), ("Invoice Date", date_str)]
@@ -5775,14 +6165,21 @@ class PDFGenerator:
                 cells.append(("Place of Supply", safe_markup(place)))
             if self.is_gst and self.data.get("reverse_charge"):
                 cells.append(("Reverse Charge", "Yes"))
-        return cells
+        return cells + self._extra_cells()
+
+    def _strip_columns(self, count: int) -> int:
+        """How many cells of the reference strip go in one row: all of them up to four (three on a narrow page), then two
+        even rows of three, then rows of four (of three on a narrow page)."""
+        if self.paper == PAPER_A5:
+            return count if count <= 3 else (2 if count == 4 else 3)
+        return count if count <= 4 else (3 if count <= 6 else 4)
 
     def _meta_table(self, cells: List[Tuple[str, str]], width: float, wide: Optional[Tuple[str, str]] = None) -> Table:
         """The strip itself: the cells in one row (or two even rows when there are many), in the template's colours. `wide` is
         one more (label, value) that gets a row of its own across the whole strip."""
         t = self.tpl
         count = len(cells)
-        per_row = count if count <= 4 else (3 if count <= 6 else 4)        # 5-6 cells: two even rows of three
+        per_row = self._strip_columns(count)                               # (A4: 5-6 cells make two even rows of three)
         rows: List[List[Any]] = []
         for start in range(0, count, per_row):
             chunk = cells[start:start + per_row]
@@ -5884,7 +6281,8 @@ class PDFGenerator:
         the item column takes the rest, so no figure is ever cut and the table always spans the page exactly."""
         per_item = self.is_gst and self.tax_mode == TAX_MODE_PER_ITEM
         default_rate = safe_float(self.data.get("tax_rate"))
-        show_hsn  = any(str(i.get("hsn") or "").strip() for i in items)
+        narrow = self.paper == PAPER_A5                                  # (A5: the code goes under the item's name, not in a column)
+        show_hsn  = any(str(i.get("hsn") or "").strip() for i in items) and not narrow
         show_disc = any(item_discount(i) > 0 for i in items)
         cols: List[Tuple[str, str]] = [("no", "#"), ("item", "ITEM / DESCRIPTION")]
         if show_hsn:
@@ -5927,25 +6325,25 @@ class PDFGenerator:
             lines.append(line)
 
         # --- column widths ---------------------------------------------------------------------------------------
-        size, pad = 9.0, 6.0
+        size, pad = (8.5, 4.0) if narrow else (9.0, 6.0)
         fixed: Dict[str, float] = {}
         for attempt in (0, 1):
             fixed = {}
             for key, header in cols:
                 if key == "item":
                     continue
-                longest = self._text_width(header, size - 1, bold=True)
+                longest = self._text_width(header, 8.0 if narrow else size - 1, bold=True)
                 for line in lines:
                     if line:
                         longest = max(longest, self._text_width(line[key], size),
                                       self._text_width(line["disc_pct"], size - 1) if key == "disc" else 0.0)
-                share = self._ITEM_COLUMN_SHARES[key] / 100.0 * width * (1.0 if attempt == 0 else 0.92)
+                share = self._ITEM_COLUMN_SHARES[key] / 100.0 * width * (1.0 if attempt == 0 else 0.92) * (0.8 if narrow else 1.0)
                 fixed[key] = max(share, longest + 2 * pad + 2)
             item_w = width - sum(fixed.values())
             if item_w >= max(width * 0.30, 140.0):
                 break
-            size, pad = 8.0, 4.0                    # the figures need so much room that the item column would be too
-                                                    # narrow: print them a size smaller, with less padding
+            size, pad = (8.0, 3.0) if narrow else (8.0, 4.0)   # the figures need so much room that the item column would be
+                                                    # too narrow: print them a size smaller, with less padding
         if item_w < 60.0:                           # extreme figures even at the smaller size: squeeze them all
             scale = (width - 60.0) / sum(fixed.values())
             fixed = {k: v * scale for k, v in fixed.items()}
@@ -5965,6 +6363,8 @@ class PDFGenerator:
             cell = [Paragraph(f"<b>{safe_markup(line['title'])}</b>", self.styles["NC"])]
             if line["desc"].strip():
                 cell.append(Paragraph(safe_markup(line["desc"]), self.styles["ItemDesc"]))
+            if narrow and line["hsn"] != "-":
+                cell.append(Paragraph(f"HSN/SAC {safe_markup(line['hsn'])}", self.styles["ItemDesc"]))
             disc_cell = safe_markup(line["disc"])
             if line["disc_pct"]:
                 disc_cell += f"<br/><font size='{size - 1:g}' color='#6B7280'>{safe_markup(line['disc_pct'])}</font>"
@@ -6039,11 +6439,12 @@ class PDFGenerator:
         rows = self._totals_top_rows(totals)
         t = self.tpl
         total_row = len(rows)
+        label = "Bill Total" if self.bill_kind else "Invoice Total"
         if t.total_bg:                                       # the total on a coloured bar
-            rows.append([Paragraph(f"<font color='{t.total_fg}'><b>Invoice Total</b></font>", right),
+            rows.append([Paragraph(f"<font color='{t.total_fg}'><b>{label}</b></font>", right),
                          Paragraph(f"<font color='{t.total_fg}'><b>{fmt_money(totals['grand_total'])}</b></font>", right)])
         else:
-            rows.append([Paragraph("<b>Invoice Total</b>", right),
+            rows.append([Paragraph(f"<b>{label}</b>", right),
                          Paragraph(f"<b>{fmt_money(totals['grand_total'])}</b>", right)])
         if pos["credit"] > 0:
             rows.append([Paragraph("Credit Notes", right), Paragraph(f"- {fmt_money(pos['credit'])}", right)])
@@ -6142,7 +6543,8 @@ class PDFGenerator:
         totals = DatabaseManager.totals_for(self.data, self._items())
         box = self._build_totals(right_w, totals)
         gap = 0.6 * cm
-        left_w = width - right_w - gap
+        stacked = self.paper == PAPER_A5                  # a narrow page: the words and the GST summary go above the totals box
+        left_w = width if stacked else width - right_w - gap
         left: List[Any] = []
         if words := self._build_amount_in_words(totals["grand_total"]):
             left += words
@@ -6151,6 +6553,8 @@ class PDFGenerator:
                                                                Spacer(1, 2), summary]
         if not left:
             return [KeepTogether([box])]
+        if stacked:                                        # (the totals stay with the items; the details follow them)
+            return [KeepTogether([box]), Spacer(1, self._g(0.3 * cm)), KeepTogether(left)]
         outer = Table([[left, box]], colWidths=[left_w + gap, right_w], style=[
             ("VALIGN",(0,0),(-1,-1),"TOP"),
             ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(0,0),gap), ("RIGHTPADDING",(1,0),(1,0),0),
@@ -6271,7 +6675,7 @@ class PDFGenerator:
         if amount <= 0:
             return None
         drawing = pay_qr_drawing(upi_pay_link(upi_id, d.get("your_name") or compose_your_name(self.config), amount,
-                                              f"Invoice {d.get('invoice_number') or ''}"), 2.4 * cm)
+                                              f"Invoice {d.get('invoice_number') or ''}"), self.QR_SIZE * cm)
         if drawing is None:
             return None
         caption = f"Scan to pay<br/><b>{fmt_money(amount)}</b>"
@@ -6279,8 +6683,12 @@ class PDFGenerator:
         if steps and amount < pos["balance"] - 0.005:       # under a payment plan the code asks for what is due now, not all of it
             names = [step["label"] for step in steps if step["label"]]
             caption += "<br/>" + safe_markup(names[0] if (len(steps) == 1 and names) else "Instalments due now")
-        style = ParagraphStyle("QRAsk", parent=self.styles["Small"], alignment=TA_CENTER, fontSize=7, leading=8.5)
-        return [drawing, Spacer(1, 2), Paragraph(caption, style)]
+        return [drawing, Spacer(1, 2), Paragraph(caption, self._qr_caption_style())]
+
+    def _qr_caption_style(self) -> ParagraphStyle:
+        """The words under the QR code that asks for an exact amount."""
+        return ParagraphStyle("QRAsk", parent=self.styles["Small"], alignment=TA_CENTER, fontSize=self.QR_CAPTION_SIZE,
+                              leading=self.QR_CAPTION_SIZE + 1.5)
 
     def _invoice_needs_payment(self) -> bool:
         """Whether there's still money owed on this invoice -- the shared
@@ -6350,7 +6758,7 @@ class PDFGenerator:
                                         ("BOTTOMPADDING",(0,0),(-1,-1),1.5)] +
                                        [("SPAN",(0,i),(1,i)) for i, (label, _v) in enumerate(rows) if not label]))
         cells: List[Any] = [[Paragraph("PAYMENT DETAILS", self.styles["Caption"]), Spacer(1, 3), lines]]
-        col_widths = [inner_w + 20 - qr_w]
+        col_widths = [inner_w + 20]
         if ask:
             cells.append(ask)
             col_widths.append(qr_w)
@@ -6367,19 +6775,29 @@ class PDFGenerator:
             style.append(("BACKGROUND",(0,0),(-1,-1),colors.HexColor(t.meta_bg)))
         return Table([cells], colWidths=col_widths, style=TableStyle(style))
 
-    def _build_signature(self) -> Optional[Table]:
-        """The signature image over a line and the name, right-aligned."""
+    def _build_signature(self, max_width: Optional[float] = None) -> Optional[Table]:
+        """The signature image over a line and the name, right-aligned (no wider than `max_width`, when that is given)."""
         if not (sig := self._asset("signature")):
             return None
         name = safe_markup(self.data.get("your_name"))
-        return Table([[Image(str(sig), 4.0*cm, 2.0*cm, kind="proportional")],
-                      [Paragraph(f"<b>{name}</b>", self.styles["Center"])]], colWidths=[5.0*cm], hAlign="RIGHT",
+        box_w = min(5.0*cm, max_width) if max_width else 5.0*cm
+        return Table([[Image(str(sig), 4.0*cm if box_w >= 5.0*cm else box_w - 1.0*cm, 2.0*cm, kind="proportional")],
+                      [Paragraph(f"<b>{name}</b>", self.styles["Center"])]], colWidths=[box_w], hAlign="RIGHT",
                      style=[("LINEABOVE",(0,1),(0,1),1,colors.black), ("TOPPADDING",(0,1),(0,1),3),
                             ("ALIGN",(0,0),(-1,-1),"CENTER"), ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(-1,-1),0)])
 
     def _build_footer_section(self, width: float) -> Optional[Table]:
-        """Payment details (with the QR code) on the left, the signature on the right -- None when there is neither."""
-        box = self._build_payment_box(width * 0.62)
+        """Payment details (with the QR code) on the left, the signature on the right -- None when there is neither. On a
+        narrow page (A5) the payment details take the whole width and the signature sits under them, on the right."""
+        if self.paper == PAPER_A5:
+            parts = [part for part in (self._build_payment_box(width), self._build_signature(width * 0.5)) if part is not None]
+            if not parts:
+                return None
+            return Table([[part] for part in parts], colWidths=[width],
+                         style=[("ALIGN",(0,0),(-1,-1),"RIGHT"), ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(-1,-1),0),
+                                ("TOPPADDING",(0,0),(-1,-1),0), ("BOTTOMPADDING",(0,0),(-1,-1),0),
+                                ("TOPPADDING",(0,1),(-1,-1),self._g(8))])
+        box = self._build_payment_box(width * 0.62 - 0.45 * cm)       # (a little air between the box and the signature)
         sig = self._build_signature()
         if box is None and sig is None:
             return None
@@ -6388,18 +6806,26 @@ class PDFGenerator:
                      style=[("VALIGN",(0,0),(-1,-1),"BOTTOM"), ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(-1,-1),0),
                             ("TOPPADDING",(0,0),(-1,-1),0), ("BOTTOMPADDING",(0,0),(-1,-1),0)])
 
+    def _notes_terms_texts(self) -> List[Tuple[str, str]]:
+        """(heading, text) of what prints under the items: the customer-facing notes and the terms & conditions, as far as
+        this invoice was set to print them (the internal notes are never printed)."""
+        choice = str(self.data.get("print_extras") or "both").strip().lower()      # what this invoice was set to print
+        wanted = {"both": ("customer_notes", "terms"), "terms": ("terms",), "notes": ("customer_notes",),
+                  "none": ()}.get(choice, ("customer_notes", "terms"))
+        found: List[Tuple[str, str]] = []
+        for label, key in (("Notes", "customer_notes"), ("Terms &amp; Conditions", "terms")):
+            text = str(self.data.get(key) or "").strip()
+            if text and key in wanted:
+                found.append((label, text))
+        return found
+
     def _build_notes_terms(self) -> List[Any]:
         """The customer-facing notes and the terms & conditions (the internal notes are never printed). A heading always
         stays with the first lines under it; a long text flows over to the next page."""
         out: List[Any] = []
-        choice = str(self.data.get("print_extras") or "both").strip().lower()      # what this invoice was set to print
-        wanted = {"both": ("customer_notes", "terms"), "terms": ("terms",), "notes": ("customer_notes",),
-                  "none": ()}.get(choice, ("customer_notes", "terms"))
-        for label, key in (("Notes", "customer_notes"), ("Terms &amp; Conditions", "terms")):
-            text = str(self.data.get(key) or "").strip()
-            if text and key in wanted:
-                out += [CondPageBreak(1.6*cm), Paragraph(label, self.styles["Caption"]), Spacer(1, self._g(0.1*cm)),
-                        Paragraph(safe_markup(text).replace("\n", "<br/>"), self.styles["NoteText"]), Spacer(1, self._g(0.3*cm))]
+        for label, text in self._notes_terms_texts():
+            out += [CondPageBreak(1.6*cm), Paragraph(label, self.styles["Caption"]), Spacer(1, self._g(0.1*cm)),
+                    Paragraph(safe_markup(text).replace("\n", "<br/>"), self.styles["NoteText"]), Spacer(1, self._g(0.3*cm))]
         return out
 
     # ------------------------------------------------------------------ #
@@ -6439,10 +6865,10 @@ class PDFGenerator:
         canvas.saveState()
         canvas.setFont(self.bold, 9)
         canvas.setFillColor(colors.HexColor("#111827"))
-        canvas.drawString(left, height - 1.2*cm, self._fit_text(canvas, compose_your_name(self.config), 9.0*cm, 9, self.bold))
+        canvas.drawString(left, height - 1.2*cm, self._fit_text(canvas, compose_your_name(self.config), self._run_name_w, 9, self.bold))
         canvas.setFont(self.font, 8.5)
         canvas.setFillColor(colors.HexColor("#6B7280"))
-        canvas.drawRightString(right, height - 1.2*cm, self._fit_text(canvas, self._continued_text(), 8.0*cm, 8.5))
+        canvas.drawRightString(right, height - 1.2*cm, self._fit_text(canvas, self._continued_text(), self._run_ref_w, 8.5))
         canvas.setStrokeColor(colors.HexColor(self.tpl.rule))
         canvas.setLineWidth(0.6)
         canvas.line(left, height - 1.5*cm, right, height - 1.5*cm)
@@ -6499,14 +6925,14 @@ class PDFGenerator:
         canvas.line(left, 1.95*cm, right, 1.95*cm)
         canvas.setFont(self.font, 8)
         canvas.setFillColor(colors.HexColor("#6B7280"))
-        canvas.drawString(left, first, self._fit_text(canvas, self._reference_text(), 4.0*cm, 8))
+        canvas.drawString(left, first, self._fit_text(canvas, self._reference_text(), self._footer_ref_w, 8))
         canvas.drawRightString(right, first, f"Page {page} of {total}")
         note = str(self.config.get("pdf_settings", {}).get("footer_message", "Thank you!") or "")
-        lines = [line for part in note.splitlines() for line in (simpleSplit(part, self.font, 8, 9.5*cm) or [""])]
+        lines = [line for part in note.splitlines() for line in (simpleSplit(part, self.font, 8, self._footer_note_w) or [""])]
         lines = [line for line in lines if line.strip()]
         shown = lines[:2]
         if len(lines) > 2:                                  # more text than two lines can hold
-            shown[1] = self._fit_text(canvas, shown[1] + "…", 9.5*cm, 8)
+            shown[1] = self._fit_text(canvas, shown[1] + "…", self._footer_note_w, 8)
         for n, line in enumerate(shown):
             canvas.drawCentredString(width / 2.0, first - n * 0.4*cm, line)
         canvas.restoreState()
@@ -6586,6 +7012,7 @@ class PDFGenerator:
         gap = self._g
         story: List[Any] = [
             self._build_header(width),         Spacer(1, gap(0.45*cm)),
+            *self._notice_flowables(width),
             self._build_parties(width),        Spacer(1, gap(0.4*cm)),
             self._build_meta(width),           Spacer(1, gap(0.45*cm)),
             self._build_items(width),          Spacer(1, gap(0.4*cm)),
@@ -6629,6 +7056,385 @@ class PDFGenerator:
         with atomic_write(self.filename, "wb") as fh:          # (a crash or a full disk never leaves half a PDF)
             fh.write(result)
         return self.filename
+
+
+class ReceiptGenerator(PDFGenerator):
+    """Draws an invoice as a receipt for an 80 mm roll (a till or a thermal printer): one narrow, plain strip -- the business's
+    name and details, what was bought as lines of "quantity x rate ... amount", the totals, what has been paid and what is
+    left, the QR code that asks for the exact amount, the notes -- in black type of at least 8 points, with no colours, boxes
+    or stamps (the CANCELLED one apart). The page is exactly as tall as what is on it, so no paper is wasted and a roll
+    printer cuts it where it ends; a very long receipt goes on as more strips of MAX_HEIGHT.
+
+    It reads the same invoice and the same totals as the A4 page, so the two can never disagree."""
+
+    PAPERS = (PAPER_A4, PAPER_A5, PAPER_RECEIPT)
+    PAGE_WIDTH = 8.0                          # centimetres
+    MAX_HEIGHT = 120.0                        # centimetres
+    MARGIN_X, MARGIN_TOP, MARGIN_BOTTOM = 0.4, 0.5, 0.7
+    QR_SIZE = 3.0                             # (a thermal printer prints a little coarser: the code is larger than on a page)
+    QR_CAPTION_SIZE = 8
+    SLACK = 0.3                               # centimetres left under the last line
+
+    def __init__(self, data: Dict[str, Any], config: Dict[str, Any],
+                 payments: Optional[List[Dict]] = None, out_dir: Optional[Path] = None, sample: bool = False):
+        self._height = self.MAX_HEIGHT * cm
+        super().__init__(data, config, payments=payments, out_dir=out_dir, sample=sample)
+
+    def _resolve_paper(self) -> str:
+        return PAPER_RECEIPT
+
+    def _page_size(self) -> Tuple[float, float]:
+        return (self.PAGE_WIDTH * cm, self._height)
+
+    def _setup_styles(self) -> Dict[str, ParagraphStyle]:
+        ss = super()._setup_styles()
+        ink = colors.black
+
+        def add(name: str, **kw: Any) -> None:
+            ss.add(ParagraphStyle(name, parent=ss["NC"], textColor=ink, **kw))
+
+        bold = self.bold
+        add("RName",    fontName=bold, fontSize=12,  leading=14.5, alignment=TA_CENTER)
+        add("RTitle",   fontName=bold, fontSize=11.5, leading=14,  alignment=TA_CENTER)
+        add("RCentre",  fontSize=8.5, leading=10.5, alignment=TA_CENTER)
+        add("RBoldC",   fontName=bold, fontSize=8.5, leading=10.5, alignment=TA_CENTER)
+        add("RSmallC",  fontSize=8,   leading=10,   alignment=TA_CENTER)
+        add("RBody",    fontSize=8.5, leading=10.5)
+        add("RBodyR",   fontSize=8.5, leading=10.5, alignment=TA_RIGHT)
+        add("RBold",    fontName=bold, fontSize=9,  leading=11)
+        add("RBoldR",   fontName=bold, fontSize=9,  leading=11, alignment=TA_RIGHT)
+        add("RSmall",   fontSize=8,   leading=10)
+        add("RSmallR",  fontSize=8,   leading=10,   alignment=TA_RIGHT)
+        add("RLabel",   fontName=bold, fontSize=8,  leading=10)
+        add("RTotal",   fontName=bold, fontSize=11.5, leading=14)
+        add("RTotalR",  fontName=bold, fontSize=11.5, leading=14, alignment=TA_RIGHT)
+        return ss
+
+    # ---- what a receipt does not have: colour bar, running header, page footer, status stamp ------------------------
+    def _draw_top_bar(self, canvas):
+        """A receipt has no colour strip."""
+
+    def _draw_running_header(self, canvas):
+        """A receipt has no running header."""
+
+    def _draw_footer(self, canvas, page: int, total: int):
+        """Only when the receipt needs more than one strip: "Page x of y" at the foot of each."""
+        if total <= 1:
+            return
+        canvas.saveState()
+        canvas.setFont(self.font, 8)
+        canvas.setFillColor(colors.black)
+        canvas.drawCentredString(self._page_size()[0] / 2.0, 0.25 * cm, f"Page {page} of {total}")
+        canvas.restoreState()
+
+    def _apply_watermark(self, canvas, doc=None):
+        """Only the CANCELLED stamp: a copy of a cancelled invoice without it could be taken for a valid one."""
+        if self.data.get("status") == InvoiceStatus.CANCELLED.value:
+            super()._apply_watermark(canvas, doc)
+
+    # ---- small building blocks ---------------------------------------------------------------------------------------
+    def _rule(self, width: float, dashed: bool = True) -> Table:
+        """A line across the strip (dashed, as on any till receipt)."""
+        line = (("LINEBELOW",(0,0),(-1,-1),0.6,colors.black,0,(2, 2)) if dashed
+                else ("LINEBELOW",(0,0),(-1,-1),0.9,colors.black))
+        return Table([[""]], colWidths=[width], rowHeights=[4],
+                     style=TableStyle([line, ("TOPPADDING",(0,0),(-1,-1),0), ("BOTTOMPADDING",(0,0),(-1,-1),0)]))
+
+    def _pairs(self, entries: List[Tuple[str, str, str, str]], width: float, size: float = 8.5) -> Table:
+        """Lines of "words ... figure": each entry is (words, figure, words' style, figure's style). The figure column is
+        as wide as the widest figure needs (measured), so no figure is ever cut."""
+        value_w = 0.0
+        for _words, value, _ls, rs in entries:
+            plain = re.sub(r"<[^>]+>", "", value)
+            big = self.styles[rs].fontSize
+            value_w = max(value_w, self._text_width(plain.replace("&amp;", "&"), big, bold="Bold" in rs or "Total" in rs))
+        value_w = min(max(value_w + 8.0, 2.2 * cm), width * 0.62)
+        cells = [[Paragraph(words, self.styles[ls]), Paragraph(value, self.styles[rs])] for words, value, ls, rs in entries]
+        return Table(cells, colWidths=[width - value_w, value_w],
+                     style=TableStyle([("VALIGN",(0,0),(-1,-1),"TOP"), ("LEFTPADDING",(0,0),(0,-1),0), ("RIGHTPADDING",(0,0),(0,-1),4),
+                                       ("LEFTPADDING",(1,0),(1,-1),0), ("RIGHTPADDING",(1,0),(1,-1),0),
+                                       ("TOPPADDING",(0,0),(-1,-1),1.2), ("BOTTOMPADDING",(0,0),(-1,-1),1.2)]))
+
+    # ---- the strip, top to bottom ------------------------------------------------------------------------------------
+    def _qr_caption_style(self) -> ParagraphStyle:
+        """Black, like the rest of the receipt (a thermal printer makes grey type faint)."""
+        return self.styles["RSmallC"]
+
+    def _receipt_header(self, width: float) -> List[Any]:
+        """The business: logo, name, what it does, address and phone, GSTIN."""
+        comp = self.config.get("company_details", {})
+        S = self.styles
+        out: List[Any] = []
+        if logo := self._asset("logo"):
+            try:
+                out += [Image(str(logo), 1.8*cm, 1.8*cm, kind="proportional"), Spacer(1, 3)]
+            except Exception:
+                logger.warning("Skipping the logo on a receipt that could not read it.", exc_info=True)
+        name = str(self.data.get("your_name") or "").strip() or compose_your_name(self.config)
+        out.append(Paragraph(safe_markup(name), S["RName"]))
+        if description := comp.get("description"):
+            out.append(Paragraph(safe_markup(description), S["RSmallC"]))
+        if contact := safe_markup(self.data.get("your_contact")).replace("\n", "<br/>"):
+            out.append(Paragraph(contact, S["RSmallC"]))
+        if self.is_gst or self.bill_kind:
+            if gstin := _real_value(comp.get("gstin"), _SAMPLE_GSTIN):
+                out.append(Paragraph(f"GSTIN: {safe_markup(gstin)}", S["RSmallC"]))
+        return out + [Spacer(1, 5)]
+
+    def _receipt_title(self, width: float) -> List[Any]:
+        """The word that says what this is -- between two lines -- and, under it, the words a composition dealer must print."""
+        S = self.styles
+        out: List[Any] = [self._rule(width), Spacer(1, 2), Paragraph(self._document_title(), S["RTitle"])]
+        if self.bill_kind == BILL_COMPOSITION and self.SHOW_COMPOSITION_NOTICE:
+            out += [Spacer(1, 2), Paragraph(COMPOSITION_NOTICE, S["RBoldC"])]
+        if self.data.get("status") == InvoiceStatus.CANCELLED.value:
+            out += [Spacer(1, 2), Paragraph("*** CANCELLED ***", S["RBoldC"])]
+        return out + [Spacer(1, 2), self._rule(width), Spacer(1, 3)]
+
+    def _receipt_meta(self, width: float) -> List[Any]:
+        """Number, date, terms ... and the extra details, one "label ... entry" line each."""
+        cells = self._meta_cells()
+        if event := self._event_cell():
+            cells = cells + [event]
+        entries = [(label, f"<b>{value}</b>", "RSmall", "RBodyR") for label, value in cells]
+        table = Table([[Paragraph(label, self.styles[ls]), Paragraph(value, self.styles[rs])] for label, value, ls, rs in entries],
+                      colWidths=[width * 0.38, width * 0.62],
+                      style=TableStyle([("VALIGN",(0,0),(-1,-1),"TOP"), ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(0,-1),4),
+                                        ("RIGHTPADDING",(1,0),(1,-1),0), ("TOPPADDING",(0,0),(-1,-1),1), ("BOTTOMPADDING",(0,0),(-1,-1),1)]))
+        return [table, Spacer(1, 7)]
+
+    def _receipt_parties(self, width: float) -> List[Any]:
+        """Who it is for."""
+        S = self.styles
+        out: List[Any] = [Paragraph(self.CLIENT_LABEL, S["RLabel"]), Paragraph(f"<b>{safe_markup(self.data.get('bill_to'))}</b>", S["RBold"])]
+        if contact := safe_markup(self.data.get("client_contact")).replace("\n", "<br/>"):
+            out.append(Paragraph(contact, S["RSmall"]))
+        if (self.is_gst or self.bill_kind) and (gstin := self.data.get("client_gstin")):
+            out.append(Paragraph(f"GSTIN: {safe_markup(gstin)}", S["RSmall"]))
+        return out + [Spacer(1, 4)]
+
+    def _receipt_items(self, width: float) -> Any:
+        """Every item: its name, then a line of "quantity unit x rate" with the amount at the right (and its discount, code and
+        GST rate under it, when it has them). Items that are only "a name and an amount" take one line."""
+        S = self.styles
+        items = self._items()
+        extended = any(item_is_extended(i) for i in items)
+        per_item = self.is_gst and self.tax_mode == TAX_MODE_PER_ITEM
+        default_rate = safe_float(self.data.get("tax_rate"))
+        amount_w = max([self._text_width(f"{CURRENCY_SYMBOL}{item_net_amount(i):,.2f}", 8.5) for i in items] + [2.0 * cm]) + 8.0
+        amount_w = min(amount_w, width * 0.6)
+        rows: List[List[Any]] = []
+        spans: List[Tuple] = []
+        ends: List[int] = []
+        for item in items:
+            title, desc = str(item.get("title") or ""), str(item.get("description") or "")
+            gross = safe_float(item.get("amount"))
+            if not title.strip() and not desc.strip() and gross == 0:
+                continue                                                  # a receipt has no blank lines
+            amount = Paragraph(f"{CURRENCY_SYMBOL}{item_net_amount(item):,.2f}", S["RBodyR"])
+            head = Paragraph(f"<b>{safe_markup(title)}</b>", S["RBold"])
+            if not extended:
+                rows.append([[head] + ([Paragraph(safe_markup(desc), S["RSmall"])] if desc.strip() else []), amount])
+                ends.append(len(rows) - 1)
+                continue
+            rows.append([head, ""])
+            spans.append(("SPAN",(0,len(rows) - 1),(1,len(rows) - 1)))
+            if desc.strip():
+                rows.append([Paragraph(safe_markup(desc), S["RSmall"]), ""])
+                spans.append(("SPAN",(0,len(rows) - 1),(1,len(rows) - 1)))
+            qty = item_qty(item)
+            unit = str(item.get("unit") or "").strip()
+            raw_rate = item.get("rate")
+            rate = safe_float(raw_rate) if raw_rate not in (None, "") else (gross / qty if qty else gross)
+            lines = [f"{safe_markup(fmt_qty(qty) + (f' {unit}' if unit else ''))} × {CURRENCY_SYMBOL}{rate:,.2f}"]
+            if (disc := item_discount(item)) > 0:
+                percent = f" ({safe_float(item.get('disc_value')):g}%)" if item.get("disc_type") == "percent" else ""
+                lines.append(f"Discount - {CURRENCY_SYMBOL}{disc:,.2f}{percent}")
+            more: List[str] = []
+            if hsn := str(item.get("hsn") or "").strip():
+                more.append(f"HSN/SAC {safe_markup(hsn)}")
+            if per_item:
+                raw_tax = item.get("tax_rate")
+                more.append(f"GST {(default_rate if raw_tax in (None, '') else safe_float(raw_tax, default_rate)):g}%")
+            if more:
+                lines.append(" · ".join(more))
+            rows.append([Paragraph("<br/>".join(lines), S["RSmall"]), amount])
+            ends.append(len(rows) - 1)
+        if not rows:
+            return Spacer(1, 2)
+        style: List[Tuple] = [("VALIGN",(0,0),(-1,-1),"TOP"), ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(0,-1),4),
+                              ("RIGHTPADDING",(1,0),(1,-1),0), ("TOPPADDING",(0,0),(-1,-1),1), ("BOTTOMPADDING",(0,0),(-1,-1),1)]
+        style += spans + [("BOTTOMPADDING",(0,r),(-1,r),5) for r in ends]
+        return Table(rows, colWidths=[width - amount_w, amount_w], style=TableStyle(style))
+
+    def _receipt_totals(self, width: float) -> List[Any]:
+        """The totals: subtotal, discount, tax, round off -- then the TOTAL between two lines and what has been paid and is
+        still to pay -- and the amount in words when Settings asks for it."""
+        d, S = self.data, self.styles
+        plain = ("RBody", "RBodyR")
+        if d.get("is_complimentary"):
+            return [self._pairs([("TOTAL", "No Charge", "RTotal", "RTotalR")], width)]
+        totals = DatabaseManager.totals_for(d, self._items())
+        pos = self._position(totals["grand_total"])
+        entries: List[Tuple[str, str, str, str]] = [("Subtotal", fmt_money(totals["subtotal"]), *plain)]
+        if totals["total_discount"] > 0:
+            entries.append(("Discount", f"- {fmt_money(totals['total_discount'])}", *plain))
+        taxed = [g for g in totals["tax_groups"] if g["rate"] > 0]
+        if self.is_gst and taxed:
+            entries.append(("Taxable Amount", fmt_money(totals["taxable"]), *plain))
+            igst = d.get("gst_type") == "IGST"
+            if len(taxed) > 1:                                              # the tax rate by rate
+                for g in taxed:
+                    on = f"on {g['taxable']:,.2f}"
+                    if igst:
+                        entries.append((f"IGST {g['rate']:g}% {on}", fmt_money(g["tax"]), *plain))
+                    else:
+                        entries += [(f"CGST {g['rate'] / 2.0:g}% {on}", fmt_money(g["cgst"]), *plain),
+                                    (f"SGST {g['rate'] / 2.0:g}% {on}", fmt_money(g["sgst"]), *plain)]
+            elif igst:
+                entries.append((f"IGST ({taxed[0]['rate']:g}%)", fmt_money(totals["tax"]), *plain))
+            else:
+                half = taxed[0]["rate"] / 2.0
+                entries += [(f"CGST ({half:g}%)", fmt_money(totals["cgst"]), *plain), (f"SGST ({half:g}%)", fmt_money(totals["sgst"]), *plain)]
+        if totals["round_off"]:
+            sign = "+" if totals["round_off"] > 0 else "-"
+            entries.append(("Round Off", f"{sign} {fmt_money(abs(totals['round_off']))}", *plain))
+        above = len(entries)
+        entries.append(("TOTAL", fmt_money(totals["grand_total"]), "RTotal", "RTotalR"))
+        if pos["credit"] > 0:
+            entries.append(("Credit Notes", f"- {fmt_money(pos['credit'])}", *plain))
+        if pos["paid"] > 0:
+            entries.append(("Total Paid", f"- {fmt_money(pos['paid'])}", *plain))
+        if pos["tds"] > 0:
+            entries.append(("TDS Deducted", f"- {fmt_money(pos['tds'])}", *plain))
+        if pos["advance"] > 0:
+            entries.append(("Advance / Credit", fmt_money(pos["advance"]), "RBold", "RBoldR"))
+        else:
+            entries.append(("Balance Due", fmt_money(pos["balance"]), "RBold", "RBoldR"))
+        table = self._pairs(entries, width)
+        table.setStyle(TableStyle([("LINEABOVE",(0,above),(-1,above),0.6,colors.black,0,(2, 2)),
+                                   ("LINEBELOW",(0,above),(-1,above),0.6,colors.black,0,(2, 2)),
+                                   ("TOPPADDING",(0,above),(-1,above),3), ("BOTTOMPADDING",(0,above),(-1,above),3)]))
+        out: List[Any] = [table]
+        if self.config.get("pdf_settings", {}).get("amount_in_words", False):
+            if words := amount_in_words(totals["grand_total"], CURRENCY_SYMBOL):
+                out += [Spacer(1, 4), Paragraph("Amount in words", S["RLabel"]), Paragraph(safe_markup(words), S["RSmall"])]
+        return out
+
+    def _receipt_payments(self, width: float) -> List[Any]:
+        """Each payment received: its day and way, and the TDS the customer kept back."""
+        if self.data.get("is_complimentary") or not self.payments:
+            return []
+        entries: List[Tuple[str, str, str, str]] = []
+        for p in sorted(self.payments, key=lambda x: x.get("payment_date") or ""):
+            when = parse_date(p.get("payment_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT)
+            ref = str(p.get("reference") or "").strip()
+            label = f"{when} · {safe_markup(p.get('mode') or '-')}" + (f"<br/>Ref {safe_markup(ref)}" if ref else "")
+            amount, tds = safe_float(p.get("amount")), safe_float(p.get("tds"))
+            if tds > 0 and amount <= 0:
+                entries.append((f"{when} · TDS kept back" + (f"<br/>Ref {safe_markup(ref)}" if ref else ""),
+                                f"{CURRENCY_SYMBOL}{tds:,.2f}", "RSmall", "RSmallR"))
+                continue
+            entries.append((label, f"{CURRENCY_SYMBOL}{amount:,.2f}", "RSmall", "RSmallR"))
+            if tds > 0:
+                entries.append(("TDS kept back", f"{CURRENCY_SYMBOL}{tds:,.2f}", "RSmall", "RSmallR"))
+        return [Spacer(1, 5), Paragraph("PAYMENTS", self.styles["RLabel"]), self._pairs(entries, width)]
+
+    def _receipt_plan(self, width: float) -> List[Any]:
+        """The payment plan: each instalment with its due day and amount (and, once something has been paid, where it stands)."""
+        d = self.data
+        if d.get("is_complimentary") or d.get("is_cancelled"):
+            return []
+        totals = DatabaseManager.totals_for(d, self._items())
+        plan = plan_fit(d.get("plan"), totals["grand_total"])
+        if not plan:
+            return []
+        pos = self._position(totals["grand_total"])
+        settled = pos["paid"] + pos["tds"] + pos["credit"]
+        done = "Settled" if pos["credit"] > 0 else "Paid"
+        entries: List[Tuple[str, str, str, str]] = []
+        for number, step in enumerate(plan_progress(plan, settled), start=1):
+            word = ""
+            if settled > 0.004:
+                word = done if step["open"] <= 0.004 else ("Part paid" if step["paid"] > 0.004 else "To pay")
+            text = f"{safe_markup(step['label'] or f'Instalment {number}')}<br/>due {day_text(step['due']) or '-'}" + (f" · {word}" if word else "")
+            entries.append((text, fmt_money(step["amount"]), "RSmall", "RSmallR"))
+        return [Spacer(1, 5), Paragraph(self.PLAN_CAPTION.upper(), self.styles["RLabel"]), self._pairs(entries, width)]
+
+    def _receipt_pay(self, width: float) -> List[Any]:
+        """How to pay what is left: the bank and UPI lines and the QR code (the one that asks for the exact amount, else the
+        picture added in Settings), centred."""
+        rows = self._payment_rows()
+        ask = self._exact_qr()
+        qr = None if ask else (self._asset("upi_qr_code") if self._should_show_qr() else None)
+        if not rows and not qr and not ask:
+            return []
+        S = self.styles
+        out: List[Any] = [Spacer(1, 5), self._rule(width), Spacer(1, 3), Paragraph("HOW TO PAY", S["RLabel"])]
+        lines = [[Paragraph(label, S["RSmall"]), Paragraph(value, S["RSmall"])] if label else [Paragraph(value, S["RSmall"]), ""]
+                 for label, value in rows]
+        if lines:
+            out.append(Table(lines, colWidths=[width * 0.27, width * 0.73],
+                             style=TableStyle([("VALIGN",(0,0),(-1,-1),"TOP"), ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(-1,-1),2),
+                                               ("TOPPADDING",(0,0),(-1,-1),1), ("BOTTOMPADDING",(0,0),(-1,-1),1)] +
+                                              [("SPAN",(0,i),(1,i)) for i, (label, _v) in enumerate(rows) if not label])))
+        picture: List[Any] = ask or ([Image(str(qr), 2.8*cm, 2.8*cm, kind="proportional")] if qr else [])
+        if picture:
+            out += [Spacer(1, 4), Table([[picture]], colWidths=[width], style=TableStyle([("ALIGN",(0,0),(-1,-1),"CENTER"),
+                                                                                         ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(-1,-1),0)]))]
+        return out
+
+    def _receipt_notes(self, width: float) -> List[Any]:
+        """The customer notes and the terms, then the footer note from Settings and the barcode of the number."""
+        S = self.styles
+        out: List[Any] = []
+        for label, text in self._notes_terms_texts():
+            out += [Spacer(1, 4), Paragraph(label.upper().replace("&AMP;", "&amp;"), S["RLabel"]),
+                    Paragraph(safe_markup(text).replace("\n", "<br/>"), S["RSmall"])]
+        note = str(self.config.get("pdf_settings", {}).get("footer_message", "") or "").strip()
+        out += [Spacer(1, 6), self._rule(width), Spacer(1, 3)]
+        if note:
+            out += [Paragraph(safe_markup(note).replace("\n", "<br/>"), S["RSmallC"]), Spacer(1, 4)]
+        if (code := self._barcode_flowable(5.2*cm, 0.9*cm)) is not None:
+            out.append(code)
+        return out
+
+    def _build_story(self, width: float) -> List[Any]:
+        """The whole strip, top to bottom."""
+        story: List[Any] = self._receipt_header(width) + self._receipt_title(width) + self._receipt_meta(width)
+        story += self._receipt_parties(width)
+        story += [self._rule(width), Spacer(1, 2), self._receipt_items(width), Spacer(1, 2), self._rule(width), Spacer(1, 2)]
+        story += self._receipt_totals(width) + self._receipt_payments(width) + self._receipt_plan(width)
+        story += self._receipt_pay(width) + self._receipt_notes(width)
+        return story
+
+    def generate(self) -> Path:
+        """Writes the receipt PDF and returns its path. The strip is laid out once on a very tall page to measure what is
+        on it, then again on a page exactly that tall (the page of the first layout is kept when the second one does not come
+        out as one page, and for a receipt longer than MAX_HEIGHT, which goes on as more strips)."""
+        self.tight = self.tightened = False
+        margins = (self.MARGIN_TOP + self.MARGIN_BOTTOM) * cm
+        self._height = self.MAX_HEIGHT * cm
+        first = io.BytesIO()
+        self._layout(first)
+        result = first.getvalue()
+        if self.page_count == 1:
+            used = self._height - margins - self._room_left
+            self._height = used + margins + self.SLACK * cm
+            final = io.BytesIO()
+            self._layout(final)
+            if self.page_count == 1:
+                result = final.getvalue()
+        with atomic_write(self.filename, "wb") as fh:          # (a crash or a full disk never leaves half a PDF)
+            fh.write(result)
+        return self.filename
+
+
+def make_invoice_generator(data: Dict[str, Any], config: Dict[str, Any], payments: Optional[List[Dict]] = None,
+                           out_dir: Optional[Path] = None, sample: bool = False) -> PDFGenerator:
+    """The PDF engine for one invoice: the receipt layout when it prints on an 80 mm roll, else the page layout (A4 or A5)."""
+    engine = ReceiptGenerator if paper_for(config, data) == PAPER_RECEIPT else PDFGenerator
+    return engine(data, config, payments=payments, out_dir=out_dir, sample=sample)
 
 
 def sample_invoice_data(config: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -6843,6 +7649,7 @@ class StatementGenerator(PDFGenerator):
     FILE_PREFIX  = "Statement"
     CLIENT_LABEL = "CUSTOMER"
     EXACT_QR     = False                       # it covers many invoices: the picture from Settings is printed
+    PAPERS       = (PAPER_A4,)                 # a statement always prints on A4
     _RED, _GREEN = "#DC2626", "#059669"
 
     def __init__(self, client: Dict[str, str], statement: Dict[str, Any], config: Dict[str, Any],
@@ -7311,7 +8118,8 @@ def _report_invoice(row: Dict[str, Any]) -> Dict[str, Any]:
     cgst, sgst, igst = (sum((g[name] for g in groups), Decimal("0.00")) for name in ("cgst", "sgst", "igst"))
     return {"number": str(row.get("invoice_number") or ""), "date": str(row.get("invoice_date") or ""),
             "client": " ".join(str(row.get("bill_to") or "").split()), "gstin": str(row.get("client_gstin") or "").strip(),
-            "is_gst": is_gst, "igst_invoice": igst_invoice, "taxable": taxable, "cgst": cgst, "sgst": sgst, "igst": igst,
+            "is_gst": is_gst, "bill_kind": bill_kind_of(row), "igst_invoice": igst_invoice, "taxable": taxable, "cgst": cgst,
+            "sgst": sgst, "igst": igst,
             "tax": cgst + sgst + igst, "round_off": _round2(totals["round_off"]), "total": _round2(totals["grand_total"]),
             "rcm": bool(is_gst and row.get("reverse_charge")), "place": str(row.get("place_of_supply") or "").strip(),
             "groups": groups, "lines": lines}
@@ -7479,6 +8287,7 @@ class SalesReportGenerator(PDFGenerator):
     what is on the page); a long list flows over to more pages with its heading repeated."""
 
     FILE_PREFIX = "Sales and GST Report"
+    PAPERS = (PAPER_A4,)                       # a report always prints on (landscape) A4
     _GREY = "#6B7280"
 
     def __init__(self, report: Dict[str, Any], config: Dict[str, Any], out_dir: Optional[Path] = None):
@@ -8140,6 +8949,10 @@ _GSTR_NOTES: Dict[str, str] = {
     "number_long":    f"The number is longer than {GST_NUMBER_LIMIT} characters, which the GST portal does not accept.",
     "original_gone":  "The invoice this credit note is for could not be found, so it is listed by its own figures.",
     "rcm":            "Marked Reverse charge: listed with Reverse Charge = Y, and left out of the tax to pay.",
+    "composition":    "Bills of Supply of a composition dealer are left out of every table: a composition dealer does not file "
+                      "GSTR-1 (the quarterly CMP-08 and the yearly GSTR-4 are filed instead).",
+    "exempt_bill":    "Bills of Supply for exempt supplies are listed as Exempted. Your accountant decides whether some belong "
+                      "under Nil Rated.",
 }
 
 
@@ -8184,11 +8997,23 @@ def build_gstr1(report: Mapping[str, Any], documents: List[Dict[str, Any]], conf
     cdnur: List[Dict[str, Any]] = []
     b2cs: Dict[Tuple[str, Decimal], Dict[str, Any]] = {}
     nil: Dict[Tuple[bool, bool], Decimal] = {}
+    exempt: Dict[Tuple[bool, bool], Decimal] = {}              # sales on a Bill of Supply for exempt supplies
+    left_out = {name: zero for name in _REPORT_FIGURES}        # what a composition dealer's bills add up to: in the report, not here
     hsn: Dict[Tuple[str, str, str, Decimal], Dict[str, Any]] = {}
 
     for doc in documents:
         note = doc.get("kind") == "credit_note"
         number = doc["number"]
+        kind = bill_kind_of(doc)
+        if note and (own_invoice := originals.get(doc.get("against"))) is not None:
+            kind = bill_kind_of(own_invoice) or kind              # a credit note is the kind of bill the invoice it corrects is
+        if kind == BILL_COMPOSITION:
+            flag("composition", number)
+            for name in _REPORT_FIGURES:
+                left_out[name] += doc[name]
+            continue
+        if kind == BILL_EXEMPT:
+            flag("exempt_bill", number)
         gstin = str(doc.get("gstin") or "").strip().upper()
         registered = bool(gstin) and is_valid_gstin(gstin)
         if gstin and not registered:
@@ -8234,6 +9059,9 @@ def build_gstr1(report: Mapping[str, Any], documents: List[Dict[str, Any]], conf
                              and _round2(orig.get("grand_total")) > B2CL_LIMIT)
         for g in doc["groups"]:
             rate = _gst_rate(g["rate"])
+            if kind == BILL_EXEMPT:                              # a Bill of Supply for exempt supplies: reported as exempted
+                exempt[(inter, registered)] = exempt.get((inter, registered), zero) + g["taxable"]
+                continue
             if not doc["is_gst"] or rate == 0:                   # no GST charged: reported as nil rated
                 nil[(inter, registered)] = nil.get((inter, registered), zero) + g["taxable"]
                 continue
@@ -8277,7 +9105,7 @@ def build_gstr1(report: Mapping[str, Any], documents: List[Dict[str, Any]], conf
     b2cs_rows = [b2cs[key] for key in sorted(b2cs, key=lambda k: (k[0], k[1]))]
     negative = [r for r in b2cs_rows if r["taxable"] < 0]
     exemp = [{"label": f"{'Inter' if inter else 'Intra'}-State supplies to {'registered' if registered else 'unregistered'} persons",
-              "nil": nil.get((inter, registered), zero), "exempt": zero, "non_gst": zero}
+              "nil": nil.get((inter, registered), zero), "exempt": exempt.get((inter, registered), zero), "non_gst": zero}
              for inter, registered in ((True, True), (False, True), (True, False), (False, False))]
 
     def hsn_rows(side: str) -> List[Dict[str, Any]]:
@@ -8295,7 +9123,7 @@ def build_gstr1(report: Mapping[str, Any], documents: List[Dict[str, Any]], conf
                         - sum((r[name] for r in cdnur), zero))
     totals["taxable"] += sum((r["nil"] + r["exempt"] + r["non_gst"] for r in exemp), zero)
     problems = [f"{name}: the tables add up to {totals[name]} but the report says {report['totals'][name]}"
-                for name in _REPORT_FIGURES if totals[name] != report["totals"][name]]
+                for name in _REPORT_FIGURES if totals[name] + left_out[name] != report["totals"][name]]
 
     check: List[Dict[str, str]] = []
     for key, sentence in _GSTR_NOTES.items():
@@ -8628,6 +9456,577 @@ def write_accountant_pack(path: Any, data: Mapping[str, Any], config: Mapping[st
     write_xlsx(path, build_accountant_workbook(data, config, today))
 
 
+# --- bringing in a list from a file: clients and items, from an Excel workbook (.xlsx) or a CSV file ----------------------
+# Read with the standard library only. A file is only ever read, never run; an Excel file that declares document types or
+# entities, or unpacks to something huge, is refused. Nothing reaches the data file until the person presses Import.
+IMPORT_CLIENTS, IMPORT_ITEMS = "clients", "items"
+IMPORT_MAX_BYTES = 8 * 1024 * 1024               # the file itself
+IMPORT_MAX_UNPACKED = 96 * 1024 * 1024           # what a workbook may unpack to
+IMPORT_MAX_PARTS = 600                           # the parts a workbook may be made of
+IMPORT_MAX_ROWS = 5000                           # rows (under the column names) brought in at once
+IMPORT_MAX_COLUMNS = 40
+IMPORT_NAME_MAX = 120                            # the name of a client or an item
+IMPORT_NOTE_MAX = 500                            # a client's contact info, an item's description
+IMPORT_SHOWN_ROWS = 200                          # the rows the preview lists
+_NOT_A_WORKBOOK = ("This file could not be opened as an Excel workbook. It may be damaged, or it may not really be an .xlsx "
+                   "file. Try saving it again from Excel, or save it as a CSV file.")
+_NOT_A_LIST = "This does not look like a spreadsheet or a CSV file, so Vyaprix cannot read a list from it."
+_OLD_EXCEL = ("This is an old kind of Excel file (.xls) that Vyaprix cannot read. Open it in Excel, choose File, then Save As, "
+              "pick \u201cExcel Workbook (.xlsx)\u201d or \u201cCSV\u201d, and choose the new file here.")
+_XML_DANGER = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
+_SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+
+class ImportFileError(Exception):
+    """A file that cannot be brought in; the message says why in plain words and is shown as it is."""
+
+
+@dataclass
+class ImportTable:
+    """What was read from a file: its rows of text (the first is usually the column names), the number each row has in the
+    file, the name of the sheet it came from, and whether the file had more rows or columns than are brought in at once."""
+    rows: List[List[str]]
+    numbers: List[int]
+    sheet: str = ""
+    cut_rows: bool = False
+    cut_columns: bool = False
+
+
+@dataclass
+class ImportRow:
+    """One row of a file as it would be saved. `state` is "new" (it will be added), "exists" (the list already has that name),
+    "repeat" (an earlier row of the file has it) or "problem" (it cannot be used); `note` says why, or what was left out."""
+    number: int
+    values: Dict[str, Any]
+    state: str
+    note: str = ""
+
+
+def _xlsx_part(archive: Any, name: str) -> Any:
+    """One part of a workbook, opened for reading -- None when the workbook has no such part. A part that declares a document
+    type or entities (a way to make an XML file eat memory or read other files) is refused, wherever in the part it is."""
+    try:
+        info = archive.getinfo(name)
+    except KeyError:
+        return None
+    if info.file_size > IMPORT_MAX_UNPACKED:
+        raise ImportFileError(_NOT_A_WORKBOOK)
+    with archive.open(info) as scan:
+        tail = b""
+        while True:
+            chunk = scan.read(1024 * 1024)
+            if not chunk:
+                break
+            if _XML_DANGER.search(tail + chunk):
+                raise ImportFileError("This file holds something Vyaprix will not open, to keep your data safe. Save it again "
+                                      "from Excel as an ordinary .xlsx or CSV file and try once more.")
+            tail = chunk[-16:]
+    return archive.open(info)
+
+
+def _xlsx_text_of(node: Any) -> str:
+    """The text of a shared or inline string: its plain text, or the pieces of its formatted runs (a phonetic guide is left out)."""
+    pieces: List[str] = []
+    for child in node:
+        if child.tag == _SHEET_NS + "t":
+            pieces.append(child.text or "")
+        elif child.tag == _SHEET_NS + "r":
+            pieces.extend(piece.text or "" for piece in child if piece.tag == _SHEET_NS + "t")
+    return "".join(pieces)
+
+
+def _xlsx_shared_strings(archive: Any) -> List[str]:
+    stream = _xlsx_part(archive, "xl/sharedStrings.xml")
+    if stream is None:
+        return []
+    strings: List[str] = []
+    with stream:
+        for _event, element in ElementTree.iterparse(stream):
+            if element.tag == _SHEET_NS + "si":
+                strings.append(_xlsx_text_of(element))
+                element.clear()
+    return strings
+
+
+def _xlsx_percent_styles(archive: Any) -> Set[int]:
+    """The cell styles that show a number as a percentage (Excel keeps 18% as 0.18): their numbers are read as 18."""
+    stream = _xlsx_part(archive, "xl/styles.xml")
+    if stream is None:
+        return set()
+    with stream:
+        root = ElementTree.parse(stream).getroot()
+    codes = {int(node.get("numFmtId")): str(node.get("formatCode") or "")
+             for node in root.iter(_SHEET_NS + "numFmt") if str(node.get("numFmtId") or "").isdigit()}
+    percent: Set[int] = set()
+    formats = root.find(_SHEET_NS + "cellXfs")
+    if formats is not None:
+        for index, node in enumerate(formats.findall(_SHEET_NS + "xf")):
+            number_format = int(node.get("numFmtId")) if str(node.get("numFmtId") or "").isdigit() else 0
+            if number_format in (9, 10) or "%" in codes.get(number_format, ""):
+                percent.add(index)
+    return percent
+
+
+def _xlsx_first_sheet(archive: Any) -> Tuple[str, str]:
+    """(the part that holds the first sheet that is not hidden, its name)."""
+    stream = _xlsx_part(archive, "xl/workbook.xml")
+    if stream is None:
+        raise ImportFileError(_NOT_A_WORKBOOK)
+    with stream:
+        workbook = ElementTree.parse(stream).getroot()
+    targets: Dict[str, str] = {}
+    rels = _xlsx_part(archive, "xl/_rels/workbook.xml.rels")
+    if rels is not None:
+        with rels:
+            for rel in ElementTree.parse(rels).getroot():
+                if rel.get("Id") and rel.get("Target"):
+                    targets[str(rel.get("Id"))] = str(rel.get("Target"))
+    for sheet in workbook.iter(_SHEET_NS + "sheet"):
+        target = targets.get(str(sheet.get(_REL_ID) or ""))
+        if (sheet.get("state") or "visible") != "visible" or not target:
+            continue
+        parts: List[str] = []
+        for piece in (target.lstrip("/") if target.startswith("/") else "xl/" + target).split("/"):
+            if piece == "..":
+                if parts:
+                    parts.pop()
+            elif piece and piece != ".":
+                parts.append(piece)
+        return "/".join(parts), str(sheet.get("name") or "")
+    raise ImportFileError("This workbook has no sheet that can be read. Check that it is not empty and that its first sheet "
+                          "is not hidden.")
+
+
+def _xlsx_column_index(reference: str) -> int:
+    """"A1" -> 0, "C7" -> 2, "AB3" -> 27."""
+    number = 0
+    for char in reference.upper():
+        if not "A" <= char <= "Z":
+            break
+        number = number * 26 + ord(char) - 64
+    return max(0, number - 1)
+
+
+def _excel_number_text(raw: str, percent: bool = False) -> str:
+    """A number as Excel stored it, written the way a person would: 9876543210 (not 9.87654321E+9), 0.1 (not 0.10000000000000001),
+    and 18 for a cell that shows 18% (Excel keeps 0.18)."""
+    try:
+        number = Decimal(raw.strip())
+    except InvalidOperation:
+        return raw.strip()
+    if not number.is_finite():
+        return ""
+    if percent:
+        number *= 100
+    if number == number.to_integral_value():
+        return str(int(number))
+    return format(Decimal(f"{float(number):.12g}").normalize(), "f")
+
+
+def _xlsx_cell_text(cell: Any, shared: List[str], percent_styles: Set[int]) -> str:
+    kind = cell.get("t") or "n"
+    if kind == "inlineStr":
+        node = cell.find(_SHEET_NS + "is")
+        return _xlsx_text_of(node) if node is not None else ""
+    value = cell.find(_SHEET_NS + "v")
+    raw = value.text if value is not None and value.text is not None else ""
+    if kind == "s":
+        try:
+            return shared[int(raw)]
+        except (ValueError, IndexError):
+            return ""
+    if kind in ("str", "d"):
+        return raw
+    if kind == "b":
+        return "TRUE" if raw.strip() in ("1", "true") else "FALSE"
+    if kind == "e" or not raw.strip():
+        return ""
+    style = str(cell.get("s") or "")
+    return _excel_number_text(raw, percent=style.isdigit() and int(style) in percent_styles)
+
+
+def _read_xlsx(path: Path) -> ImportTable:
+    """The rows of the first sheet of an Excel workbook (blank rows left out, each keeping its number in the sheet)."""
+    rows: List[List[str]] = []
+    numbers: List[int] = []
+    cut_rows = cut_columns = False
+    try:
+        with zipfile.ZipFile(path) as archive:
+            infos = archive.infolist()
+            if len(infos) > IMPORT_MAX_PARTS or sum(info.file_size for info in infos) > IMPORT_MAX_UNPACKED:
+                raise ImportFileError(_NOT_A_WORKBOOK)
+            sheet_part, sheet_name = _xlsx_first_sheet(archive)
+            shared = _xlsx_shared_strings(archive)
+            percent_styles = _xlsx_percent_styles(archive)
+            stream = _xlsx_part(archive, sheet_part)
+            if stream is None:
+                raise ImportFileError(_NOT_A_WORKBOOK)
+            with stream:
+                for _event, element in ElementTree.iterparse(stream):
+                    if element.tag != _SHEET_NS + "row":
+                        continue
+                    given = str(element.get("r") or "")
+                    number = int(given) if given.isdigit() else (numbers[-1] + 1 if numbers else 1)
+                    cells: Dict[int, str] = {}
+                    position = 0
+                    for cell in element:
+                        if cell.tag != _SHEET_NS + "c":
+                            continue
+                        column = _xlsx_column_index(str(cell.get("r") or "")) if cell.get("r") else position
+                        position = column + 1
+                        text = _xlsx_cell_text(cell, shared, percent_styles)
+                        if not text.strip():
+                            continue
+                        if column >= IMPORT_MAX_COLUMNS:
+                            cut_columns = True
+                        else:
+                            cells[column] = text
+                    element.clear()
+                    if not cells:
+                        continue
+                    if len(rows) > IMPORT_MAX_ROWS:              # (the first row is the column names)
+                        cut_rows = True
+                        break
+                    rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+                    numbers.append(number)
+    except ImportFileError:
+        raise
+    except Exception as exc:                                    # (a damaged, locked or unusual file: say so in plain words)
+        logger.warning("Could not read the workbook %s: %s", path, exc)
+        raise ImportFileError(_NOT_A_WORKBOOK) from exc
+    return _padded_table(rows, numbers, sheet_name, cut_rows, cut_columns)
+
+
+def _padded_table(rows: List[List[str]], numbers: List[int], sheet: str = "", cut_rows: bool = False,
+                  cut_columns: bool = False) -> ImportTable:
+    width = max((len(row) for row in rows), default=0)
+    return ImportTable([row + [""] * (width - len(row)) for row in rows], numbers, sheet, cut_rows, cut_columns)
+
+
+def _decode_text_file(data: bytes) -> str:
+    """The text of a CSV file in whichever way Excel saved it: UTF-16 or UTF-8 with a mark at the start, plain UTF-8, or the
+    Windows western alphabet (Excel's usual CSV)."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            raise ImportFileError(_NOT_A_LIST) from None
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1")
+
+
+def _read_csv(data: bytes) -> ImportTable:
+    """The rows of a CSV file; the separator (comma, semicolon, tab or bar) is found from its first line."""
+    if b"\x00" in data[:4096] and not data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise ImportFileError(_NOT_A_LIST)
+    text = _decode_text_file(data)
+    first = next((line for line in text.splitlines() if line.strip()), "")
+    counts = [(first.count(sep), -n, sep) for n, sep in enumerate((",", ";", "\t", "|"))]
+    best = max(counts)
+    delimiter = best[2] if best[0] else ","
+    rows: List[List[str]] = []
+    numbers: List[int] = []
+    cut_rows = cut_columns = False
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+        for record in reader:
+            if not any(cell.strip() for cell in record):
+                continue
+            if len(rows) > IMPORT_MAX_ROWS:
+                cut_rows = True
+                break
+            if len(record) > IMPORT_MAX_COLUMNS:
+                cut_columns = cut_columns or any(cell.strip() for cell in record[IMPORT_MAX_COLUMNS:])
+                record = record[:IMPORT_MAX_COLUMNS]
+            rows.append([cell for cell in record])
+            numbers.append(reader.line_num)
+    except csv.Error as exc:
+        raise ImportFileError(f"This file could not be read as a list ({exc}).") from None
+    return _padded_table(rows, numbers, "", cut_rows, cut_columns)
+
+
+def read_import_file(path: Any) -> ImportTable:
+    """The rows of an Excel workbook (.xlsx; its first sheet that is not hidden) or a CSV file. What the file really is is told by
+    what is in it, not by its name. Raises ImportFileError, with a plain-words message, for a file that cannot be used."""
+    target = Path(str(path))
+    try:
+        size = target.stat().st_size
+    except OSError:
+        raise ImportFileError("That file could not be found. It may have been moved or deleted.") from None
+    if size > IMPORT_MAX_BYTES:
+        raise ImportFileError(f"That file is too big to bring in ({size / 1048576:.0f} MB; the most is "
+                              f"{IMPORT_MAX_BYTES // 1048576} MB). Split the list into smaller files.")
+    try:
+        with open(target, "rb") as handle:
+            data = handle.read(IMPORT_MAX_BYTES + 1)
+    except OSError as exc:
+        raise ImportFileError(_friendly_any(exc)) from None
+    if data[:4] == b"PK\x03\x04":
+        table = _read_xlsx(target)
+    elif data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" or target.suffix.lower() == ".xls" and data[:5] != b"<?xml":
+        raise ImportFileError(_OLD_EXCEL)
+    elif data[:5] == b"%PDF-":
+        raise ImportFileError("This is a PDF, not a list. Open the list in Excel and save it as an Excel workbook (.xlsx) or a "
+                              "CSV file instead.")
+    else:
+        table = _read_csv(data)
+    if not table.rows:
+        raise ImportFileError("There is nothing in this file to bring in.")
+    return table
+
+
+# the columns a person can say a column of the file is, for each kind of list
+IMPORT_ROLES: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    IMPORT_CLIENTS: (("name", "Client name"), ("contact", "Contact info"), ("gstin", "GSTIN")),
+    IMPORT_ITEMS: (("title", "Item name"), ("description", "Description"), ("unit", "Unit"), ("amount", "Usual rate"),
+                   ("tax_rate", "GST rate (%)"), ("hsn", "HSN / SAC code")),
+}
+#: the column headings people use for each, written without capitals, spaces or marks ("Client Name" -> "clientname")
+_IMPORT_HEADINGS: Dict[str, Dict[str, Set[str]]] = {
+    IMPORT_CLIENTS: {
+        "name": {"name", "clientname", "client", "customername", "customer", "company", "companyname", "partyname", "party",
+                 "businessname", "business", "firmname", "firm", "tradename", "legalname", "billto", "billtoname",
+                 "accountname", "organisation", "organization", "organisationname", "organizationname", "buyername", "buyer"},
+        "gstin": {"gstin", "gstno", "gstnumber", "gstinno", "gstinnumber", "gstid", "gstregno", "gstregistrationno",
+                  "gstregistrationnumber", "gstidentificationnumber", "gstinuin", "gst", "taxid", "taxno", "taxnumber"},
+        "contact": {"contact", "contactinfo", "contactdetails", "contactno", "contactnumber", "phone", "phoneno", "phonenumber",
+                    "mobile", "mobileno", "mobilenumber", "telephone", "tel", "cell", "whatsapp", "email", "emailid",
+                    "emailaddress", "mail", "address", "address1", "addressline1", "address2", "addressline2", "address3",
+                    "street", "area", "locality", "city", "town", "district", "state", "pin", "pincode", "zip", "zipcode",
+                    "postalcode", "postcode", "country", "contactperson", "contactname", "attention"},
+    },
+    IMPORT_ITEMS: {
+        "title": {"item", "itemname", "itemtitle", "title", "product", "productname", "service", "servicename", "name", "goods",
+                  "article", "particulars", "itemservice", "itemorservice"},
+        "description": {"description", "itemdescription", "details", "itemdetails", "remarks", "notes", "about",
+                        "productdescription", "descriptionofgoods", "descriptionofgoodsorservices"},
+        "unit": {"unit", "units", "uom", "unitofmeasure", "unitofmeasurement", "per"},
+        "amount": {"rate", "price", "unitprice", "priceperunit", "rateperunit", "sellingprice", "saleprice", "salesprice", "mrp",
+                   "cost", "amount", "usualrate", "itemrate", "itemprice", "baserate", "unitrate", "listprice", "rateinr",
+                   "priceinr", "rate\u20b9", "rs"},
+        "tax_rate": {"gst", "gstrate", "gstpercent", "gstpercentage", "tax", "taxrate", "taxpercent", "taxpercentage", "igst",
+                     "gstrateinpercent", "rateofgst", "taxslab", "gstslab", "gstrateinpct", "gstpct"},
+        "hsn": {"hsn", "sac", "hsnsac", "hsncode", "saccode", "hsnsaccode", "hsnorsac", "hsnsacno", "hsnno", "hsnsacnumber"},
+    },
+}
+#: when no heading matches exactly: a role for any heading that has one of these words in it (tried in this order)
+_IMPORT_WORDS: Dict[str, Tuple[Tuple[str, Tuple[str, ...]], ...]] = {
+    IMPORT_CLIENTS: (("gstin", ("gstin",)), ("contact", ("email", "phone", "mobile", "address", "pincode", "contact")),
+                     ("name", ("name",))),
+    IMPORT_ITEMS: (("hsn", ("hsn",)), ("tax_rate", ("gst", "tax")), ("amount", ("price", "rate", "mrp")),
+                   ("unit", ("uom", "unit")), ("title", ("item", "product", "service")),
+                   ("description", ("description", "detail"))),
+}
+
+
+def _heading_key(text: Any) -> str:
+    return re.sub(r"[^a-z0-9\u20b9]+", "", str(text or "").lower())
+
+
+def guess_import_roles(kind: str, headings: List[str]) -> List[str]:
+    """What each column of the file most likely holds, from its heading: one of the role keys of IMPORT_ROLES[kind], or "" for a
+    column that is not used. Every role except the contact info is given to one column only (the first that fits)."""
+    exact = _IMPORT_HEADINGS[kind]
+    roles: List[str] = []
+    taken: Set[str] = set()
+    for heading in headings:
+        key = _heading_key(heading)
+        role = next((name for name, words in exact.items() if key in words), "")
+        if not role and key:
+            role = next((name for name, words in _IMPORT_WORDS[kind] if any(word in key for word in words)), "")
+        if role and role != "contact" and role in taken:
+            role = ""
+        if role:
+            taken.add(role)
+        roles.append(role)
+    if kind == IMPORT_ITEMS and "title" not in taken and "description" in taken:      # only "Description of goods": it names the item
+        roles[roles.index("description")] = "title"
+    return roles
+
+
+def _cell_text(value: Any) -> str:
+    """A cell as clean text: without the apostrophe a spreadsheet puts in front of text that looks like a formula (Vyaprix's own
+    exports do too), without odd spaces."""
+    text = str(value if value is not None else "").replace("\u00a0", " ").replace("\u200b", "").strip()
+    if len(text) > 1 and text[0] == "'" and text[1] in "=+-@\t\r":
+        text = text[1:]
+    return text
+
+
+def _import_line(value: Any) -> str:
+    return " ".join(_cell_text(value).split())
+
+
+def _several_lines(value: Any, limit: int) -> str:
+    """Text with its own line breaks kept, each line tidied, and at most `limit` characters."""
+    lines = [" ".join(line.split()) for line in _cell_text(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    return "\n".join(line for line in lines if line)[:limit].rstrip()
+
+
+def _shorten(text: str, limit: int) -> Tuple[str, bool]:
+    """(`text` cut to at most `limit` characters -- at the end of a line when it has lines --, whether it had to be cut)."""
+    if len(text) <= limit:
+        return text, False
+    cut = text[:limit]
+    if "\n" in cut and text[limit] != "\n":
+        cut = cut.rsplit("\n", 1)[0]
+    return cut.rstrip(), True
+
+
+_IMPORT_MONEY_MARKS = re.compile(r"(?i)(?:\u20b9|rs\.?|inr|/-)")
+
+
+def _import_number(value: Any) -> Optional[Decimal]:
+    """A number as a person writes it in a cell: with \u20b9, Rs., commas (also 1,25,000), a closing /- or a % sign. None when
+    the cell does not hold a number (or holds none at all)."""
+    text = _IMPORT_MONEY_MARKS.sub("", _import_line(value)).replace(",", "").replace("%", "").replace(" ", "")
+    if not text:
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def _clean_client_row(cells: Mapping[str, List[str]]) -> Tuple[Dict[str, Any], str, str]:
+    """(what to save, what is wrong with the row -- "" when nothing, what was left out) for one client."""
+    name = _import_line((cells.get("name") or [""])[0])
+    values: Dict[str, Any] = {"name": name, "contact": "", "gstin": ""}
+    notes: List[str] = []
+    lines: List[str] = []
+    for cell in cells.get("contact") or []:
+        for line in _several_lines(cell, 20 * IMPORT_NOTE_MAX).split("\n"):
+            if line and (not lines or lines[-1] != line):
+                lines.append(line)
+    values["contact"], cut = _shorten("\n".join(lines), IMPORT_NOTE_MAX)
+    if cut:
+        notes.append("The contact info was shortened.")
+    gstin = "".join(_cell_text((cells.get("gstin") or [""])[0]).split()).upper()
+    if gstin and not is_valid_gstin(gstin):
+        notes.append("The GSTIN is not valid, so it was left empty.")
+        gstin = ""
+    values["gstin"] = gstin
+    problem = ""
+    if not name:
+        problem = "There is no name in this row."
+    elif len(name) > IMPORT_NAME_MAX:
+        problem = f"The name is longer than {IMPORT_NAME_MAX} characters."
+    return values, problem, " ".join(notes)
+
+
+def _clean_item_row(cells: Mapping[str, List[str]]) -> Tuple[Dict[str, Any], str, str]:
+    """(what to save, what is wrong with the row, what was left out) for one item."""
+    title = _import_line((cells.get("title") or [""])[0])
+    values: Dict[str, Any] = {"title": title, "description": "", "unit": "", "amount": 0.0, "hsn": "", "tax_rate": None}
+    notes: List[str] = []
+    values["description"], cut = _shorten(_several_lines((cells.get("description") or [""])[0], 20 * IMPORT_NOTE_MAX), IMPORT_NOTE_MAX)
+    if cut:
+        notes.append("The description was shortened.")
+    problem = ""
+    if not title:
+        problem = "There is no name in this row."
+    elif len(title) > IMPORT_NAME_MAX:
+        problem = f"The name is longer than {IMPORT_NAME_MAX} characters."
+    unit = _import_line((cells.get("unit") or [""])[0])
+    if unit:
+        if len(unit) > UNIT_NAME_MAX:
+            notes.append(f"The unit is longer than {UNIT_NAME_MAX} characters, so it was left empty.")
+            unit = ""
+        else:
+            unit = {name.casefold(): name for name in unit_choices()}.get(unit.casefold(), unit)
+    values["unit"] = unit
+    rate_text = _import_line((cells.get("amount") or [""])[0])
+    if rate_text:
+        rate = _import_number(rate_text)
+        if rate is None:
+            problem = problem or f"The rate \u201c{rate_text[:30]}\u201d is not a number."
+        elif rate < 0:
+            problem = problem or "The rate is below 0."
+        elif rate > Decimal("100000000000"):
+            problem = problem or "The rate is too big."
+        else:
+            values["amount"] = float(rate.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    gst_text = _import_line((cells.get("tax_rate") or [""])[0])
+    if gst_text:
+        gst = _import_number(gst_text)
+        if gst is None or not 0 <= gst <= 100:
+            problem = problem or f"The GST rate \u201c{gst_text[:30]}\u201d is not between 0 and 100."
+        else:
+            values["tax_rate"] = float(gst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    hsn = re.sub(r"[\s.\-]+", "", _cell_text((cells.get("hsn") or [""])[0]))
+    if hsn and not (hsn.isdigit() and 2 <= len(hsn) <= 8):
+        notes.append("The HSN / SAC code is not 2 to 8 digits, so it was left empty.")
+        hsn = ""
+    values["hsn"] = hsn
+    return values, problem, " ".join(notes)
+
+
+def plan_import(kind: str, rows: List[List[str]], numbers: List[int], roles: List[str], known: Iterable[str]) -> List[ImportRow]:
+    """What bringing in `rows` would do. `roles` says what each column holds (see IMPORT_ROLES) and `known` is the names (of
+    clients) or titles (of items) the list already has. Blank rows are not listed. Whatever the list has already, in any
+    capital letters, is left as it is (the row is "exists"), and so is a name that an earlier row of the file has ("repeat")."""
+    key_of = "name" if kind == IMPORT_CLIENTS else "title"
+    clean = _clean_client_row if kind == IMPORT_CLIENTS else _clean_item_row
+    existing = {str(name).casefold() for name in known}
+    seen: Set[str] = set()
+    planned: List[ImportRow] = []
+    for cells, number in zip(rows, numbers):
+        by_role: Dict[str, List[str]] = {}
+        for index, role in enumerate(roles):
+            if role and index < len(cells) and _cell_text(cells[index]):
+                by_role.setdefault(role, []).append(cells[index])
+        if not by_role:
+            continue
+        values, problem, note = clean(by_role)
+        key = str(values[key_of]).casefold()
+        if problem:
+            planned.append(ImportRow(number, values, "problem", problem))
+        elif key in existing:
+            planned.append(ImportRow(number, values, "exists", note))
+        elif key in seen:
+            planned.append(ImportRow(number, values, "repeat", note))
+        else:
+            seen.add(key)
+            planned.append(ImportRow(number, values, "new", note))
+    return planned
+
+
+def import_sample_sheets(kind: str) -> List[Dict[str, Any]]:
+    """A sample file for write_xlsx: one sheet of made-up examples with the column names Vyaprix understands, and one sheet saying
+    how to fill it in."""
+    if kind == IMPORT_CLIENTS:
+        head = ["Client Name", "Phone", "Email", "Address", "City", "State", "GSTIN"]
+        examples: List[List[Any]] = [
+            ["Sharma Events", "98765 43210", "bookings@sharma-events.example", "12 MG Road", "Pune", "Maharashtra", "27ABCDE1234F1Z5"],
+            ["Anita Caterers", "98200 11122", "", "4 Park Street", "Kolkata", "West Bengal", ""],
+            ["Green Valley School", "0120 4567890", "office@greenvalley.example", "Sector 21", "Noida", "Uttar Pradesh", ""]]
+        widths, sheet = [26, 16, 32, 22, 14, 18, 20], "Clients"
+        notes = ["How to fill in this sheet", "Keep the column names in the first row and put one client on each row below it.",
+                 "Only the name is needed. Phone, email, address, city and state are all put together as the client's contact info.",
+                 "The GSTIN is optional; one that is not valid is left empty.",
+                 "A client whose name is already in Vyaprix is left as it is.",
+                 "Delete the three example rows, then choose this file in Vyaprix with Import."]
+    else:
+        head = ["Item Name", "Description", "Unit", "Rate", "GST %", "HSN/SAC"]
+        examples = [["Stage setup", "Stage up to 20 x 16 ft", "Nos", 25000, 18, "998596"],
+                    ["Sound system", "Speakers, mixer and operator, per day", "Day", 8000, 18, "997319"],
+                    ["Veg thali", "Full meal with sweet", "Plate", 350, 5, "996331"]]
+        widths, sheet = [26, 38, 12, 12, 10, 14], "Items"
+        notes = ["How to fill in this sheet", "Keep the column names in the first row and put one item on each row below it.",
+                 "Only the item name is needed. The rate is the usual price for one unit, and the GST % is the usual GST rate.",
+                 "The HSN / SAC code has 2 to 8 digits; one that is not valid is left empty.",
+                 "An item whose name is already in Vyaprix is left as it is.",
+                 "Delete the three example rows, then choose this file in Vyaprix with Import."]
+    return [{"name": sheet, "rows": [[(text, "head") for text in head], *examples], "widths": widths, "freeze": 1},
+            {"name": "How to fill in", "rows": [[(notes[0], "bold")], *[[(line, "wrap")] for line in notes[1:]]], "widths": [96]}]
+
+
 class QuotationGenerator(PDFGenerator):
     """Draws a quotation as an A4 PDF. It is the invoice page -- the letterhead, the customer, the items, the GST and the
     totals, in the template and brand colour chosen for it -- with its own title, the day the offer is valid until, a
@@ -8642,6 +10041,7 @@ class QuotationGenerator(PDFGenerator):
     TOTAL_LABEL  = "Quotation Total"           # the last line of the totals box
     EXACT_QR     = False                       # an offer asks for no money yet
     PLAN_CAPTION = "Proposed Payment Schedule"
+    SHOW_COMPOSITION_NOTICE = False            # (that notice belongs on the bill itself, not on an offer)
 
     def __init__(self, data: Dict[str, Any], config: Dict[str, Any], out_dir: Optional[Path] = None):
         super().__init__(data, config, payments=[], out_dir=out_dir or QUOTATIONS_DIR)
@@ -8676,7 +10076,7 @@ class QuotationGenerator(PDFGenerator):
             cells.append(("Place of Supply", safe_markup(place)))
         if self.is_gst and d.get("reverse_charge"):
             cells.append(("Reverse Charge", "Yes"))
-        return cells
+        return cells + self._extra_cells()
 
     def _build_totals(self, width: float, totals: Dict[str, Any]) -> Table:
         """The invoice's totals box without the payment lines: it ends with the Quotation Total."""
@@ -8768,7 +10168,7 @@ class CreditNoteGenerator(QuotationGenerator):
             cells.append(("Place of Supply", safe_markup(place)))
         if self.is_gst and d.get("reverse_charge"):
             cells.append(("Reverse Charge", "Yes"))
-        return cells
+        return cells + self._extra_cells()
 
     def _build_summary(self, width: float) -> List[Any]:
         """The totals, then what the credit note is for: the invoice it reduces and the reason."""
@@ -9744,6 +11144,8 @@ class Toast(QFrame):
     ACTION_MS = 7000                        # a message with a button stays longer, so there is time to press it
     FADE_MS = 200
     MAX_WIDTH = 560
+    WARNING_WIDTH = 720                     # a warning has more to say than "Saved"
+    WARNING_MS = 6500                       # ... and is read more slowly
     BOTTOM_GAP = 76                         # kept clear of the buttons along the bottom of a page
     TONES = {"success": ("success", "check"), "info": ("info", "info"), "warning": ("warning", "alert"),
              "error": ("danger", "cross")}
@@ -9774,7 +11176,7 @@ class Toast(QFrame):
         self.setFont(font)
         metrics = QFontMetrics(font)
         self._action_w = (metrics.horizontalAdvance(self._action[0]) + 36) if self._action is not None else 0
-        limit = max(220, min(self.MAX_WIDTH, window.width() - 64))
+        limit = max(220, min(self.WARNING_WIDTH if self._kind == "warning" else self.MAX_WIDTH, window.width() - 64))
         self._shown_text = metrics.elidedText(self._text, Qt.TextElideMode.ElideRight, limit - 72 - self._action_w)
         self.setFixedSize(min(limit, metrics.horizontalAdvance(self._shown_text) + 72 + self._action_w), 46)
         self._anim = QVariantAnimation(self)
@@ -9793,7 +11195,8 @@ class Toast(QFrame):
             self._anim.setStartValue(0.0)
             self._anim.setEndValue(1.0)
             self._anim.start()
-        self._timer.start(ms if ms is not None else (self.ACTION_MS if self._action is not None else self.SHOW_MS))
+        self._timer.start(ms if ms is not None else (self.ACTION_MS if self._action is not None else
+                                                     self.WARNING_MS if self._kind == "warning" else self.SHOW_MS))
 
     # ---- showing --------------------------------------------------------------------------------------------- #
     @classmethod
@@ -9942,6 +11345,21 @@ def notify(widget: Optional[QWidget], text: str, kind: str = "success",
             Messagebox.show_info(APP_NAME, text, parent=widget)
     except Exception:                       # a pop-up message is a courtesy: whatever went wrong, the work itself is done
         logger.warning("Could not show the message %r", text, exc_info=True)
+
+
+def notify_after(widget: Optional[QWidget], text: str, kind: str = "warning", delay_ms: int = 1800) -> None:
+    """Shows a second message a moment after the one that is showing now, so that both can be read (a new message replaces the old
+    one at once). It is dropped when another message has taken the first one's place meanwhile: the person has moved on."""
+    shown = Toast._current
+
+    def show() -> None:
+        if Toast._current is shown:
+            notify(widget, text, kind)
+
+    try:
+        QTimer.singleShot(delay_ms, widget if widget is not None else QApplication.instance(), show)
+    except Exception:
+        logger.warning("Could not schedule the message %r", text, exc_info=True)
 
 
 # ---- page fade ------------------------------------------------------------------------------------------------- #
@@ -10890,6 +12308,8 @@ class KeyTable(QTableWidget):
 #  13. PDF VIEWER, PRINTING & SHARING
 # =============================================================================
 PDF_FIT_FILL: float = 0.97                # Tk: the fitted page fills 97% of the canvas
+PDF_STRIP_RATIO: float = 2.2              # a page more than this many times taller than it is wide is a strip (an 80 mm receipt)
+PDF_STRIP_SCALE: float = 2.0              # a strip opens this many screen pixels to the point wide at most: its small type can be read
 PDF_ZOOM_STEP: float = 0.15
 PDF_PRINT_MAX_DPI: int = 300
 PDF_MAX_RENDER_PIXELS: int = 64_000_000   # safety net for the biggest zoom on a 4K / HiDPI screen
@@ -11100,6 +12520,7 @@ class PDFViewer(QDialog):
         self.page_idx = 0
         self.total = 0
         self.zoom = 1.0
+        self._open_zoom_pending = True   # the first picture of a long narrow page (a receipt) is drawn larger: see _render
         self._failed = False        # the PDF could not be opened: show()/exec() become no-ops
         self._released = False
         self._placed = False
@@ -11324,6 +12745,14 @@ class PDFViewer(QDialog):
         if page_pt.width() <= 0 or page_pt.height() <= 0:
             return
         fit_z = min(cw / page_pt.width(), ch / page_pt.height()) * PDF_FIT_FILL
+        if self._open_zoom_pending:
+            self._open_zoom_pending = False
+            if page_pt.height() > PDF_STRIP_RATIO * page_pt.width():
+                # A long narrow page (an 80 mm receipt) opens large enough to read its small type, and is scrolled;
+                # Fit (Ctrl+0) shows all of it.
+                wanted = min(cw / page_pt.width() * PDF_FIT_FILL, PDF_STRIP_SCALE)
+                self.zoom = round(max(1.0, min(self.MAX_ZOOM, wanted / fit_z)), 4)
+                reset_scroll = True                                 # (at the top, where a receipt begins)
         z = fit_z * self.zoom
         w = max(int(page_pt.width() * z), 1)
         h = max(int(page_pt.height() * z), 1)
@@ -11468,22 +12897,35 @@ class PDFViewer(QDialog):
             if not painter.begin(printer):
                 raise ValueError("The print job could not be started.\n"
                                  "Check that the printer is switched on and not in use by another program.")
-            dpi = min(printer.resolution() or PDF_PRINT_MAX_DPI, PDF_PRINT_MAX_DPI)
+            printer_dpi = printer.resolution() or PDF_PRINT_MAX_DPI
+            dpi = min(printer_dpi, PDF_PRINT_MAX_DPI)
             scale = dpi / 72.0
+            dots_per_point = printer_dpi / 72.0
             for page_index in range(self.total):
                 if page_index > 0:
                     printer.newPage()
                 size_pt = self.doc.pagePointSize(page_index)
                 image = _render_on_white(self.doc, page_index, QSize(max(round(size_pt.width() * scale), 1),
                                                                      max(round(size_pt.height() * scale), 1)))
-                # Fit the page into the printable area, centred. (Tk moved the painter's viewport cumulatively, so
-                # every page after the first was drawn at the wrong offset.)
+                # A page prints at its real size when the paper is big enough (an A5 invoice or an 80 mm receipt on
+                # an A4 sheet is no longer blown up to fill it); a page bigger than the printable area is shrunk to
+                # fit, centred as before. (Tk moved the painter's viewport cumulatively, so every page after the
+                # first was drawn at the wrong offset.)
                 area = painter.viewport()
-                fitted = image.size().scaled(area.size(), Qt.AspectRatioMode.KeepAspectRatio)
-                target = QRect(area.x() + (area.width() - fitted.width()) // 2,
-                               area.y() + (area.height() - fitted.height()) // 2,
-                               fitted.width(), fitted.height())
-                painter.drawImage(target, image)
+                natural = QSize(max(round(size_pt.width() * dots_per_point), 1),
+                                max(round(size_pt.height() * dots_per_point), 1))
+                if natural.width() <= area.width() and natural.height() <= area.height():
+                    fitted = natural
+                else:
+                    fitted = natural.scaled(area.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                left = area.x() + (area.width() - fitted.width()) // 2
+                # Pages short enough for the paper start at the top (a receipt on a long roll must not end up
+                # in the middle of it); pages as tall as the paper stay centred.
+                if natural.height() <= area.height():
+                    top = area.y()
+                else:
+                    top = area.y() + (area.height() - fitted.height()) // 2
+                painter.drawImage(QRect(left, top, fitted.width(), fitted.height()), image)
         except Exception as exc:
             if busy:
                 QApplication.restoreOverrideCursor()
@@ -11711,6 +13153,23 @@ class _EditDialog(QDialog):
         if not widget.accessibleName():
             widget.setAccessibleName(accessible_caption(label))
 
+    def _add_pair(self, left: Tuple[str, QWidget], right: Tuple[str, QWidget], space_after: int = 12) -> None:
+        """Two labelled fields side by side."""
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        for label, widget in (left, right):
+            col = QVBoxLayout()
+            col.setSpacing(4)
+            caption = make_label(label, "h3")
+            col.addWidget(caption)
+            col.addWidget(widget)
+            caption.setBuddy(widget)
+            if not widget.accessibleName():
+                widget.setAccessibleName(accessible_caption(label))
+            row.addLayout(col, 1)
+        self._root.addLayout(row)
+        self._root.addSpacing(space_after)
+
     @staticmethod
     def _multiline(placeholder: str, rows: int) -> PlaceholderText:
         box = PlaceholderText(placeholder=placeholder, height=rows)
@@ -11734,11 +13193,12 @@ class _EditDialog(QDialog):
 
 
 class ClientDialog(_EditDialog):
-    """Add or edit a single Address Book entry."""
+    """Add or edit a single Address Book entry: the name, the contact details and the GSTIN, and what the client is usually
+    billed (payment terms, GST rate, discount) -- which fill in by themselves when the client is picked on a new invoice."""
 
     def __init__(self, parent, db_manager: "DatabaseManager", client: Optional[Dict], on_saved: Callable):
         super().__init__(parent, "Edit Client" if client else "Add Client",
-                         "Edit Client Details" if client else "New Client Details")
+                         "Edit Client Details" if client else "New Client Details", width=500)
         self.db_manager = db_manager
         self.client = client
         self.on_saved = on_saved
@@ -11748,15 +13208,82 @@ class ClientDialog(_EditDialog):
         self.contact_text = self._multiline("+91 98765 43210\nname@email.com\nCity, State", 4)
         self._add_field("Contact Info", self.contact_text)
         self.gstin_entry = PlaceholderEntry(placeholder="e.g., 22ABCDE1234F1Z5")
-        self._add_field("GSTIN (Optional)", self.gstin_entry, space_after=15)
+        self._add_field("GSTIN (Optional)", self.gstin_entry, space_after=12)
+
+        # what this client is usually billed: filled in on a new invoice, quotation or recurring invoice when the client is picked
+        self._root.addWidget(hline())
+        self._root.addSpacing(8)
+        self._root.addWidget(make_label("Usually Billed", "h3"))
+        self._root.addWidget(make_label("These fill in when you pick this client on an invoice.", "muted", wrap=True))
+        self._root.addSpacing(6)
+        self.terms_combo = make_editable_combo(payment_term_choices(), 190, "e.g. Net 15", TERM_NAME_MAX, advance=False)
+        self.terms_combo.setToolTip("The payment terms this client usually gets, such as Net 15 (pick one or type your own).\n"
+                                    "They fill in when you pick this client on a new invoice, quotation or recurring invoice; "
+                                    "you can still change them there. Leave the box empty to fill in nothing.\n"
+                                    "Right-click to keep it in your payment terms.")
+        ListMenu(self.terms_combo, KIND_TERMS, self.refresh_managed_lists)
+        self.gst_combo = make_editable_combo(gst_rate_choices(), 190, "not set", GST_NAME_MAX, advance=False)
+        self.gst_combo.lineEdit().setValidator(_DecimalValidator(2, self.gst_combo))
+        self.gst_combo.setToolTip("The GST rate this client is usually charged. Leave it empty to use the invoice's own rate.\n"
+                                  "Right-click to keep it in your GST rates.")
+        ListMenu(self.gst_combo, KIND_GST, self.refresh_managed_lists)
+        for combo in (self.terms_combo, self.gst_combo):          # (fill their half of the row, like the boxes beside them)
+            combo.setMinimumWidth(120)
+            combo.setMaximumWidth(16777215)
+        self._add_pair(("Usual Payment Terms", self.terms_combo), ("Usual GST Rate (%)", self.gst_combo), space_after=2)
+        links = QHBoxLayout()
+        links.setSpacing(2)
+        self.manage_terms_btn = make_button("My Payment Terms…", "link", self._manage_terms,
+                                            tooltip="Add your own payment terms, or change the list (Multi Manager)")
+        self.manage_rates_btn = make_button("My GST Rates…", "link", self._manage_rates,
+                                            tooltip="Add your own GST rates, or change the list (Multi Manager)")
+        for button in (self.manage_terms_btn, self.manage_rates_btn):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            links.addWidget(button)
+        links.addStretch(1)
+        self._root.addLayout(links)
+        self._root.addSpacing(6)
+        self.discount_entry = QLineEdit()
+        self.discount_entry.setMaxLength(12)
+        self.discount_entry.setPlaceholderText("none")
+        restrict_to_decimal(self.discount_entry)
+        self.discount_entry.setToolTip("The discount this client usually gets on the whole invoice. Leave it empty for none.")
+        self.discount_kind = QComboBox()
+        self.discount_kind.addItem(f"An amount ({CURRENCY_SYMBOL})", "amount")
+        self.discount_kind.addItem("A percentage (%)", "%")
+        self.discount_kind.setToolTip("Whether the usual discount is an amount of money or a percentage of the invoice")
+        guard_wheel(self.discount_kind)
+        self._add_pair(("Usual Discount", self.discount_entry), ("The Discount Is", self.discount_kind), space_after=15)
 
         if client:
             self.name_entry.setText(client.get("name", ""))
             self.contact_text.setPlainText(client.get("contact", "") or "")
             self.gstin_entry.setText(client.get("gstin", "") or "")
+            self.terms_combo.setCurrentText(str(client.get("def_terms") or ""))
+            rate = client.get("def_tax_rate")
+            self.gst_combo.setCurrentText("" if rate is None or str(rate).strip() == "" else _num_text(rate))
+            discount = safe_float(client.get("def_discount"))
+            self.discount_entry.setText(_num_text(discount) if discount > 0 else "")
+            self.discount_kind.setCurrentIndex(max(0, self.discount_kind.findData(client.get("def_discount_type") or "amount")))
+        else:
+            self.terms_combo.setCurrentIndex(-1)
+            self.gst_combo.setCurrentIndex(-1)
 
         self._add_buttons("💾 Save", self._save)
         self.name_entry.setFocus()
+
+    def refresh_managed_lists(self) -> None:
+        """The person's payment terms or GST rates changed: both pick-lists offer the new lists (what is typed stays)."""
+        refill_combo(self.terms_combo, payment_term_choices())
+        refill_combo(self.gst_combo, gst_rate_choices())
+
+    def _manage_terms(self) -> None:
+        if manage_list(self, self.db_manager, KIND_TERMS):
+            self.refresh_managed_lists()
+
+    def _manage_rates(self) -> None:
+        if manage_list(self, self.db_manager, KIND_GST):
+            self.refresh_managed_lists()
 
     def _save(self):
         name = self.name_entry.text().strip()
@@ -11771,11 +13298,19 @@ class ClientDialog(_EditDialog):
                 "Check the GSTIN",
                 f'"{gstin}" is not a valid GSTIN.\nA GSTIN has 15 characters, for example 22ABCDE1234F1Z5.',
                 parent=self)
+        usual, problem = clean_client_defaults(self.terms_combo.currentText(), self.gst_combo.currentText(),
+                                               self.discount_entry.text(), self.discount_kind.currentData())
+        if problem:
+            return Messagebox.show_error("Please Check", problem, parent=self)
+        defaults = {"terms": usual["def_terms"], "tax_rate": usual["def_tax_rate"], "discount": usual["def_discount"],
+                    "discount_type": usual["def_discount_type"]}
         cid = self.client.get("id") if self.client else None
-        ok, err = self.db_manager.upsert_client_by_id(cid, name, contact, gstin)
+        ok, err = self.db_manager.upsert_client_by_id(cid, name, contact, gstin, defaults=defaults)
         if ok:
             self.on_saved()
             self.accept()
+            if note := print_warning(name, contact):
+                notify(self.parentWidget() or self, f"Saved. {note}", "warning")
         else:
             Messagebox.show_error("Could Not Save", err, parent=self)
 
@@ -11962,23 +13497,6 @@ class CatalogItemDialog(_EditDialog):
         if manage_list(self, self.db_manager, KIND_GST):
             self.refresh_managed_lists()
 
-    def _add_pair(self, left: Tuple[str, QWidget], right: Tuple[str, QWidget], space_after: int = 12) -> None:
-        """Two labelled fields side by side."""
-        row = QHBoxLayout()
-        row.setSpacing(14)
-        for label, widget in (left, right):
-            col = QVBoxLayout()
-            col.setSpacing(4)
-            caption = make_label(label, "h3")
-            col.addWidget(caption)
-            col.addWidget(widget)
-            caption.setBuddy(widget)
-            if not widget.accessibleName():
-                widget.setAccessibleName(accessible_caption(label))
-            row.addLayout(col, 1)
-        self._root.addLayout(row)
-        self._root.addSpacing(space_after)
-
     def _save(self):
         title = self.title_entry.text().strip()
         if not title:
@@ -12012,6 +13530,8 @@ class CatalogItemDialog(_EditDialog):
         if ok:
             self.on_saved()
             self.accept()
+            if note := print_warning(title, desc, unit, *(name for name, _rate in others)):
+                notify(self.parentWidget() or self, f"Saved. {note}", "warning")
         else:
             Messagebox.show_error("Could Not Save", err, parent=self)
 
@@ -14112,14 +15632,60 @@ class HelpDialog(QDialog):
          "The Clients page remembers the people you bill and the Items page remembers what you sell and its price. When "
          "you make an invoice, pick them from the list instead of typing them again.",
          "", ""),
+        ("Bring in your clients and items from Excel",
+         "Already keep your clients or your items in an Excel sheet? On the Clients page, or the Items page, press Import and "
+         "choose your Excel (.xlsx) or CSV file. Vyaprix guesses what each column holds from its name, and you can change any "
+         "of them. Before anything is saved you see every row and what will happen to it. A name that is already in your list "
+         "is left exactly as it is, so bringing in the same file twice adds nothing twice. Not sure how to set the file up? "
+         "Press Save a Sample File in the Import window for an example you can fill in.",
+         "Open Clients", "clients"),
         ("Make invoices fit the way you work with Multi Manager",
          "Open Multi Manager in the menu to keep your own lists: the units you sell in (such as Bundle or Plate), the GST "
          "rates you use, ready-made payment terms (give a term a number of days and the due date fills in by itself), the "
-         "ways your customers pay you, and notes and terms and conditions that you use again and again. Number series "
+         "ways your customers pay you, notes and terms and conditions that you use again and again, and extra details "
+         "of your own (a booking number, a vehicle number) that are printed on your documents. Number series "
          "sets how the numbers of your invoices, quotations and credit notes look (for example INV/26-27/0001) and can "
          "start again every financial year. Add, change, reorder or remove anything. Whatever you keep there is offered "
          "in the lists of the invoice form, the items and the payments. Invoices you have already made never change.",
          "Open Multi Manager", "manager"),
+        ("Fill in a customer's usual terms, GST and discount",
+         "On the Clients page, add a client or press Edit on one you have, and fill in the part called Usually Billed: "
+         "the payment terms, the GST rate and the discount that customer usually gets. From then on, when you pick "
+         "that customer on a new invoice, quotation or recurring invoice, those boxes fill in by themselves and a "
+         "short message tells you so. You can still change them for that one document. A box you leave empty fills in "
+         "nothing, and the Clients list shows what each customer usually gets. A credit note keeps the terms of the "
+         "invoice it belongs to.",
+         "Open Clients", "clients"),
+        ("Print details of your own on your invoices",
+         "Open Multi Manager and choose Extra details to set up the details you want on your documents, such as a "
+         "booking number, a vehicle number or a site name. You can keep up to six. Each one gets a box under Extra "
+         "Details on the form, and what you type is printed with the other details of the document. A box you leave "
+         "empty prints nothing. Give a detail a usual entry and it fills in on every new document. Documents you have "
+         "already made keep what they were saved with.",
+         "Open Multi Manager", "manager"),
+        ("Choose A4, A5 or an 80 mm receipt",
+         "In Settings, under Invoice Design, choose the paper your invoices usually print on: A4 (the usual page), A5 "
+         "(half a page, for short invoices) or an 80 mm receipt, a long narrow strip for the receipt printer at a shop "
+         "counter. For one invoice only, change Paper Size on its own form. A quotation or a credit note prints on A4 "
+         "or A5. Statements and reports always print on A4. A page prints at its real size, so choose the same "
+         "paper in the print window; on a bigger sheet it is printed near the top, not enlarged.",
+         "Open Settings", "settings"),
+        ("Give a Bill of Supply instead of a tax invoice",
+         "If you sell only goods or services that are exempt from GST, or you are a composition dealer, the law asks "
+         "for a Bill of Supply instead of a tax invoice. In the invoice form, set Bill Type to Bill of Supply (exempt) "
+         "or Bill of Supply (composition). No tax is charged on it and it says BILL OF SUPPLY at the top; a "
+         "composition dealer's bill also carries the words the law asks for. In the accountant pack, exempt bills are "
+         "listed as exempt supplies and composition bills are set aside, because a composition dealer does not file "
+         "the usual sales return. Ask your accountant which kind of bill applies to you.",
+         "Start an invoice", "invoice"),
+        ("Hindi and other languages on your documents",
+         "Invoices, quotations and receipts are printed in English letters, numbers and the \u20b9 sign. You can type "
+         "Hindi or another language on the screen, but a PDF cannot show it properly yet: Hindi letters are printed "
+         "without being joined the way they should be, so words look misspelled, and the letters of other Indian "
+         "languages, emoji and symbols such as ticks and arrows are left out. When what you save has letters like these, "
+         "a message names the first word. For now, write the names and descriptions that must be printed in English "
+         "letters.",
+         "", ""),
         ("Write down a payment",
          "Select the invoice in your Invoices list and press Record Payment. Fill in the date, the amount and how you "
          "were paid. For UPI, a bank transfer, a card or a cheque you can also add the reference (such as the UPI "
@@ -14298,6 +15864,7 @@ class HelpDialog(QDialog):
             "recurring": lambda: app.show_frame_by_name("RecurringFormFrame"),
             "reports": lambda: app.show_frame_by_name("ReportsFrame"),
             "manager": lambda: app.show_frame_by_name("MultiManagerFrame"),
+            "clients": lambda: app.show_frame_by_name("ClientsFrame"),
             "credit_notes": lambda: app.show_frame_by_name("CreditNotesFrame"),
             "purchases": lambda: app.show_frame_by_name("PurchasesFrame"),
         }
@@ -15389,6 +16956,18 @@ class SettingsFrame(QWidget):
         card.add(self._build_template_picker())
         page.add(card)
 
+        card = _SettingsCard("Paper size", "The paper your invoices are printed on. A single invoice can still be printed on "
+                                           "another paper from its own form.")
+        self.paper_pick = self._combo()
+        for key in PAPER_KEYS:
+            self.paper_pick.addItem(PAPER_NAMES[key], key)
+        self._track(self.paper_pick)
+        card.add(self._field("Paper", self.paper_pick,
+                             "A4 is the usual page and A5 a half page. The 80 mm receipt is a long, narrow strip for the "
+                             "receipt printer at a shop counter. Quotations and credit notes print on A4 or A5; statements "
+                             "and reports always print on A4."))
+        page.add(card)
+
         card = _SettingsCard("What is printed")
         self.watermark_check = ToggleSwitch("Show the status watermark")
         self._track(self.watermark_check)
@@ -15519,7 +17098,7 @@ class SettingsFrame(QWidget):
             folder = Path(tempfile.mkdtemp(prefix="vyaprix-template-"))
             self._preview_dirs.append(folder)
             data, payments = sample_invoice_data(cfg)
-            path = PDFGenerator(data, cfg, payments=payments, out_dir=folder, sample=True).generate()
+            path = make_invoice_generator(data, cfg, payments=payments, out_dir=folder, sample=True).generate()
         except Exception as exc:
             logger.exception("Could not make the sample invoice")
             return Messagebox.show_error("Preview Failed", f"The sample invoice could not be made:\n{_friendly_any(exc)}", parent=self)
@@ -15733,6 +17312,7 @@ class SettingsFrame(QWidget):
         self.amount_words_check.setChecked(bool(pdf.get("amount_in_words", False)))
         self.watermark_check.setChecked(bool(pdf.get("status_watermark", True)))
         self.default_terms_text.setPlainText(pdf.get("default_terms", ""))
+        self.paper_pick.setCurrentIndex(max(0, self.paper_pick.findData(paper_for({"pdf_settings": pdf}))))
         self._template_key = pdf.get("template") if pdf.get("template") in PDF_TEMPLATES else PDF_TEMPLATE_CLASSIC.key
         self._accent = normalize_hex_color(pdf.get("accent_color"))
         self._sync_template_picker()
@@ -15787,6 +17367,7 @@ class SettingsFrame(QWidget):
                 "amount_in_words": self.amount_words_check.isChecked(),
                 "status_watermark": self.watermark_check.isChecked(),
                 "default_terms": self.default_terms_text.toPlainText().strip(),
+                "paper": self.paper_pick.currentData() or PAPER_A4,
                 "template": self._template_key,
                 "accent_color": self._accent,
             },
@@ -15882,7 +17463,10 @@ class SettingsFrame(QWidget):
             self._cfg = load_config()
             self._load()                        # what is shown is now exactly what was saved: nothing is "unsaved"
             self._refresh_status()
-        notify(self, "Your settings were saved.")
+        pdf = config.get("pdf_settings") or {}
+        note = print_warning(*strings_in(config.get("company_details"), config.get("user_details"), config.get("payment_details"),
+                                         pdf.get("footer_message"), pdf.get("default_terms"), config.get("currency_symbol")))
+        notify(self, f"Saved. {note}" if note else "Your settings were saved.", "warning" if note else "success")
 
 
 def window_frame_extra(window: QWidget) -> Tuple[int, int]:
@@ -16041,6 +17625,372 @@ class SettingsWindow(QMainWindow):
 # -----------------------------------------------------------------------------
 #  Clients and Catalog
 # -----------------------------------------------------------------------------
+def _column_letter(index: int) -> str:
+    """0 -> "A", 25 -> "Z", 26 -> "AA": the way a spreadsheet names its columns."""
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(65 + rest) + letters
+    return letters
+
+
+class ImportDialog(_EditDialog):
+    """Bring in the clients or the items you already keep in Excel: choose an Excel (.xlsx) or CSV file, check what each column
+    holds (Vyaprix guesses it from the column names), look at what will happen to every row, and press Import. Nothing is saved
+    until then, and only what is new is added: a name the list already has is left exactly as it is."""
+
+    def __init__(self, parent, db_manager: "DatabaseManager", kind: str, on_done: Callable):
+        noun, nouns = ("client", "clients") if kind == IMPORT_CLIENTS else ("item", "items")
+        title = f"Import {nouns.capitalize()}"
+        super().__init__(parent, title, f"{title} from Excel or a CSV File", width=620)
+        self.kind, self.noun, self.nouns = kind, noun, nouns
+        self.db_manager = db_manager
+        self.on_done = on_done
+        self._table: Optional[ImportTable] = None
+        self._plan: List[ImportRow] = []
+        self._combos: List[QComboBox] = []
+        _fit_to_screen(self, 860, 700, 620, 480)
+
+        self._root.addWidget(make_label(
+            f"Bring in the {nouns} you already keep in Excel. Choose an Excel (.xlsx) or CSV file whose first row has the "
+            f"column names. A {noun} whose name is already in your list is left exactly as it is, and nothing is saved "
+            "until you press Import.", "muted", wrap=True))
+        self._root.addSpacing(10)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.choose_btn = make_button("📂  Choose File…", "primary-outline", self._choose_file,
+                                      tooltip=f"Choose the Excel or CSV file that holds your {nouns}.\nOnly the first sheet of an Excel file is read.")
+        self.file_label = make_elided_label("No file chosen yet", "muted")
+        self.sample_btn = make_button("Save a Sample File…", "link", self._save_sample,
+                                      tooltip=f"Save an example file that shows how to set up your {nouns} in Excel")
+        _no_default_button(self.choose_btn, self.sample_btn)
+        row.addWidget(self.choose_btn)
+        row.addWidget(self.file_label, 1)
+        row.addWidget(self.sample_btn)
+        self._root.addLayout(row)
+
+        self.header_toggle = ToggleSwitch("The first row has the column names")
+        self.header_toggle.setChecked(True)
+        self.header_toggle.setToolTip("Switch this off when the file starts straight with the first " + noun
+                                      + ", with no row of column names")
+        self.header_toggle.toggled.connect(self._on_header_toggled)
+        self.header_toggle.setVisible(False)
+        self._root.addSpacing(6)
+        self._root.addWidget(self.header_toggle)
+
+        # what each column holds
+        self.map_box = QWidget()
+        box = QVBoxLayout(self.map_box)
+        box.setContentsMargins(0, 6, 0, 0)
+        box.setSpacing(3)
+        box.addWidget(make_label("What is in each column?", "h3"))
+        box.addWidget(make_label(
+            "Vyaprix guessed from the column names; change any of them."
+            + (" Phone, email, address and city can all be Contact info: they are put together." if kind == IMPORT_CLIENTS
+               else " A column you do not need can stay “Not used”."), "muted", wrap=True))
+        self.map_scroll = QScrollArea()
+        self.map_scroll.setWidgetResizable(True)
+        self.map_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.map_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.map_scroll.setMinimumHeight(70)
+        self.map_scroll.setMaximumHeight(230)
+        self.map_scroll.setAccessibleName("What is in each column of the file")
+        self.map_host = QWidget()
+        self.map_grid = QGridLayout(self.map_host)
+        self.map_grid.setContentsMargins(0, 2, 8, 2)
+        self.map_grid.setHorizontalSpacing(10)
+        self.map_grid.setVerticalSpacing(5)
+        self.map_grid.setColumnStretch(1, 1)
+        self.map_scroll.setWidget(self.map_host)
+        box.addWidget(self.map_scroll, 1)
+        self.map_box.setVisible(False)
+        self._root.addWidget(self.map_box, 3)
+
+        self.summary_label = make_label("", None, wrap=True)
+        self.summary_label.setVisible(False)
+        self._root.addSpacing(6)
+        self._root.addWidget(self.summary_label)
+
+        # what will happen to each row
+        if kind == IMPORT_CLIENTS:
+            heads, widths = ["Row", "Client", "Contact info", "GSTIN", "What happens"], [50, 150, 150, 130]
+        else:
+            heads, widths = ["Row", "Item", "Unit", "Rate", "GST", "HSN/SAC", "What happens"], [50, 140, 62, 104, 52, 84]
+        self.preview = QTableWidget(0, len(heads))
+        self.preview.setHorizontalHeaderLabels(heads)
+        self.preview.setAccessibleName("What will happen to each row")
+        self.preview.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.preview.setAlternatingRowColors(True)
+        self.preview.setShowGrid(False)
+        self.preview.setWordWrap(False)
+        self.preview.verticalHeader().setVisible(False)
+        self.preview.verticalHeader().setDefaultSectionSize(30)
+        header = self.preview.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setSectionsClickable(False)
+        for number, width in enumerate(widths):
+            header.setSectionResizeMode(number, QHeaderView.ResizeMode.Interactive)
+            self.preview.setColumnWidth(number, width)
+        header.setStretchLastSection(True)
+        self.preview.setMinimumHeight(90)
+        self.preview.setVisible(False)
+        self._root.addWidget(self.preview, 2)
+
+        self.empty_hint = make_label(
+            f"Choose a file to see what Vyaprix will bring in.\n\nNot sure how to set the file up? Press “Save a Sample File…” "
+            f"for an example you can fill in with your own {nouns}.", "muted", wrap=True, align=Qt.AlignmentFlag.AlignCenter)
+        self.empty_hint.setMinimumHeight(110)
+        self._root.addWidget(self.empty_hint, 1)
+
+        self._root.addSpacing(10)
+        self._add_buttons("📥  Import", self._import)
+        self.save_btn.setEnabled(False)
+
+    # ---- choosing and reading the file ------------------------------------------------------------------------------ #
+    def _choose_file(self) -> None:
+        path, _chosen = QFileDialog.getOpenFileName(
+            self, f"Choose the File That Holds Your {self.nouns.capitalize()}", str(_start_dir("list_dir")),
+            "Excel or CSV files (*.xlsx *.xlsm *.csv *.txt);;All files (*)")
+        if not path:
+            return
+        _remember_dir("list_dir", path)
+        self._load(path)
+
+    def _load(self, path: Any) -> bool:
+        """Reads the file and shows it. True when it was read; when it cannot be, the reason is said in plain words and whatever
+        was on show stays."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            table = read_import_file(path)
+        except ImportFileError as exc:
+            problem = str(exc)
+        except Exception as exc:                                    # (anything unexpected is also said in plain words)
+            logger.warning("Could not read %s for an import: %s", path, exc, exc_info=True)
+            problem = _friendly_any(exc)
+        else:
+            problem = ""
+        finally:
+            QApplication.restoreOverrideCursor()
+        if problem:
+            Messagebox.show_error("This File Cannot Be Used", problem, parent=self)
+            return False
+        self._table = table
+        name = Path(str(path)).name
+        self.file_label.setText(f"{name}  ·  sheet “{table.sheet}”" if table.sheet else name)
+        self.file_label.setToolTip(str(path))
+        self.header_toggle.blockSignals(True)
+        self.header_toggle.setChecked(True)
+        self.header_toggle.blockSignals(False)
+        self.header_toggle.setVisible(True)
+        self.map_box.setVisible(True)
+        self.summary_label.setVisible(True)
+        self.preview.setVisible(True)
+        self.empty_hint.setVisible(False)
+        self._rebuild_mapping()
+        self._replan()
+        return True
+
+    # ---- what each column holds ------------------------------------------------------------------------------------- #
+    def _split(self) -> Tuple[List[str], List[List[str]], List[int]]:
+        """(the column names, the rows under them, their row numbers): the first row is the names, or -- when the file has none --
+        the columns are called Column A, Column B ... and every row is data."""
+        table = self._table
+        if table is None:
+            return [], [], []
+        if self.header_toggle.isChecked():
+            names = [text.strip() or f"Column {_column_letter(i)}" for i, text in enumerate(table.rows[0])]
+            return names, table.rows[1:], table.numbers[1:]
+        return [f"Column {_column_letter(i)}" for i in range(len(table.rows[0]))], table.rows, table.numbers
+
+    def _rebuild_mapping(self) -> None:
+        names, rows, _numbers = self._split()
+        has_names = self.header_toggle.isChecked()
+        guess = guess_import_roles(self.kind, names) if has_names else [""] * len(names)
+        if not has_names and guess:
+            guess[0] = IMPORT_ROLES[self.kind][0][0]                 # (with no names to go by, the first column is the name)
+        while self.map_grid.count():
+            item = self.map_grid.takeAt(0)
+            if (widget := item.widget()) is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._combos = []
+        for index, name in enumerate(names):
+            sample = next((_import_line(r[index]) for r in rows if index < len(r) and _import_line(r[index])), "")
+            caption = make_elided_label(name)
+            caption.setFixedWidth(170)
+            caption.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+            caption.setToolTip(name)
+            example = make_elided_label(f"e.g. {sample}" if sample else "(empty)", "muted")
+            example.setToolTip(sample)
+            combo = QComboBox()
+            combo.addItem("Not used", "")
+            for key, text in IMPORT_ROLES[self.kind]:
+                combo.addItem(text, key)
+            combo.setCurrentIndex(max(0, combo.findData(guess[index])))
+            combo.setFixedWidth(190)
+            combo.setAccessibleName(f"What the column {name} holds")
+            combo.setToolTip(f"What the column “{name}” holds")
+            guard_wheel(combo)
+            combo.currentIndexChanged.connect(lambda _index, c=combo: self._on_role_changed(c))
+            self.map_grid.addWidget(caption, index, 0)
+            self.map_grid.addWidget(example, index, 1)
+            self.map_grid.addWidget(combo, index, 2)
+            self._combos.append(combo)
+
+    def _on_role_changed(self, changed: QComboBox) -> None:
+        """A column was given a job: no other column keeps that job (but several columns can all be Contact info)."""
+        role = str(changed.currentData() or "")
+        if role and role != "contact":
+            for combo in self._combos:
+                if combo is not changed and combo.currentData() == role:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(0)
+                    combo.blockSignals(False)
+        self._replan()
+
+    def _on_header_toggled(self, _checked: bool) -> None:
+        self._rebuild_mapping()
+        self._replan()
+
+    # ---- what will happen --------------------------------------------------------------------------------------------- #
+    def _known_names(self) -> List[str]:
+        if self.kind == IMPORT_CLIENTS:
+            return [str(c["name"]) for c in self.db_manager.get_all_clients()]
+        return [str(i["title"]) for i in self.db_manager.get_all_catalog_items()]
+
+    def _replan(self) -> None:
+        """Works out what pressing Import would do with every row, and shows it."""
+        _names, rows, numbers = self._split()
+        roles = [str(combo.currentData() or "") for combo in self._combos]
+        key_role = IMPORT_ROLES[self.kind][0][0]
+        self._plan = plan_import(self.kind, rows, numbers, roles, self._known_names()) if key_role in roles else []
+        counts = {state: sum(1 for r in self._plan if r.state == state) for state in ("new", "exists", "repeat", "problem")}
+        adjusted = sum(1 for r in self._plan if r.state == "new" and r.note)
+        table = self._table
+        notes: List[str] = []
+        if key_role not in roles:
+            text, tone = f"Choose which column holds the {self.noun}'s name.", "warning"
+        elif not self._plan:
+            text, tone = "There is nothing to bring in below the column names.", "warning"
+        else:
+            parts = [f"{counts['new']} will be added" + (f", {adjusted} of them with a small change" if adjusted else "")]
+            if counts["exists"]:
+                parts.append(f"{counts['exists']} already in your list (left as they are)")
+            if counts["repeat"]:
+                parts.append(f"{counts['repeat']} repeat{'s' if counts['repeat'] == 1 else ''} a name from earlier in the file")
+            if counts["problem"]:
+                parts.append(f"{counts['problem']} cannot be used")
+            text, tone = "  ·  ".join(parts), "success" if counts["new"] else "warning"
+            if len(self._plan) > IMPORT_SHOWN_ROWS:
+                notes.append(f"The list below shows the first {IMPORT_SHOWN_ROWS} rows.")
+        if table is not None and table.cut_rows:
+            notes.append(f"Only the first {IMPORT_MAX_ROWS:,} rows were read. Bring in the rest with a second file.")
+        if table is not None and table.cut_columns:
+            notes.append(f"Only the first {IMPORT_MAX_COLUMNS} columns were read.")
+        self.summary_label.setText("\n".join([text, *notes]))
+        set_tone(self.summary_label, tone)
+        self._fill_preview()
+        new = counts["new"]
+        self.save_btn.setEnabled(new > 0)
+        self.save_btn.setText(f"📥  Import {new} {self.noun if new == 1 else self.nouns}" if new else "📥  Import")
+
+    def _what_happens(self, row: ImportRow) -> Tuple[str, str]:
+        """(what is said about a row in the list, the colour it is said in)."""
+        if row.state == "new":
+            return ("Will be added" + (f". {row.note}" if row.note else ""), "warning_text" if row.note else "success_text")
+        if row.state == "exists":
+            return "Already in your list: left as it is", "muted_text"
+        if row.state == "repeat":
+            return "Same name as an earlier row: left out", "muted_text"
+        return f"Cannot be used. {row.note}", "danger_text"
+
+    def _fill_preview(self) -> None:
+        shown = self._plan[:IMPORT_SHOWN_ROWS]
+        table = self.preview
+        table.setUpdatesEnabled(False)
+        table.setRowCount(len(shown))
+        right = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        left = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for r, row in enumerate(shown):
+            v = row.values
+            if self.kind == IMPORT_CLIENTS:
+                cells = [str(row.number), v["name"], str(v["contact"]).replace("\n", "  ·  "), v["gstin"]]
+            else:
+                cells = [str(row.number), v["title"], v["unit"], fmt_money(v["amount"]) if v["amount"] else "",
+                         "" if v["tax_rate"] is None else f"{safe_float(v['tax_rate']):g}%", v["hsn"]]
+            what, colour = self._what_happens(row)
+            cells.append(what)
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(right if (self.kind == IMPORT_ITEMS and c in (3, 4)) else left)
+                item.setToolTip(text)
+                if c == len(cells) - 1:
+                    item.setForeground(QBrush(QColor(theme_color(colour))))
+                table.setItem(r, c, item)
+        table.setUpdatesEnabled(True)
+
+    # ---- saving ------------------------------------------------------------------------------------------------------- #
+    def _import(self) -> None:
+        rows = [row.values for row in self._plan if row.state == "new"]
+        if not rows:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok, result = (self.db_manager.import_clients if self.kind == IMPORT_CLIENTS
+                          else self.db_manager.import_catalog_items)(rows)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not ok:
+            return Messagebox.show_error("Could Not Import", f"{result}\n\nNothing was added.", parent=self)
+        added, skipped = result
+        left_alone = sum(1 for row in self._plan if row.state == "exists") + skipped
+        problems = sum(1 for row in self._plan if row.state == "problem")
+        if added == 0:
+            Messagebox.show_info("Nothing New to Add", "Everything in this file is already in your list.", parent=self)
+        else:
+            text = f"Added {added} {self.noun if added == 1 else self.nouns}."
+            if left_alone:
+                text += f" {left_alone} already in your list {'was' if left_alone == 1 else 'were'} left as {'it is' if left_alone == 1 else 'they are'}."
+            if problems:
+                text += f" {problems} row{'s' if problems != 1 else ''} could not be used."
+            notify(self.parent() or self, text)
+            if note := print_warning(*strings_in(rows)):
+                notify_after(self.parent() or self, note)
+        self.on_done()
+        self.accept()
+
+    def _save_sample(self) -> None:
+        """Saves an example file (a sheet with made-up rows and the column names Vyaprix understands, and a sheet that says how to
+        fill it in) that the person can open in Excel, replace with their own rows and choose here."""
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Save a Sample File", str(_start_dir("list_dir") / f"Sample {self.nouns}.xlsx"),
+            "Excel workbooks (*.xlsx);;CSV files (*.csv)")
+        if not path:
+            return
+        wants_csv = path.lower().endswith(".csv") or (Path(path).suffix.lower() != ".xlsx" and "csv" in str(chosen).lower())
+        path = str(Path(path).with_suffix(".csv" if wants_csv else ".xlsx"))
+        _remember_dir("list_dir", path)
+        try:
+            sheets = import_sample_sheets(self.kind)
+            if wants_csv:
+                with atomic_write(path, "w", encoding="utf-8-sig", newline="") as fh:
+                    writer = csv.writer(fh)
+                    for line in sheets[0]["rows"]:
+                        writer.writerow(csv_row([cell[0] if isinstance(cell, tuple) else cell for cell in line]))
+            else:
+                write_xlsx(path, sheets)
+        except Exception as exc:
+            logger.error("Could not save the sample file %s: %s", path, exc, exc_info=True)
+            Messagebox.show_error("The Sample File Could Not Be Saved", _friendly_any(exc), parent=self)
+            return
+        Messagebox.show_info("Sample File Saved",
+                             f"The sample file was saved to:\n{path}\n\nOpen it in Excel, replace the example rows with your own "
+                             f"{self.nouns}, then press Choose File and pick it.", parent=self)
+
+
 class _ManagerFrame(QWidget):
     """Common body of the Clients and Catalog screens: header + add button, search box
     (debounced), multi-select table, Edit/Delete buttons whose enabled state follows the
@@ -16053,6 +18003,8 @@ class _ManagerFrame(QWidget):
     SEARCH_TIP = ""
     HINT_NONE = ""
     EMPTY_NONE = ""                         # shown over the list while there is nothing saved yet
+    IMPORT_KIND = ""                        # IMPORT_CLIENTS or IMPORT_ITEMS on a page that can bring its list in from a file
+    IMPORT_TIP = ""
     #: (key, header text, width px, alignment)
     COL_DEFS: List[Tuple[str, str, int, Qt.AlignmentFlag]] = []
     STRETCH_COL = 1
@@ -16094,6 +18046,12 @@ class _ManagerFrame(QWidget):
         left.addWidget(make_label(self.TITLE, "h1"))
         left.addWidget(make_elided_label(self.SUBTITLE, "muted"))    # a narrow window shortens it with "…", not cuts it off
         head.addLayout(left, 1)
+        self.import_btn: Optional[QPushButton] = None
+        if self.IMPORT_KIND:
+            self.import_btn = make_button("📥  Import…", "secondary-outline", self._open_import, tooltip=self.IMPORT_TIP,
+                                          min_height=38)
+            head.addWidget(self.import_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            head.addSpacing(8)
         self.add_btn = make_button(self.ADD_TEXT, "primary", lambda: self._open_editor(None),
                                    tooltip=self.ADD_TIP, min_height=38)
         head.addWidget(self.add_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -16221,6 +18179,10 @@ class _ManagerFrame(QWidget):
         self.search_entry.setFocus()
         self.search_entry.selectAll()
 
+    def _open_import(self) -> None:
+        """Import: brings in a list from an Excel or CSV file, then shows the page again with it in."""
+        run_dialog(ImportDialog(self.controller, self.db_manager, self.IMPORT_KIND, self._populate))
+
     def _show_ctx_menu(self, pos: QPoint):
         item = self.table.itemAt(pos)
         if item is None:
@@ -16232,17 +18194,20 @@ class _ManagerFrame(QWidget):
 
 class ClientsFrame(_ManagerFrame):
     TITLE = "Clients"
-    SUBTITLE = "The people and businesses you bill. Pick one on an invoice and their details fill in by themselves."
+    SUBTITLE = "Your clients. Pick one on an invoice and their usual terms, GST and discount fill in."
     ADD_TEXT = "＋  Add Client  (Ctrl+N)"
     ADD_TIP = "Save a new client (Ctrl+N)"
     SEARCH_TIP = "Search your clients by name or contact details (Ctrl+F)"
     HINT_NONE = "Click a client to change or remove them"
-    EMPTY_NONE = ("You have not saved any clients yet.\nClick “Add Client” to save your first one. Next time you "
-                  "can pick them while making an invoice.")
+    EMPTY_NONE = ("You have not saved any clients yet.\nClick “Add Client” to save your first one, or “Import” to bring in a "
+                  "list from Excel. Next time you can pick them while making an invoice.")
+    IMPORT_KIND = IMPORT_CLIENTS
+    IMPORT_TIP = "Bring in clients from an Excel or CSV file"
     COL_DEFS = [
         ("name",    "Client / Company", 260, Qt.AlignmentFlag.AlignLeft),
         ("contact", "Contact Info",     320, Qt.AlignmentFlag.AlignLeft),
         ("gstin",   "GSTIN",            160, Qt.AlignmentFlag.AlignLeft),
+        ("usual",   "Usually Billed",   230, Qt.AlignmentFlag.AlignLeft),
     ]
 
     def _build(self):
@@ -16278,7 +18243,7 @@ class ClientsFrame(_ManagerFrame):
 
     def _cells(self, c):
         contact_preview = (c.get("contact") or "").replace("\n", "  ·  ")
-        return [c["name"], contact_preview, c.get("gstin") or ""]
+        return [c["name"], contact_preview, c.get("gstin") or "", client_defaults_text(c)]
 
     def _get_by_id(self, rec_id):
         return self.db_manager.get_client_by_id(rec_id)
@@ -16332,8 +18297,10 @@ class CatalogFrame(_ManagerFrame):
     ADD_TIP = "Save a new item (Ctrl+N)"
     SEARCH_TIP = "Search your items by name or description (Ctrl+F)"
     HINT_NONE = "Click an item to change or remove it"
-    EMPTY_NONE = ("You have not saved any items yet.\nClick “Add Item” to save the things you sell, so they are "
-                  "quick to add to an invoice.")
+    EMPTY_NONE = ("You have not saved any items yet.\nClick “Add Item” to save the things you sell, or “Import” to bring in a "
+                  "list from Excel, so they are quick to add to an invoice.")
+    IMPORT_KIND = IMPORT_ITEMS
+    IMPORT_TIP = "Bring in items from an Excel or CSV file"
     COL_DEFS = [
         ("title",  "Item / Service", 230, Qt.AlignmentFlag.AlignLeft),
         ("desc",   "Description",    280, Qt.AlignmentFlag.AlignLeft),
@@ -17107,7 +19074,7 @@ class RecurringFrame(_ManagerFrame):
 # =============================================================================
 MANAGER_ADD_TEXT: Dict[str, str] = {
     KIND_UNIT: "Add Unit", KIND_GST: "Add GST Rate", KIND_TERMS: "Add Payment Term", KIND_METHOD: "Add Payment Method",
-    KIND_NOTE: "Add Saved Note", KIND_CONDITIONS: "Add Saved Terms",
+    KIND_NOTE: "Add Saved Note", KIND_CONDITIONS: "Add Saved Terms", KIND_FIELD: "Add Extra Detail",
 }
 #: the menu line that fills a list with what the person already uses (only the lists that can learn it from their data)
 MANAGER_ADD_USED_TEXT: Dict[str, str] = {
@@ -17141,6 +19108,8 @@ def list_row_cells(spec: ListSpec, entry: ListEntry, used: int) -> List[str]:
         return [entry.name, days_text(entry.extra), count]
     if spec.kind == KIND_METHOD:
         return [entry.name, REFERENCE_SHORT.get(entry.extra, REFERENCE_SHORT["optional"]), count]
+    if spec.kind == KIND_FIELD:
+        return [entry.name, _one_line(entry.extra) or "—", count]
     return [entry.name, _one_line(entry.extra), ""]
 
 
@@ -17163,6 +19132,9 @@ def remove_prompt(spec: ListSpec, entry: ListEntry, used: int) -> Tuple[str, str
         body = (f"{count_noun(used, 'payment')} you recorded {'was' if used == 1 else 'were'} made by {name}. They keep it. "
                 f"It will only stop being offered when you record a payment." if used
                 else f"Remove the payment method {name} from your list?")
+    elif spec.kind == KIND_FIELD:
+        body = (f"{name} is printed on {count_noun(used, 'invoice')} of yours. They keep it. It will only stop being offered "
+                f"on the invoice form." if used else f"Remove the extra detail {name} from your list?")
     else:
         return title, (f"Remove the {spec.noun} {name}?\n\nInvoices that already contain these words are not changed. The "
                        f"words themselves are removed from your list.")
@@ -17312,9 +19284,14 @@ class ListEntryDialog(_EditDialog):
             return
         if self.on_saved is not None and saved_id is not None:
             self.on_saved(int(saved_id))
+        note = print_warning(name, extra)
         if not again:
             self.accept()
+            if note:
+                notify(self.parentWidget() or self, f"Saved. {note}", "warning")
             return
+        if note:
+            notify(self, f"Saved. {note}", "warning")
         self.status_label.setText(f"“{name}” added. You can add the next one.")
         self.name_entry.clear()
         if isinstance(self.extra_widget, QComboBox):
@@ -17330,10 +19307,11 @@ class ManagedListPanel(QWidget):
     changed = Signal()                  # an entry was added, changed, moved or removed
 
     #: which table column stretches, and how wide the others are (0 = the column is not used by that list)
-    STRETCH: Dict[str, int] = {KIND_UNIT: 1, KIND_GST: 0, KIND_TERMS: 0, KIND_METHOD: 1, KIND_NOTE: 1, KIND_CONDITIONS: 1}
+    STRETCH: Dict[str, int] = {KIND_UNIT: 1, KIND_GST: 0, KIND_TERMS: 0, KIND_METHOD: 1, KIND_NOTE: 1, KIND_CONDITIONS: 1,
+                               KIND_FIELD: 1}
     WIDTHS: Dict[str, Tuple[int, int, int]] = {
         KIND_UNIT: (150, 0, 130), KIND_GST: (0, 0, 140), KIND_TERMS: (0, 170, 150), KIND_METHOD: (210, 0, 150),
-        KIND_NOTE: (210, 0, 0), KIND_CONDITIONS: (210, 0, 0),
+        KIND_NOTE: (210, 0, 0), KIND_CONDITIONS: (210, 0, 0), KIND_FIELD: (190, 0, 140),
     }
 
     def __init__(self, parent: Optional[QWidget], db_manager: "DatabaseManager", spec: ListSpec,
@@ -18006,7 +19984,8 @@ class MultiManagerFrame(QWidget):
     """The Multi Manager page: a list of sections on the left (units, GST rates, payment terms, payment methods, saved notes,
     saved terms) and the chosen section on the right."""
     TITLE = "Multi Manager"
-    SUBTITLE = "Your units, GST rates, payment terms, payment methods, saved texts and number series, ready on every invoice."
+    SUBTITLE = ("Your units, GST rates, payment terms, payment methods, saved texts, extra details and number series, "
+                "ready on every invoice.")
     NUMBERS = "numbers"                 # the section of the number series (after the lists)
 
     def __init__(self, parent, controller):
@@ -20444,7 +22423,7 @@ class DashboardFrame(QWidget):
                 if row is None:
                     raise ValueError("this invoice no longer exists")
                 payments = self.db_manager.get_payments(inv_id)
-                pdf_path = PDFGenerator(dict(row), cfg, payments=payments).generate()
+                pdf_path = make_invoice_generator(dict(row), cfg, payments=payments).generate()
                 current_batch.append(pdf_path)
                 success += 1
                 report(idx, total, f"Preparing invoice {idx} of {total}…",
@@ -20583,7 +22562,7 @@ class DashboardFrame(QWidget):
                 raise ValueError(f"Invoice #{invoice_id} no longer exists.")
             row = dict(row)
             payments = self.db_manager.get_payments(invoice_id)
-            path = PDFGenerator(row, load_config(), payments=payments).generate()
+            path = make_invoice_generator(row, load_config(), payments=payments).generate()
             q.put({"status": "success", "kind": "single", "path": path, "invoice_data": row})
         except Exception as exc:
             logger.error(f"PDF generation failed ({invoice_id}): {exc}", exc_info=True)
@@ -21365,6 +23344,8 @@ class InvoiceFormFrame(QWidget):
     GST_NUMBER_RULE = True          # a number longer than GST allows is warned about (an invoice, a credit note: not an offer)
     HAS_EVENT_AND_PLAN = True       # it has the event and payment plan card (an invoice, an offer: not a recurring invoice or a credit note)
     TAKES_CREDIT_NOTES = True       # the document being changed can have credit notes against it (an invoice only)
+    PAPER_CHOICES: Tuple[str, ...] = PAPER_KEYS     # the papers it can be printed on (an offer and a credit note have no receipt)
+    TAKES_CUSTOMER_DEFAULTS = True  # picking a customer fills in what they are usually billed (not on a credit note)
 
     def __init__(self, parent, controller):
         super().__init__(parent)
@@ -21388,6 +23369,11 @@ class InvoiceFormFrame(QWidget):
         self._credit_total = 0.0         # what credit notes have taken off the invoice that is being changed
         self._grand_total_now = 0.0      # what the form comes to as it stands
         self._event_date_set = False     # the event date was chosen (not just the date the box started with)
+        self._extra_edits: List[Tuple[str, QLineEdit]] = []     # the extra details on the form: (label, box), in order
+        self._touched: Set[str] = set()  # what the person typed or picked themselves (a customer fills in only the rest)
+        self._filled: Dict[str, Tuple[Any, Any]] = {}     # what a picked customer put in a box: (what it held before, what it was given)
+        self._bill_on = False            # a Bill of Supply is chosen (so that switching back can bring GST back)
+        self._gst_before_bill = True     # ... and whether GST was on before it was chosen
         self._build()
 
     # ------------------------------------------------------------------ #
@@ -21430,6 +23416,7 @@ class InvoiceFormFrame(QWidget):
 
         self._section_billing(self.body_layout)
         self._section_details(self.body_layout)
+        self._section_extra(self.body_layout)
         self._section_items(self.body_layout)
         self._section_event_plan(self.body_layout)
         self._section_payments(self.body_layout)
@@ -21562,6 +23549,7 @@ class InvoiceFormFrame(QWidget):
         self.due_combo.setToolTip("When payment is due: a number of days after the invoice date, or a date you pick.\n"
                                   "The due date is printed on the invoice.")
         self.due_combo.activated.connect(self._on_due_chosen)
+        self.due_combo.activated.connect(lambda _index: self._touched.add("due"))
         guard_wheel(self.due_combo)
         self._due_row = self._labeled("Due Date", self.due_combo)
         lay.addWidget(self._due_row)
@@ -21578,13 +23566,15 @@ class InvoiceFormFrame(QWidget):
         advance_on_enter(self.payment_terms_entry)
         self.terms_field = ChoiceField(self.payment_terms_entry, KIND_TERMS, "Payment Terms")
         self.terms_field.chosen.connect(self._on_terms_chosen)
+        self.terms_field.chosen.connect(lambda _name: self._touched.add("terms"))
+        self.payment_terms_entry.textEdited.connect(lambda _text: self._touched.add("terms"))
         self._terms_row = self._labeled("Payment Terms", self.terms_field)
         self._terms_row.label.setBuddy(self.payment_terms_entry)
         lay.addWidget(self._terms_row)
 
         self.po_entry = QLineEdit()
         self.po_entry.setMaxLength(60)
-        self.po_entry.setPlaceholderText("Your customer's PO / reference number (optional)")
+        self.po_entry.setPlaceholderText("From customer (optional)")
         advance_on_enter(self.po_entry)
         lay.addWidget(self._labeled("PO / Reference No.", self.po_entry))
 
@@ -21597,6 +23587,16 @@ class InvoiceFormFrame(QWidget):
         self._fill_template_combo()
         self._look_row = self._labeled("Invoice Look", self.template_combo)
         lay.addWidget(self._look_row)
+
+        self.paper_combo = QComboBox()
+        self.paper_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.paper_combo.setMinimumContentsLength(10)
+        self.paper_combo.setToolTip("The paper this invoice is printed on: an A4 page, an A5 page, or a long narrow 80 mm "
+                                    "receipt for a till printer.\n\"Default\" is the paper you chose in Settings > Invoice Design.")
+        guard_wheel(self.paper_combo)
+        self._fill_paper_combo()
+        self._paper_row = self._labeled("Paper Size", self.paper_combo)
+        lay.addWidget(self._paper_row)
 
         self.watermark_combo = QComboBox()
         self.watermark_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -21624,6 +23624,28 @@ class InvoiceFormFrame(QWidget):
 
         right, lay = self._card("Tax & Discount")
         lay.setSpacing(8)
+        self.bill_kind_combo = QComboBox()
+        for key, text in BILL_KINDS.items():
+            self.bill_kind_combo.addItem(text, key)
+        self.bill_kind_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.bill_kind_combo.setMinimumContentsLength(12)
+        self.bill_kind_combo.view().setMinimumWidth(self.bill_kind_combo.view().sizeHintForColumn(0) + 32)
+        self.bill_kind_combo.setAccessibleName("Bill type")
+        self.bill_kind_combo.setToolTip("Tax Invoice: charges GST.\n"
+                                        "Bill of Supply (exempt): for goods or services that are exempt from GST.\n"
+                                        "Bill of Supply (composition): for a dealer in the composition scheme.\n"
+                                        "A Bill of Supply charges no tax and says BILL OF SUPPLY at the top.")
+        guard_wheel(self.bill_kind_combo)
+        self.bill_kind_combo.currentIndexChanged.connect(self._on_bill_kind_changed)
+        self._bill_row = QWidget()                      # its caption sits above the box: "Bill of Supply (composition)" needs the whole width
+        bill_lay = QVBoxLayout(self._bill_row)
+        bill_lay.setContentsMargins(0, 0, 0, 0)
+        bill_lay.setSpacing(4)
+        bill_caption = _caption("Bill Type")
+        bill_caption.setBuddy(self.bill_kind_combo)
+        bill_lay.addWidget(bill_caption)
+        bill_lay.addWidget(self.bill_kind_combo)
+        lay.addWidget(self._bill_row)
         self.gst_toggle = ToggleSwitch("This is a GST Invoice")
         self.gst_toggle.setChecked(True)
         self.gst_toggle.clicked.connect(self._on_gst_toggle)          # toggling GST immediately recalculates the totals
@@ -21647,6 +23669,8 @@ class InvoiceFormFrame(QWidget):
         self.tax_rate_entry.textChanged.connect(self._on_default_rate_changed)
         advance_on_enter(self.tax_rate_entry)
         self.rate_field = ChoiceField(self.tax_rate_entry, KIND_GST, "GST / Tax Rate (%)")
+        self.rate_field.chosen.connect(lambda _name: self._touched.add("rate"))
+        self.tax_rate_entry.textEdited.connect(lambda _text: self._touched.add("rate"))
         self._tax_rate_row = self._labeled("GST / Tax Rate (%)", self.rate_field)
         self._tax_rate_row.label.setBuddy(self.tax_rate_entry)
         lay.addWidget(self._tax_rate_row)
@@ -21664,7 +23688,7 @@ class InvoiceFormFrame(QWidget):
         self.place_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.place_combo.setMinimumContentsLength(12)
         self.place_combo.setCurrentIndex(-1)
-        self.place_combo.lineEdit().setPlaceholderText("State the supply is made to (optional)")
+        self.place_combo.lineEdit().setPlaceholderText("State (optional)")
         self.place_combo.lineEdit().setMaxLength(60)
         place_completer = QCompleter(self.place_combo.model(), self.place_combo)
         place_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
@@ -21687,6 +23711,7 @@ class InvoiceFormFrame(QWidget):
         restrict_to_decimal(self.global_discount_entry, 2)
         format_as_decimal_on_blur(self.global_discount_entry)
         self.global_discount_entry.textChanged.connect(self._recalc_totals)
+        self.global_discount_entry.textEdited.connect(lambda _text: self._touched.add("discount"))
         advance_on_enter(self.global_discount_entry)
         dl.addWidget(self.global_discount_entry, 1)
         self.disc_type_combo = QComboBox()
@@ -21694,6 +23719,7 @@ class InvoiceFormFrame(QWidget):
         self.disc_type_combo.addItems(["amount", "%"])
         self.disc_type_combo.setMinimumWidth(92)
         self.disc_type_combo.currentTextChanged.connect(self._recalc_totals)
+        self.disc_type_combo.activated.connect(lambda _index: self._touched.add("discount"))
         guard_wheel(self.disc_type_combo)
         dl.addWidget(self.disc_type_combo)
         lay.addWidget(self._labeled("Overall Discount", disc_wrap))
@@ -21718,6 +23744,122 @@ class InvoiceFormFrame(QWidget):
             self.template_combo.addItem(tpl.label, tpl.key)
         self.template_combo.setCurrentIndex(max(0, self.template_combo.findData(chosen or "")))
 
+    def _fill_paper_combo(self) -> None:
+        """"Default (<the paper Settings has>)", then each paper this kind of document can be printed on; the choice is kept
+        across a refill."""
+        chosen = self.paper_combo.currentData() if self.paper_combo.count() else ""
+        default = PAPER_NAMES[paper_for(CONFIG, None, self.PAPER_CHOICES)]
+        self.paper_combo.clear()
+        self.paper_combo.addItem(f"Default ({default})", "")
+        for key in self.PAPER_CHOICES:
+            self.paper_combo.addItem(PAPER_NAMES[key], key)
+        self.paper_combo.setCurrentIndex(max(0, self.paper_combo.findData(chosen or "")))
+
+    # ---- Bill type: a tax invoice, or a Bill of Supply (no GST) ------------------------------------------------- #
+    def _bill_kind(self) -> str:
+        """The kind of bill chosen: "" for a tax invoice, BILL_EXEMPT or BILL_COMPOSITION for a Bill of Supply."""
+        return str(self.bill_kind_combo.currentData() or "")
+
+    def _on_bill_kind_changed(self, _index: int = 0) -> None:
+        """A Bill of Supply charges no GST: choosing one switches GST off (and the GST boxes with it); choosing a tax invoice
+        again puts GST back as it was. A document that is being loaded keeps what it was saved with."""
+        bill = bool(self._bill_kind())
+        if not self._loading:
+            if bill and not self._bill_on:
+                self._gst_before_bill = self.gst_toggle.isChecked()
+                self.gst_toggle.setChecked(False)
+            elif self._bill_on and not bill:
+                self.gst_toggle.setChecked(self._gst_before_bill)
+        self._bill_on = bill
+        self._apply_field_states()
+        self._update_number_hint()
+        self._recalc_totals()
+
+    # ---- Extra Details: the details of the person's own that print with the others ------------------------------ #
+    def _section_extra(self, parent: QVBoxLayout):
+        """One box for each extra detail the person set up in Multi Manager (a booking number, a vehicle number ...). What is
+        typed prints with the other details of the document; a box left empty prints nothing."""
+        self._extra_card, lay = self._card("Extra Details")
+        self._extra_hint = make_label("", "muted", wrap=True)
+        lay.addWidget(self._extra_hint)
+        self._extra_grid_host = QWidget()
+        self._extra_grid = QGridLayout(self._extra_grid_host)
+        self._extra_grid.setContentsMargins(0, 8, 0, 0)
+        self._extra_grid.setHorizontalSpacing(18)
+        self._extra_grid.setVerticalSpacing(4)
+        self._extra_grid.setColumnStretch(0, 1)                  # two equal columns: each box has its caption above it
+        self._extra_grid.setColumnStretch(1, 1)
+        lay.addWidget(self._extra_grid_host)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 4, 0, 0)
+        self.extra_manage_btn = make_button("Set Up Extra Details…", "link", self._manage_extra,
+                                            tooltip="Choose the extra details your documents have (opens Multi Manager)")
+        self.extra_manage_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        row.addWidget(self.extra_manage_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self._extra_grid_host.setVisible(False)
+        parent.addWidget(self._extra_card)
+
+    def _extra_rows(self, saved: Iterable[Tuple[str, str]], use_usual: bool) -> List[Tuple[str, str]]:
+        """The boxes of the extra details as (label, text): every detail the person has set up -- with what `saved` holds for
+        it, else (for a new document) its usual entry -- and then any saved detail that is no longer in the list, so that
+        nothing a document holds is hidden or lost."""
+        saved = list(saved)
+        by_label = {label.casefold(): value for label, value in saved}
+        defined = extra_detail_entries()
+        rows = [(label, by_label[label.casefold()] if label.casefold() in by_label else (usual if use_usual else ""))
+                for label, usual in defined]
+        known = {label.casefold() for label, _usual in defined}
+        rows += [(label, value) for label, value in saved if label.casefold() not in known]
+        return rows[:FIELD_MAX_COUNT * 2]
+
+    def _show_extra_fields(self, rows: List[Tuple[str, str]]) -> None:
+        """Builds the boxes of the extra details, two to a row. With none set up the card says so and offers to set them up."""
+        grid = self._extra_grid
+        while grid.count():
+            item = grid.takeAt(0)
+            if (widget := item.widget()) is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        for row in range(grid.rowCount()):
+            grid.setRowMinimumHeight(row, 0)                         # a shorter list than before leaves no gaps behind
+        self._extra_edits = []
+        for number, (label, value) in enumerate(rows):
+            line, side = divmod(number, 2)
+            caption = make_elided_label(label, "caption")          # above its box, as on the rest of the form
+            caption.setToolTip(label)
+            box = QLineEdit(value)
+            box.setMaxLength(FIELD_VALUE_MAX)
+            box.setPlaceholderText("Leave empty to print nothing")
+            box.setAccessibleName(label)
+            caption.setBuddy(box)
+            advance_on_enter(box)
+            grid.addWidget(caption, line * 3 + 1, side)
+            grid.addWidget(box, line * 3 + 2, side)
+            if line:
+                grid.setRowMinimumHeight(line * 3, 8)               # a little air between one pair of boxes and the next
+            self._extra_edits.append((label, box))
+        have = bool(rows)
+        self._extra_grid_host.setVisible(have)
+        self._extra_hint.setText(
+            f"Printed with the other details of this {self.NOUN}. A box you leave empty prints nothing." if have else
+            f"Details of your own, such as a booking number or a vehicle number, printed with the other details of this "
+            f"{self.NOUN}. You have not set any up yet.")
+        self.extra_manage_btn.setText("Change These…" if have else "Set Up Extra Details…")
+        if getattr(self, "back_btn", None) is not None:
+            self._restore_tab_order()
+
+    def _extra_pairs(self) -> List[Tuple[str, str]]:
+        """(label, what is typed) of every extra detail box, empty ones included."""
+        return [(label, box.text().strip()) for label, box in self._extra_edits]
+
+    def _manage_extra(self) -> None:
+        """Opens the person's extra details (Multi Manager) in a window of its own; the boxes follow the list afterwards, and
+        what was typed stays."""
+        if manage_list(self.controller, self.db_manager, KIND_FIELD):
+            self._show_extra_fields(self._extra_rows(self._extra_pairs(), self.editing_id is None))
+
     def _fill_watermark_combo(self):
         """"Default (On|Off)" -- what Settings says -- then On and Off; the choice is kept across a refill."""
         chosen = self.watermark_combo.currentData() if self.watermark_combo.count() else WATERMARK_DEFAULT
@@ -21740,11 +23882,12 @@ class InvoiceFormFrame(QWidget):
             return
         text = self.payment_terms_entry.text().strip()
         usual = str(CONFIG.get("payment_details", {}).get("payment_terms", "") or "").strip()
+        given = str(self._filled["terms"][1]) if "terms" in self._filled and "terms" not in self._touched else ""
         if self.no_charge_toggle.isChecked():
-            if not text or text == usual:
+            if not text or text == usual or (given and text == given):
                 self.payment_terms_entry.setText(NO_PAYMENT_TERMS)
         elif text == NO_PAYMENT_TERMS:
-            self.payment_terms_entry.setText(usual)
+            self.payment_terms_entry.setText(given or usual)
 
     def _on_gst_toggle(self, _checked: bool = False):
         self._apply_field_states()
@@ -21852,6 +23995,7 @@ class InvoiceFormFrame(QWidget):
             return
         self._due_days = None
         if self._due_on() and not self._loading:
+            self._touched.add("due")                 # the person set this date: a customer's payment terms no longer move it
             self.due_combo.setCurrentIndex(self.due_combo.findData(_DUE_CUSTOM))
 
     def _on_invoice_date_changed(self, _date=None):
@@ -21904,9 +24048,13 @@ class InvoiceFormFrame(QWidget):
 
     def _apply_field_states(self):
         no_charge = self.no_charge_toggle.isChecked()
-        is_gst    = self.gst_toggle.isChecked() and not no_charge
+        bill      = bool(self._bill_kind())                         # a Bill of Supply never charges GST
+        is_gst    = self.gst_toggle.isChecked() and not no_charge and not bill
         for w in self.gst_dependents:
             w.setEnabled(is_gst)
+        self.gst_toggle.setEnabled(not bill)
+        self.gst_toggle.setToolTip("A Bill of Supply never charges GST. Choose Tax Invoice as the Bill Type to charge it."
+                                   if bill else "")
         self.round_off_toggle.setEnabled(not no_charge)
         per_item = self._per_item_active()
         for item_row in self.item_rows:
@@ -22397,11 +24545,12 @@ class InvoiceFormFrame(QWidget):
             self.top_back_btn, self.client_edit, self.client_contact_text, self.client_gstin_entry,
             self.your_name_entry, self.your_contact_text,
             self.series_combo, self.invoice_number_entry, self.invoice_date_edit, self.due_combo, self.due_date_edit,
-            self.payment_terms_entry, self.po_entry, self.template_combo, self.watermark_combo,
+            self.payment_terms_entry, self.po_entry, self.template_combo, self.paper_combo, self.watermark_combo,
             self.no_charge_toggle, self.show_qr_toggle, self.reverse_toggle,
-            self.gst_toggle, self.tax_mode_combo, self.tax_rate_entry, self.gst_type_combo, self.place_combo,
-            self.global_discount_entry, self.disc_type_combo, self.round_off_toggle,
+            self.bill_kind_combo, self.gst_toggle, self.tax_mode_combo, self.tax_rate_entry, self.gst_type_combo,
+            self.place_combo, self.global_discount_entry, self.disc_type_combo, self.round_off_toggle,
         ]
+        chain.extend(box for _label, box in self._extra_edits)
         for r in self.item_rows:
             chain.extend(r.focus_widgets())
         chain.append(self.add_item_btn)
@@ -22428,15 +24577,89 @@ class InvoiceFormFrame(QWidget):
                 # Fields that already hold different, typed-in data must not be wiped silently.
                 needs_prompt = bool((current_contact and current_contact != new_contact)
                                     or (current_gstin and current_gstin != new_gstin))
-                if needs_prompt and not Messagebox.yesno(
+                if not (needs_prompt and not Messagebox.yesno(
                         "Overwrite Contact Info?",
                         f"Do you want to replace the current contact info and GSTIN with the saved details for {chosen}?",
-                        parent=self.controller):
-                    break                                      # user clicked No: leave their typed text alone
-                self.client_contact_text.setPlainText(new_contact)
-                self.client_gstin_entry.setText(new_gstin)
-                self.client_gstin_entry.setCursorPosition(0)
+                        parent=self.controller)):              # (No: leave their typed text alone)
+                    self.client_contact_text.setPlainText(new_contact)
+                    self.client_gstin_entry.setText(new_gstin)
+                    self.client_gstin_entry.setCursorPosition(0)
+                self._apply_client_defaults(c)
                 break
+
+    def _apply_client_defaults(self, client: Mapping[str, Any]) -> None:
+        """Picking a customer on a NEW document fills in what they are usually billed (set on the Clients page): the payment
+        terms, the GST rate and the discount. A box is filled only while the person has not typed or picked something in it;
+        picking another customer replaces what the first one put there, or puts the form's own start back when the new
+        customer has no usual entry. A short message says what was filled in."""
+        if not self.TAKES_CUSTOMER_DEFAULTS or self.editing_id is not None or self._loading or self.no_charge_toggle.isChecked():
+            return
+        filled: List[str] = []
+
+        terms = " ".join(str(client.get("def_terms") or "").split())          # the payment terms, and the due date they give
+        if "terms" not in self._touched:
+            current = self.payment_terms_entry.text()
+            if terms:
+                before = self._filled["terms"][0] if "terms" in self._filled else current
+                self.payment_terms_entry.setText(terms)
+                self._filled["terms"] = (before, terms)
+                if terms != current:
+                    filled.append("payment terms")
+                self._follow_terms_with_due_date(terms)
+            elif "terms" in self._filled:
+                self.payment_terms_entry.setText(self._filled.pop("terms")[0])
+                self._follow_terms_with_due_date("", revert=True)
+
+        if "rate" not in self._touched and self.gst_toggle.isChecked() and not self._bill_kind():           # the GST rate
+            rate = client.get("def_tax_rate")
+            current = self.tax_rate_entry.text()
+            if rate is not None and str(rate).strip() != "":
+                text = _num_text(rate)
+                before = self._filled["rate"][0] if "rate" in self._filled else current
+                self.tax_rate_entry.setText(text)
+                self._filled["rate"] = (before, text)
+                if safe_float(text) != safe_float(current):
+                    filled.append("GST rate")
+            elif "rate" in self._filled:
+                self.tax_rate_entry.setText(self._filled.pop("rate")[0])
+
+        if "discount" not in self._touched:                                                      # the discount
+            amount = safe_float(client.get("def_discount"))
+            kind = "%" if str(client.get("def_discount_type") or "") == "%" else "amount"
+            now = (self.global_discount_entry.text(), self.disc_type_combo.currentText())
+            put: Optional[Tuple[str, str]] = None
+            if amount > 0:
+                put = (_num_text(amount), kind)
+                self._filled["discount"] = (self._filled["discount"][0] if "discount" in self._filled else now, put)
+                if (safe_float(now[0]), now[1]) != (amount, kind):
+                    filled.append("discount")
+            elif "discount" in self._filled:
+                put = self._filled.pop("discount")[0]
+            if put is not None:
+                for widget in (self.global_discount_entry, self.disc_type_combo):
+                    widget.blockSignals(True)
+                self.disc_type_combo.setCurrentText(put[1])
+                self.global_discount_entry.setText(put[0])
+                for widget in (self.global_discount_entry, self.disc_type_combo):
+                    widget.blockSignals(False)
+                self._recalc_totals()
+
+        if filled:
+            who = str(client.get("name") or "this client")
+            listed = filled[0] if len(filled) == 1 else ", ".join(filled[:-1]) + " and " + filled[-1]
+            notify(self.controller, f"Filled in the usual {listed} for {who}.", "info")
+
+    def _follow_terms_with_due_date(self, terms: str, revert: bool = False) -> None:
+        """The due date follows payment terms that were filled in for a customer ("Net 15": 15 days after the invoice date),
+        unless the person set the due date themselves. `revert`: the terms went back to the form's own start, and so does the
+        due date (none)."""
+        if not self.TERMS_SET_DUE_DATE or "due" in self._touched:
+            return
+        days = None if revert else due_days_from_terms(terms)
+        if days is None:
+            self._show_stored_due(None, None)
+        else:
+            self._set_due_from_terms(days)
 
     # ------------------------------------------------------------------ #
     #  Collecting the form  /  unsaved-changes guard
@@ -22467,6 +24690,9 @@ class InvoiceFormFrame(QWidget):
                 "payment_terms":  self.payment_terms_entry.text().strip(),
                 "po_number":      self.po_entry.text().strip(),
                 "pdf_template":   self.template_combo.currentData() or "",
+                "paper":          self.paper_combo.currentData() or "",
+                "bill_kind":      self._bill_kind(),
+                "extras":         self._extra_pairs(),
                 "pdf_watermark":  self.watermark_combo.currentData() or "",
                 "notes":          self.notes_text.toPlainText().strip(),
                 "customer_notes": self.customer_notes_text.toPlainText().strip(),
@@ -22672,6 +24898,7 @@ class InvoiceFormFrame(QWidget):
 
     def refresh_after_settings_change(self):
         self._fill_template_combo()            # "Default (...)" names the template Settings now has
+        self._fill_paper_combo()               # ... and the paper
         self._fill_watermark_combo()           # ... and whether Settings has the status watermark on
         self._refresh_suggestions()
         for row in self.item_rows:
@@ -22748,9 +24975,11 @@ class InvoiceFormFrame(QWidget):
             self.invoice_number_entry.setText(number)
 
     def _update_number_hint(self, *_args) -> None:
-        """A red line under the number when it is longer than GST allows (an invoice or credit note that charges GST)."""
+        """A red line under the number when it is longer than GST allows (an invoice or credit note that charges GST, and a
+        Bill of Supply: GST sets the same limit for both)."""
         text = ""
-        if self.GST_NUMBER_RULE and self.gst_toggle.isChecked() and not self.no_charge_toggle.isChecked():
+        if (self.GST_NUMBER_RULE and (self.gst_toggle.isChecked() or self._bill_kind())
+                and not self.no_charge_toggle.isChecked()):
             text = number_length_warning(self.invoice_number_entry.text().strip())
         self.number_hint.setText(text)
         self.number_hint.setVisible(bool(text))
@@ -22772,6 +25001,7 @@ class InvoiceFormFrame(QWidget):
         self.your_contact_text.setPlainText(compose_your_contact(CONFIG))
         self.terms_text.setPlainText(str(CONFIG.get("pdf_settings", {}).get("default_terms", "") or ""))
         self._add_item_row()
+        self._show_extra_fields(self._extra_rows([], True))      # a new document starts with each detail's usual entry
 
     def _focus_first_field(self):
         if self.isVisible():
@@ -22818,6 +25048,13 @@ class InvoiceFormFrame(QWidget):
         self._show_stored_due(None, None)
         self.po_entry.clear()
         self.template_combo.setCurrentIndex(0)
+        self.paper_combo.setCurrentIndex(0)
+        self.bill_kind_combo.blockSignals(True)
+        self.bill_kind_combo.setCurrentIndex(0)
+        self.bill_kind_combo.blockSignals(False)
+        self._bill_on, self._gst_before_bill = False, True
+        self._touched, self._filled = set(), {}
+        self._show_extra_fields(self._extra_rows([], False))
         self.watermark_combo.setCurrentIndex(0)
         self.reverse_toggle.setChecked(False)
         self.customer_notes_text.clear()
@@ -22875,6 +25112,10 @@ class InvoiceFormFrame(QWidget):
         self._place_auto = False
         self.po_entry.setText(d.get("po_number") or "")
         self.template_combo.setCurrentIndex(max(0, self.template_combo.findData(d.get("pdf_template") or "")))
+        self.bill_kind_combo.setCurrentIndex(max(0, self.bill_kind_combo.findData(bill_kind_of(d))))
+        paper = str(d.get("paper") or "").strip().lower()
+        self.paper_combo.setCurrentIndex(max(0, self.paper_combo.findData(paper if paper in self.PAPER_CHOICES else "")))
+        self._show_extra_fields(self._extra_rows(custom_field_pairs(d.get("custom_fields")), False))
         self.watermark_combo.setCurrentIndex(max(0, self.watermark_combo.findData(d.get("pdf_watermark") or "")))
         self.reverse_toggle.setChecked(bool(d.get("reverse_charge")))
         self._show_stored_due(d.get("invoice_date"), d.get("due_date"))
@@ -22969,8 +25210,8 @@ class InvoiceFormFrame(QWidget):
         inv_date = date_edit_db(self.invoice_date_edit)
 
         no_charge = self.no_charge_toggle.isChecked()
-        if (self.GST_NUMBER_RULE and not no_charge and self.gst_toggle.isChecked() and inv_num != self.editing_id
-                and (long_number := number_length_warning(inv_num))):
+        if (self.GST_NUMBER_RULE and not no_charge and (self.gst_toggle.isChecked() or self._bill_kind())
+                and inv_num != self.editing_id and (long_number := number_length_warning(inv_num))):
             if not Messagebox.okcancel("Number Is Longer Than GST Allows", long_number + "\n\nSave it anyway?",
                                        parent=self.controller):
                 self.invoice_number_entry.setFocus()
@@ -23051,6 +25292,8 @@ class InvoiceFormFrame(QWidget):
             "place_of_supply": self.place_combo.currentText().strip(),
             "po_number": self.po_entry.text().strip(),
             "pdf_template": self.template_combo.currentData() or "",
+            "paper": self.paper_combo.currentData() or "", "bill_kind": self._bill_kind(),
+            "custom_fields": custom_fields_json(self._extra_pairs()),
             "pdf_watermark": self.watermark_combo.currentData() or "",
             "due_date": due_date,
             "reverse_charge": int(self.reverse_toggle.isChecked()),
@@ -23078,7 +25321,14 @@ class InvoiceFormFrame(QWidget):
                                                       item.get("unit", ""), item.get("hsn", ""), item.get("tax_rate"))
 
         self._initial_snapshot = self._snapshot()
+        printed = {"terms": ("terms",), "notes": ("customer_notes",), "none": ()}.get(data["print_extras"], ("customer_notes", "terms"))
+        note = print_warning(inv_num, bill_to, your_name, data["client_contact"], data["your_contact"], data["payment_terms"],
+                             data["place_of_supply"], data["po_number"], data.get("event_venue"), data.get("reason"),
+                             *(data[key] for key in printed),
+                             *strings_in(items, self._extra_pairs(), plan))      # (the private note is never printed; asked before the form is cleared)
         self._after_saved(inv_num, is_update)
+        if note:
+            notify_after(self.controller, note)
 
     # ------------------------------------------------------------------ #
     #  Public API used by application-level keyboard shortcuts
@@ -23140,6 +25390,7 @@ class QuotationFormFrame(InvoiceFormFrame):
     SERIES_KIND = SERIES_QUOTATION
     GST_NUMBER_RULE = False                          # an offer is not a tax invoice: GST has no limit for its number
     TAKES_CREDIT_NOTES = False
+    PAPER_CHOICES = (PAPER_A4, PAPER_A5)             # an offer is not printed as a till receipt
 
     def __init__(self, parent, controller):
         super().__init__(parent, controller)
@@ -23179,6 +25430,10 @@ class QuotationFormFrame(InvoiceFormFrame):
         self._look_row.label.setText("Quotation Look")
         self.template_combo.setToolTip("The look this quotation is printed in.\n\"Default\" is the look you chose in "
                                        "Settings > Invoice Design.")
+        self.paper_combo.setToolTip("The paper this quotation is printed on: an A4 or an A5 page.\n\"Default\" is the paper you "
+                                    "chose in Settings > Invoice Design.")
+        self.bill_kind_combo.setToolTip("The kind of bill the invoice made from this quotation will be. A Bill of Supply "
+                                        "(for exempt supplies or a composition dealer) charges no GST.")
         self.gst_toggle.setText("GST applies to this quotation")
         self.tax_mode_combo.setItemText(0, "One rate for the whole quotation")
         self._print_hint.setText("Choose what is printed on the quotation, under the totals. A box you leave empty prints nothing.")
@@ -23309,6 +25564,10 @@ class RecurringFormFrame(InvoiceFormFrame):
         self.invoice_number_entry.setPlaceholderText("REC-001")
         self.invoice_number_entry.setToolTip("Your own name for this recurring invoice. The invoices it makes get ordinary "
                                              "invoice numbers.")
+        self.bill_kind_combo.setToolTip("The kind of bill each invoice it makes will be. A Bill of Supply (for exempt supplies "
+                                        "or a composition dealer) charges no GST.")
+        self.paper_combo.setToolTip("The paper each invoice it makes is printed on.\n\"Default\" is the paper you chose in "
+                                    "Settings > Invoice Design.")
         self._date_row.label.setText("First Invoice On *")
         self.invoice_date_edit.setToolTip("The date of the first invoice (when you change a recurring invoice: of the next "
                                           "one). A date that has already passed makes the invoices of the dates since then, "
@@ -23656,6 +25915,8 @@ class CreditNoteFormFrame(InvoiceFormFrame):
     TAKES_CREDIT_NOTES = False
     SERIES_KIND = SERIES_CREDIT
     GST_NUMBER_RULE = True                           # a credit note is a tax document too: its number has the same 16-character limit
+    PAPER_CHOICES = (PAPER_A4, PAPER_A5)             # a credit note is not printed as a till receipt
+    TAKES_CUSTOMER_DEFAULTS = False                  # it is made against an invoice: the invoice's own terms, rate and discount stand
 
     def __init__(self, parent, controller):
         super().__init__(parent, controller)
@@ -23685,6 +25946,9 @@ class CreditNoteFormFrame(InvoiceFormFrame):
         self._look_row.label.setText("Credit Note Look")
         self.template_combo.setToolTip("The look this credit note is printed in.\n\"Default\" is the look you chose in "
                                        "Settings > Invoice Design.")
+        self.paper_combo.setToolTip("The paper this credit note is printed on: an A4 or an A5 page.\n\"Default\" is the paper "
+                                    "you chose in Settings > Invoice Design.")
+        self._bill_row.setVisible(False)                 # it is the kind of bill its invoice was
         self.gst_toggle.setText("GST applies to this credit note")
         self.tax_mode_combo.setItemText(0, "One rate for the whole credit note")
         self._print_hint.setText("Choose what is printed on the credit note, under the totals. A box you leave empty prints nothing.")
@@ -23706,7 +25970,7 @@ class CreditNoteFormFrame(InvoiceFormFrame):
         self.reason_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.reason_combo.addItems(list(CREDIT_REASONS))
         self.reason_combo.setCurrentIndex(-1)
-        self.reason_combo.lineEdit().setPlaceholderText("Why is this credit note made? (optional)")
+        self.reason_combo.lineEdit().setPlaceholderText("Say why (optional)")
         self.reason_combo.lineEdit().setMaxLength(120)
         self.reason_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.reason_combo.setMinimumContentsLength(12)
