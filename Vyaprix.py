@@ -72,7 +72,7 @@ from PySide6.QtWidgets import (
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTabWidget,
-    QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QVBoxLayout, QWidget,
+    QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 # --- ReportLab: Lazy Imports ---
@@ -101,6 +101,14 @@ lazy from reportlab.platypus import (
 )
 lazy from reportlab.graphics.barcode.qr import QrCodeWidget
 lazy from reportlab.graphics.shapes import Drawing
+
+
+def _parts_an_exe_builder_cannot_see():
+    """Never called. reportlab loads its other barcode kinds while it runs, in a way a tool that builds an EXE (PyInstaller)
+    cannot see -- and without them the UPI QR code fails in the built program. Naming them here makes the tool include
+    them; while Vyaprix runs from Python this changes nothing."""
+    from reportlab.graphics.barcode import code39, code93, code128, ecc200datamatrix, usps, usps4s
+    return code39, code93, code128, ecc200datamatrix, usps, usps4s
 
 # --- Optional extras: found now, loaded the first time they are used ---
 # pypdf only joins invoices into one file (bulk printing) and python-barcode only draws the barcode on an invoice, so neither
@@ -132,13 +140,16 @@ else:
 # =============================================================================
 # The version, the build number and the release date shown in About, on the opening screen, in the menu and inside
 # every PDF invoice. The record of every version and build is kept in the separate changelog text file that goes
-# with this program, not in this file: when a new build is handed over, change the three values below and add the
-# build to that file.
+# with this program, not in this file: when a new build is handed over, change the version, the build number and the
+# release date below and add the build to that file. CHANGELOG_URL says where that file is published on the web.
 APP_NAME: str          = "Vyaprix"
 APP_VERSION: str       = "v2.7"
-APP_BUILD_VERSION: str = "2.7.225"
-APP_RELEASE_DATE: str  = "26 December 2026"
+APP_BUILD_VERSION: str = "2.7.237"
+APP_RELEASE_DATE: str  = "29 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
+#: Where that changelog file is published on the web. The About window has a "What's New" link that hands this address to
+#: the person's own web browser -- Vyaprix itself makes no network connection. An empty text ("") hides the link.
+CHANGELOG_URL: str     = "https://github.com/EllowDigital/vyaprix/blob/main/Vyaprix_Changelog.txt"
 
 APP_ATTRIBUTION: str = (
     "Designed & Developed by Sarwan Yadav\n"
@@ -3744,6 +3755,24 @@ class DatabaseManager:
             inv.update(overdue_amount=dues["late"], overdue_since=dues["late_since"], overdue_steps=dues["late_steps"])
             late.append(inv)
         return late
+
+    def get_chart_figures(self, today: Optional[datetime.date] = None) -> Dict[str, Any]:
+        """The figures behind the three charts on the Invoices page -- each month's billing, the best customers and what is
+        overdue by age (see build_chart_figures). Everything is read in ONE go (a single snapshot of the data file), so that
+        the three pictures can never disagree with one another, whatever another copy of Vyaprix saves at that very moment."""
+        day = today or datetime.date.today()
+        first, last = (d.strftime(DB_DATE_FORMAT) for d in chart_window(day))
+        with closing(self._conn()) as c:
+            c.execute("BEGIN")
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM invoices WHERE invoice_date >= ? AND invoice_date <= ? AND COALESCE(is_cancelled, 0) = 0 "
+                "AND COALESCE(is_complimentary, 0) = 0", (first, last))]
+            credits = [dict(r) for r in c.execute(
+                "SELECT * FROM credit_notes WHERE credit_note_date >= ? AND credit_note_date <= ?", (first, last))]
+            late = [dict(r) for r in c.execute(f"SELECT * FROM invoices WHERE {self._OVERDUE_SQL}",
+                                               [day.strftime(DB_DATE_FORMAT)])]
+            saved = [r["name"] for r in c.execute("SELECT name FROM clients")]
+        return build_chart_figures(day, rows, credits, late, saved)
 
     def record_reminder(self, invoice_numbers: List[str], day: Optional[str] = None) -> int:
         """Writes down that the client was reminded about these invoices (today, unless `day` is given): the day is kept
@@ -8230,6 +8259,200 @@ def check_sales_report(report: Dict[str, Any]) -> List[str]:
     return problems
 
 
+# =============================================================================
+#  DASHBOARD CHARTS: THE FIGURES
+#  (the pictures themselves -- ChartsView and the chart classes -- are drawn further down; this is only what they show)
+# =============================================================================
+CHART_MONTHS = 12                  # the monthly chart shows this many months, the month of today the last
+CHART_TOP_CUSTOMERS = 5            # the customer chart names this many customers
+#: The ages of the late money on the overdue chart: (name, fewest days late, most days late) -- the "late" rows of
+#: STATEMENT_AGE_GROUPS, so a chart and a customer statement sort the same money the same way.
+CHART_AGE_GROUPS: Tuple[Tuple[str, int, int], ...] = tuple(
+    (name.replace(" late", ""), low, high) for name, low, high in STATEMENT_AGE_GROUPS[1:])
+
+
+def chart_months(today: datetime.date) -> List[Tuple[int, int]]:
+    """(year, month) of each month on the monthly chart: CHART_MONTHS of them, the oldest first, the month of `today` last."""
+    first = add_months(today.replace(day=1), 1 - CHART_MONTHS)
+    return [(day.year, day.month) for day in (add_months(first, n) for n in range(CHART_MONTHS))]
+
+
+def chart_window(today: datetime.date) -> Tuple[datetime.date, datetime.date]:
+    """(first day, last day) of what the monthly and the customer chart cover: whole calendar months, this one included."""
+    months = chart_months(today)
+    return report_month_days(*months[0])[0], report_month_days(*months[-1])[1]
+
+
+def _document_total(row: Mapping[str, Any]) -> Decimal:
+    """What an invoice or a credit note comes to: the very figure its PDF prints and the Reports page calls "Total billed"."""
+    try:
+        items = json.loads(row.get("items") or "[]")
+    except (TypeError, ValueError):
+        items = []
+    items = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    return _round2(DatabaseManager.totals_for(dict(row), items)["grand_total"])
+
+
+def _month_slot(day: Any, slots: Mapping[Tuple[int, int], int]) -> Optional[int]:
+    """Which month of the monthly chart a stored date ('YYYY-MM-DD') falls in; None when it is in none of them."""
+    text = str(day or "")
+    try:
+        return slots.get((int(text[0:4]), int(text[5:7])))
+    except ValueError:
+        return None
+
+
+def _days_late(due: Any, today: datetime.date) -> int:
+    """How many days ago a due date was (at least 1). A date that cannot be read counts as the oldest there is."""
+    try:
+        return max(1, (today - datetime.date.fromisoformat(str(due)[:10])).days)
+    except ValueError:
+        return 10 ** 6
+
+
+def _late_parts(row: Mapping[str, Any], today: datetime.date) -> List[Tuple[int, Decimal]]:
+    """What is overdue on one invoice as (days late, amount) parts: all of it in one part -- or, with a payment plan, one part
+    for each instalment that is late, each with its own age. The amounts add up to exactly what invoice_dues calls late."""
+    dues = invoice_dues(row, today)
+    late = _round2(dues["late"])
+    if late <= 0:
+        return []
+    parts: List[List[Any]] = []
+    left = late
+    for step in dues["late_steps"]:
+        take = min(_round2(step["open"]), left)
+        if take > 0:
+            parts.append([_days_late(step["due"], today), take])
+            left -= take
+    if left > 0:                       # an invoice without a plan, or the paisa that the rounding of the instalments left over
+        if parts:
+            parts[0][1] += left
+        else:
+            parts.append([_days_late(dues["late_since"], today), left])
+    return [(int(days), amount) for days, amount in parts]
+
+
+def build_chart_figures(today: datetime.date, rows: Iterable[Mapping[str, Any]], credit_rows: Iterable[Mapping[str, Any]],
+                        late_rows: Iterable[Mapping[str, Any]], saved_names: Iterable[Any] = ()) -> Dict[str, Any]:
+    """What the three charts on the Invoices page show. `rows` are the invoices and `credit_rows` the credit notes dated in the
+    chart window (see chart_window), `late_rows` the invoices that are overdue today and `saved_names` the clients saved on the
+    Clients page. Returns:
+      months    -- one entry for each of the CHART_MONTHS months, oldest first: year, month, label ("Dec"), name ("December
+                   2026"), billed (what the invoices came to less the credit notes dated in that month -- the Reports page's
+                   "Total billed" for the month), invoices (how many), credited (the credit notes' amount), credit_notes (how
+                   many) and current (the month of today, which is not over yet)
+      billed    -- all the months together
+      customers -- the best CHART_TOP_CUSTOMERS customers over those months, the most first: name, amount (their invoices less
+                   their credit notes), invoices and share (of everything billed, 0 to 1). A customer whose credit notes are
+                   more than their invoices is not listed; an invoice without a name belongs to nobody.
+      customer_count -- how many customers there are in all (the ones listed and the others)
+      ages      -- what is overdue, by how late it is: for each of CHART_AGE_GROUPS its label, low, high, amount and invoices
+      late_total, late_count -- all that is overdue and on how many invoices: exactly what get_overdue_summary says
+    The amounts are floats (they are for drawing), made from exact two-place sums."""
+    months = chart_months(today)
+    slots = {ym: n for n, ym in enumerate(months)}
+    zero = Decimal("0.00")
+    billed, credited = [zero] * len(months), [zero] * len(months)
+    invoices, credit_notes = [0] * len(months), [0] * len(months)
+    owed: Dict[str, Decimal] = {}
+    spelling: Dict[str, List[str]] = {}
+    bills: Dict[str, int] = {}
+    for row in rows:
+        n = _month_slot(row.get("invoice_date"), slots)
+        if n is None or row.get("is_cancelled") or row.get("is_complimentary"):
+            continue
+        amount = _document_total(row)
+        billed[n] += amount
+        invoices[n] += 1
+        if key := client_key(row.get("bill_to")):
+            owed[key] = owed.get(key, zero) + amount
+            spelling.setdefault(key, []).append(str(row.get("bill_to")))
+            bills[key] = bills.get(key, 0) + 1
+    for note in credit_rows:
+        n = _month_slot(note.get("credit_note_date"), slots)
+        if n is None:
+            continue
+        amount = _document_total(note)
+        billed[n] -= amount
+        credited[n] += amount
+        credit_notes[n] += 1
+        if key := client_key(note.get("bill_to")):
+            owed[key] = owed.get(key, zero) - amount           # (a customer's name is spelled the way their invoices spell it)
+    total = sum(billed, zero)
+
+    saved = {client_key(name): " ".join(str(name).split()) for name in saved_names if client_key(name)}
+    people = sorted(((saved.get(key) or DatabaseManager._commonest_spelling(spelling[key]), amount, bills.get(key, 0))
+                     for key, amount in owed.items() if amount > 0), key=lambda p: (-p[1], p[0].casefold(), p[0]))
+    customers = [{"name": name, "amount": float(amount), "invoices": count,
+                  "share": float(amount / total) if total > 0 else 0.0}
+                 for name, amount, count in people[:CHART_TOP_CUSTOMERS]]
+
+    ages = [{"label": label, "low": low, "high": high, "amount": zero, "invoices": 0} for label, low, high in CHART_AGE_GROUPS]
+    late_total, late_count = zero, 0
+    for row in late_rows:
+        parts = _late_parts(row, today)
+        if not parts:
+            continue
+        late_count += 1
+        touched: Set[int] = set()
+        for days, amount in parts:
+            late_total += amount
+            for k, (_label, low, high) in enumerate(CHART_AGE_GROUPS):
+                if low <= days <= high:
+                    ages[k]["amount"] += amount
+                    touched.add(k)
+                    break
+        for k in touched:
+            ages[k]["invoices"] += 1
+    for age in ages:
+        age["amount"] = float(age["amount"])
+
+    return {"months": [{"year": year, "month": month, "label": MONTH_NAMES[month - 1][:3], "name": report_month_text(year, month),
+                        "billed": float(billed[n]), "invoices": invoices[n], "credited": float(credited[n]),
+                        "credit_notes": credit_notes[n], "current": n == len(months) - 1}
+                       for n, (year, month) in enumerate(months)],
+            "billed": float(total), "customers": customers, "customer_count": len(people), "ages": ages,
+            "late_total": float(late_total), "late_count": late_count}
+
+
+def short_money(value: Any) -> str:
+    """An amount in few letters, for the scale of a chart: ₹850, ₹12.5K, ₹4.5L, ₹1.2Cr. (For a currency other than the rupee,
+    which has no lakh and crore: 12.5K, 4.5M, 1.2B.)"""
+    try:
+        amount = float(value or 0)
+    except (TypeError, ValueError):
+        amount = 0.0
+    symbol = str(CURRENCY_SYMBOL or "")
+    rupee = symbol.strip().lower() in RUPEE_SYMBOLS or not symbol.strip()
+    units = ((1e7, "Cr"), (1e5, "L"), (1e3, "K")) if rupee else ((1e9, "B"), (1e6, "M"), (1e3, "K"))
+    sign = "-" if amount <= -0.5 else ""
+    size = abs(amount)
+    if size < 1000:
+        size = float(round(size))                                # (999.6 is 1K, not "1000")
+    text = f"{size:.0f}"
+    for n, (scale, suffix) in enumerate(units):
+        if size >= scale:
+            text = f"{size / scale:.1f}"
+            if n > 0 and float(text) >= units[n - 1][0] / scale:        # 99,990 is nearly a lakh: say 1L, not 100K
+                scale, suffix = units[n - 1]
+                text = f"{size / scale:.1f}"
+            text = text[:-2] + suffix if text.endswith(".0") else text + suffix
+            break
+    return f"{sign}{symbol}{text}"
+
+
+def chart_scale(low: float, high: float, lines: int = 3) -> Tuple[float, float, float]:
+    """A tidy scale for a chart of values from `low` (zero or less) to `high` (zero or more): (bottom, top, step). The step is 1,
+    2 or 5 times a power of ten and bottom and top are multiples of it, with about `lines` steps between them."""
+    low, high = min(0.0, float(low)), max(0.0, float(high))
+    if high - low <= 0:
+        return 0.0, 1.0, 1.0
+    raw = (high - low) / max(1, lines)
+    magnitude = 10 ** math.floor(math.log10(raw))
+    step = next(factor * magnitude for factor in (1, 2, 5, 10) if factor * magnitude >= raw * 0.999)
+    return math.floor(low / step) * step, math.ceil(high / step) * step, float(step)
+
+
 def write_sales_report_csv(report: Dict[str, Any], path: Any, config: Dict[str, Any],
                            today: Optional[datetime.date] = None) -> None:
     """Saves a report as a spreadsheet file (CSV, which Excel opens): a few lines about the report, then the summary, the GST
@@ -12322,9 +12545,10 @@ def _is_windows() -> bool:
 
 
 def _load_qtpdf():
-    """The QPdfDocument class, or None when PySide6's QtPdf module is not installed (it ships in the
-    PySide6-Addons wheel, which a plain `pip install PySide6` includes). Imported on first use so the
-    application still starts without it -- the invoice is then simply opened in the default PDF program."""
+    """The QPdfDocument class, or None when PySide6's QtPdf module is not installed (since PySide6 6.12 it ships in
+    the separate PySide6-Pdf package, which a plain `pip install PySide6` includes -- PySide6-Addons alone does not).
+    Imported on first use so the application still starts without it -- the invoice is then simply opened in the
+    default PDF program."""
     try:
         from PySide6.QtPdf import QPdfDocument
     except ImportError:
@@ -12345,6 +12569,29 @@ def open_in_system_viewer(path) -> bool:
     """Open a file in the operating system's default program for it (Tk: os.startfile). True when the OS
     accepted the request."""
     return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))))
+
+
+def changelog_address() -> str:
+    """The web address of the published changelog (CHANGELOG_URL) -- or "" when there is none to open: nothing is set, or what
+    is set is not a web address (only http and https addresses are ever handed to the browser)."""
+    text = str(CHANGELOG_URL or "").strip()
+    url = QUrl(text)
+    return text if text and url.isValid() and url.scheme().lower() in ("http", "https") and url.host() else ""
+
+
+def open_changelog() -> bool:
+    """Opens the published changelog in the person's web browser: Vyaprix only hands the address over, the browser does the
+    rest. True when the computer accepted it. When it did not (or there is no address), False -- and with an address, a copy
+    of it is left on the clipboard so that it can be pasted into a browser by hand."""
+    address = changelog_address()
+    if not address:
+        return False
+    if QDesktopServices.openUrl(QUrl(address)):
+        return True
+    clipboard = QGuiApplication.clipboard()
+    if clipboard is not None:
+        clipboard.setText(address)
+    return False
 
 
 def _pdf_error_text(QPdfDocument, error) -> str:
@@ -15518,6 +15765,18 @@ class AboutDialog(QDialog):
         self.build_label = make_label(f"Build {APP_BUILD_VERSION}", "muted", align=Qt.AlignmentFlag.AlignCenter)
         root.addWidget(self.build_label)
         root.addWidget(make_label(f"Released on {APP_RELEASE_DATE}", "muted", align=Qt.AlignmentFlag.AlignCenter))
+        self.whats_new_btn: Optional[QPushButton] = None
+        if changelog_address():
+            root.addSpacing(6)
+            self.whats_new_btn = make_button("What's New", "link", self._open_changelog,
+                                             tooltip="See what changed in each version. It opens in your web browser.")
+            self.whats_new_btn.setAccessibleName("What's New")
+            self.whats_new_btn.setAccessibleDescription("Opens the list of changes in your web browser")
+            link_row = QHBoxLayout()
+            link_row.addStretch(1)
+            link_row.addWidget(self.whats_new_btn)
+            link_row.addStretch(1)
+            root.addLayout(link_row)
         root.addSpacing(15)
         root.addWidget(hline())
         root.addSpacing(15)
@@ -15538,6 +15797,14 @@ class AboutDialog(QDialog):
         row.addWidget(self.close_btn)
         row.addStretch(1)
         root.addLayout(row)
+
+    def _open_changelog(self) -> None:
+        """Hands the changelog's web address to the person's web browser. When that cannot be done (no browser is set up on
+        the computer), the address is put on the clipboard and shown, so it can be pasted into a browser by hand."""
+        if not open_changelog():
+            Messagebox.show_info("What's New",
+                                 "Vyaprix could not open your web browser by itself.\n\nThe address of the page was copied. "
+                                 "Paste it into the address bar of your browser:\n\n" + changelog_address(), parent=self)
 
 
 class ShortcutsDialog(QDialog):
@@ -15721,6 +15988,19 @@ class HelpDialog(QDialog):
          "how to pay. Read it, change it if you like, then press WhatsApp or Email: Vyaprix opens it with the message "
          "ready and you press Send there. Vyaprix remembers when each client was last reminded. You can also "
          "right-click an overdue invoice and choose Send Payment Reminder.",
+         "", ""),
+        ("See your billing as pictures",
+         "On the Invoices page, press Charts (or Ctrl+G) to swap the list for three pictures. Billed each month shows "
+         "what you billed in each of the last 12 months, with credit notes taken off; the dashed bar is this month so far. "
+         "Top customers names the five customers you billed most over those months and what share of everything billed "
+         "each one is. Overdue by age shows the money that is late in four bars (1 to 30, 31 to 60, 61 to 90 and over 90 "
+         "days) and how many invoices each bar is on. Rest the mouse on a bar for the exact figures. The pictures are drawn "
+         "again whenever the page is refreshed. Press Invoices (or Ctrl+G) to go back to your list.",
+         "", ""),
+        ("See what is new in Vyaprix",
+         "Press About at the bottom of the menu, then What's New. Your web browser opens the page that lists what changed "
+         "in each version. Vyaprix does not go on the internet itself for this: it only asks your browser to open that "
+         "page.",
          "", ""),
         ("Make a statement for a customer",
          "A statement lists everything one customer has been billed and has paid, and what they still owe. Press the "
@@ -21202,6 +21482,452 @@ class InvoicePickerDialog(QDialog):
             self.accept()
 
 
+# =============================================================================
+#  DASHBOARD CHARTS: THE PICTURES
+#  Drawn with Qt alone (no chart package) in the live theme colours, so a change of colours shows at once. The figures come
+#  from DatabaseManager.get_chart_figures; the Invoices page shows them (see DashboardFrame._toggle_charts).
+# =============================================================================
+def _scaled_font(font: QFont, factor: float) -> QFont:
+    """`font` made a little smaller (or larger): `factor` times its size, in whichever unit it is set."""
+    out = QFont(font)
+    if font.pixelSize() > 0:
+        out.setPixelSize(max(9, int(round(font.pixelSize() * factor))))
+    else:
+        out.setPointSizeF(max(7.0, font.pointSizeF() * factor))
+    return out
+
+
+def _bar_path(rect: QRectF, radius: float, up: bool) -> QPainterPath:
+    """A bar with the end that is free rounded and the end on the baseline square (`up`: a bar that stands on the baseline)."""
+    r = max(0.0, min(radius, rect.width() / 2, rect.height()))
+    path = QPainterPath()
+    path.addRoundedRect(rect, r, r)
+    square = QPainterPath()
+    square.addRect(QRectF(rect.left(), rect.bottom() - r if up else rect.top(), rect.width(), r))
+    return path.united(square)
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+class _ChartCanvas(QWidget):
+    """What the three pictures have in common: they are drawn from the live theme colours, show a hint for the bar under the
+    mouse, say in words that there is nothing to show when that is so, and describe themselves in words for a screen
+    reader (setAccessibleDescription), because a picture cannot be read out."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._spots: List[Tuple[QRectF, str]] = []        # where the mouse shows a hint: (the area, the hint)
+        self._hover = -1                                  # the spot the mouse is on
+        self._empty = ""                                  # what to say instead of a picture ("" when there is one)
+
+    def sizeHint(self) -> QSize:
+        return QSize(320, self.minimumSizeHint().height() + 24)
+
+    def set_empty(self, text: str) -> None:
+        self._empty = text
+        self._hover = -1
+        self.update()
+
+    # ---- the mouse ---------------------------------------------------------------------------------------------------
+    def _spot_at(self, pos: Any) -> int:
+        point = QPointF(pos)
+        for n, (area, _hint) in enumerate(self._spots):
+            if area.contains(point):
+                return n
+        return -1
+
+    def mouseMoveEvent(self, event) -> None:
+        n = self._spot_at(event.position())
+        if n != self._hover:
+            self._hover = n
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hover != -1:
+            self._hover = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip:
+            n = self._spot_at(event.pos())
+            if n >= 0:
+                area, hint = self._spots[n]
+                QToolTip.showText(event.globalPos(), hint, self, area.toRect())
+            else:
+                QToolTip.hideText()
+                event.ignore()
+            return True
+        return super().event(event)
+
+    def changeEvent(self, event) -> None:
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.PaletteChange, QEvent.Type.FontChange):
+            self.update()
+            self.updateGeometry()
+        super().changeEvent(event)
+
+    # ---- painting ----------------------------------------------------------------------------------------------------
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        self._spots = []
+        if self._empty:
+            painter.setPen(QColor(theme_color("muted_text")))
+            painter.drawText(QRectF(self.rect()).adjusted(10, 0, -10, 0),
+                             int(Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value), self._empty)
+        else:
+            self._draw(painter)
+        painter.end()
+
+    def _draw(self, painter: QPainter) -> None:
+        raise NotImplementedError
+
+
+class MonthlyChart(_ChartCanvas):
+    """What was billed in each of the last twelve months, as bars (see build_chart_figures, "months"). The month that is not
+    over yet is drawn with a dashed edge; a month in which the credit notes came to more than the invoices hangs below the line."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._months: List[Dict[str, Any]] = []
+        self.setAccessibleName("Billed each month")
+
+    def minimumSizeHint(self) -> QSize:
+        line = QFontMetrics(_scaled_font(self.font(), 0.9)).height()
+        return QSize(240, (line + 4) + 96 + (2 * line + 8))
+
+    def set_months(self, months: List[Dict[str, Any]]) -> None:
+        self._months = list(months)
+        busy = any(m["invoices"] or m["credit_notes"] for m in self._months)
+        self.set_empty("" if busy else "Nothing has been billed in these months yet.")
+        self.setAccessibleDescription(
+            "Billed each month: " + ", ".join(f"{m['name']}{' so far' if m['current'] else ''} {fmt_money(m['billed'])}" for m in self._months)
+            if busy else "Nothing has been billed in the last twelve months.")
+        self.update()
+
+    @staticmethod
+    def hint_for(m: Mapping[str, Any]) -> str:
+        """The hint shown for a month's bar."""
+        when = m["name"] + (" (so far)" if m["current"] else "")
+        if not m["invoices"] and not m["credit_notes"]:
+            return f"{when}\nNothing billed"
+        lines = [when, f"Billed: {fmt_money(m['billed'])}", _plural(m["invoices"], "invoice")]
+        if m["credit_notes"]:
+            lines.append(f"{_plural(m['credit_notes'], 'credit note')} taken off: {fmt_money(m['credited'])}")
+        return "\n".join(lines)
+
+    def _draw(self, painter: QPainter) -> None:
+        months = self._months
+        n = len(months)
+        if not n:
+            return
+        small = _scaled_font(self.font(), 0.9)
+        painter.setFont(small)
+        fm = QFontMetrics(small)
+        line = fm.height()
+        fg, muted = QColor(theme_color("fg")), QColor(theme_color("muted_text"))
+        values = [m["billed"] for m in months]
+        bottom, top, step = chart_scale(min(values), max(values), 4)
+        ticks = [bottom + k * step for k in range(int(round((top - bottom) / step)) + 1)]
+        tick_text = ["0" if abs(t) < step / 1000 else short_money(t) for t in ticks]
+        left = max(fm.horizontalAdvance(t) for t in tick_text) + 10
+        slot = (self.width() - left - 6) / n
+        show_values = slot >= 52
+        under = (line + 2) if show_values and min(values) < 0 else 0      # room under a hanging bar for its number
+        plot = QRectF(left, (line + 4) if show_values else 8, self.width() - left - 6, 0)
+        plot.setBottom(self.height() - (2 * line + 8) - under)
+        if plot.height() < 40 or slot < 6:
+            return
+        span = top - bottom
+        y_of = lambda v: plot.bottom() - (v - bottom) / span * plot.height()
+        zero = y_of(0)
+
+        for t, text in zip(ticks, tick_text):                                    # the lines of the scale
+            y = round(y_of(t)) + 0.5
+            painter.setPen(QPen(QColor(theme_color("border_strong" if abs(t) < step / 1000 else "border")), 1))
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            painter.setPen(muted)
+            painter.drawText(QRectF(0, y - line / 2, left - 6, line),
+                             int(Qt.AlignmentFlag.AlignRight.value | Qt.AlignmentFlag.AlignVCenter.value), text)
+
+        bar_w = max(3.0, min(slot * 0.62, 46.0))
+        primary, danger, surface = theme_color("primary_text"), theme_color("danger_text"), theme_color("surface")
+        for i, m in enumerate(months):
+            x0 = plot.left() + slot * i
+            cx = x0 + slot / 2
+            hovered = i == self._hover
+            if hovered:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(theme_color("alt")))
+                painter.drawRoundedRect(QRectF(x0 + 1, plot.top() - 2, slot - 2, plot.height() + under + 2 * line + 12), 4, 4)
+            v = m["billed"]
+            if abs(v) >= 0.005:
+                y = y_of(v)
+                rect = QRectF(cx - bar_w / 2, min(y, zero), bar_w, max(2.0, abs(zero - y)))
+                if m["current"]:                                                 # not over yet: a pale bar with a dashed edge
+                    painter.setPen(QPen(QColor(danger if v < 0 else primary), 1.5, Qt.PenStyle.DashLine))
+                    painter.setBrush(QColor(_mix(surface, danger if v < 0 else primary, 0.30)))
+                else:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(_mix(danger if v < 0 else primary, theme_color("fg"), 0.2 if hovered else 0.0)))
+                painter.drawPath(_bar_path(rect, 3.0, v > 0))
+                if show_values:
+                    painter.setPen(fg)
+                    box = QRectF(x0, y - line - 2, slot, line) if v > 0 else QRectF(x0, y + 2, slot, line)
+                    painter.drawText(box, int(Qt.AlignmentFlag.AlignCenter.value), short_money(v))
+            painter.setPen(fg if (hovered or m["current"]) else muted)
+            painter.drawText(QRectF(x0, plot.bottom() + under + 5, slot, line),
+                             int(Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value),
+                             m["label"] if slot >= 30 else m["label"][:1])
+            if i == 0 or m["month"] == 1:                                         # the year under the first month and every January
+                crowded = i == 0 and n > 1 and months[1]["month"] == 1 and slot < 38
+                if not crowded:
+                    painter.setPen(muted)
+                    painter.drawText(QRectF(cx - 20, plot.bottom() + under + 5 + line, 40, line),
+                                     int(Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value), str(m["year"]))
+            self._spots.append((QRectF(x0, 0, slot, self.height()), self.hint_for(m)))
+
+
+class CustomerChart(_ChartCanvas):
+    """The customers who were billed most over the last twelve months: their name, what they were billed and their share of
+    everything billed, with a bar under each (see build_chart_figures, "customers")."""
+    LISTED = CHART_TOP_CUSTOMERS
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._customers: List[Dict[str, Any]] = []
+        self._more = 0                                    # how many customers there are besides the ones listed
+        self.setAccessibleName("Top customers")
+
+    def _row_height(self) -> int:
+        return self.fontMetrics().height() + 20
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(240, self._row_height() * self.LISTED + QFontMetrics(_scaled_font(self.font(), 0.88)).height() + 8)
+
+    def set_customers(self, customers: List[Dict[str, Any]], count: int) -> None:
+        self._customers = list(customers)
+        self._more = max(0, int(count) - len(self._customers))
+        self.set_empty("" if self._customers else "No customers have been billed in these months yet.")
+        self.setAccessibleDescription(
+            "Top customers: " + ", ".join(f"{k}. {c['name']} {fmt_money(c['amount'])}" for k, c in enumerate(self._customers, 1))
+            if self._customers else "No customers have been billed in the last twelve months.")
+        self.update()
+
+    @staticmethod
+    def hint_for(c: Mapping[str, Any]) -> str:
+        share = f" ({c['share'] * 100:.0f}% of everything billed)" if c["share"] >= 0.005 else ""
+        return f"{c['name']}\n{fmt_money(c['amount'])} billed{share}\n{_plural(c['invoices'], 'invoice')}"
+
+    def _draw(self, painter: QPainter) -> None:
+        rows = self._customers
+        font = self.font()
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        row_h = self._row_height()
+        width = self.width()
+        fg, muted = QColor(theme_color("fg")), QColor(theme_color("muted_text"))
+        peak = max(c["amount"] for c in rows) or 1.0
+        for i, c in enumerate(rows):
+            y = i * row_h
+            area = QRectF(0, y, width, row_h - 2)
+            if i == self._hover:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(theme_color("alt")))
+                painter.drawRoundedRect(area, 5, 5)
+            right = fmt_money(c["amount"]) + (f"  ·  {c['share'] * 100:.0f}%" if c["share"] >= 0.005 else "")
+            right_w = fm.horizontalAdvance(right)
+            name_w = max(40, width - right_w - 28)
+            painter.setFont(font)
+            painter.setPen(fg)
+            painter.drawText(QRectF(6, y + 2, name_w, fm.height()),
+                             int(Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value),
+                             fm.elidedText(c["name"], Qt.TextElideMode.ElideRight, int(name_w)))
+            painter.setPen(muted)
+            painter.drawText(QRectF(width - right_w - 8, y + 2, right_w + 2, fm.height()),
+                             int(Qt.AlignmentFlag.AlignRight.value | Qt.AlignmentFlag.AlignVCenter.value), right)
+            track = QRectF(6, y + fm.height() + 7, width - 14, 7)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme_color("border")))
+            painter.drawRoundedRect(track, 3.5, 3.5)
+            painter.setBrush(QColor(_mix(theme_color("primary_text"), theme_color("fg"), 0.2 if i == self._hover else 0.0)))
+            painter.drawRoundedRect(QRectF(track.left(), track.top(), max(7.0, track.width() * c["amount"] / peak), track.height()), 3.5, 3.5)
+            self._spots.append((area, self.hint_for(c)))
+        if self._more:
+            small = _scaled_font(font, 0.88)
+            painter.setFont(small)
+            painter.setPen(muted)
+            painter.drawText(QRectF(6, len(rows) * row_h + 2, width - 12, QFontMetrics(small).height() + 2),
+                             int(Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value),
+                             f"and {_plural(self._more, 'other customer')}")
+
+
+class AgeChart(_ChartCanvas):
+    """What is overdue, in one bar for each age: 1 to 30 days late, 31 to 60, 61 to 90 and over 90 (see build_chart_figures,
+    "ages"). The colour goes from amber to red as the money gets older, and each bar says how many invoices it is on."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._ages: List[Dict[str, Any]] = []
+        self.setAccessibleName("Overdue by age")
+
+    def minimumSizeHint(self) -> QSize:
+        line = QFontMetrics(self.font()).height()
+        return QSize(240, (line + 6) + 70 + (2 * QFontMetrics(_scaled_font(self.font(), 0.88)).height() + 10))
+
+    def set_ages(self, ages: List[Dict[str, Any]], total: float) -> None:
+        self._ages = list(ages)
+        busy = total >= 0.005 and any(a["amount"] >= 0.005 for a in self._ages)
+        self.set_empty("" if busy else "Nothing is overdue.")
+        self.setAccessibleDescription(
+            "Overdue by age: " + ", ".join(f"{a['label']} late {fmt_money(a['amount'])} on {_plural(a['invoices'], 'invoice')}" for a in self._ages)
+            if busy else "Nothing is overdue.")
+        self.update()
+
+    @staticmethod
+    def hint_for(a: Mapping[str, Any]) -> str:
+        if a["amount"] < 0.005:
+            return f"{a['label']} late\nNothing"
+        return f"{a['label']} late\n{fmt_money(a['amount'])} on {_plural(a['invoices'], 'invoice')}"
+
+    @staticmethod
+    def colours() -> List[str]:
+        """Amber for money that has only just been late, to red for the oldest."""
+        warning, danger = theme_color("warning_text"), theme_color("danger_text")
+        return [_mix(warning, danger, t) for t in (0.0, 1 / 3, 2 / 3, 1.0)]
+
+    def _draw(self, painter: QPainter) -> None:
+        ages = self._ages
+        n = len(ages)
+        if not n:
+            return
+        font = self.font()
+        small = _scaled_font(font, 0.88)
+        fm, sfm = QFontMetrics(font), QFontMetrics(small)
+        fg, muted = QColor(theme_color("fg")), QColor(theme_color("muted_text"))
+        slot = (self.width() - 16) / n
+        plot = QRectF(8, fm.height() + 6, self.width() - 16, 0)
+        plot.setBottom(self.height() - (2 * sfm.height() + 10))
+        if plot.height() < 30:
+            return
+        peak = max(a["amount"] for a in ages) or 1.0
+        painter.setPen(QPen(QColor(theme_color("border_strong")), 1))
+        base = round(plot.bottom()) + 0.5
+        painter.drawLine(QPointF(plot.left(), base), QPointF(plot.right(), base))
+        bar_w = max(8.0, min(slot * 0.56, 72.0))
+        for i, (a, colour) in enumerate(zip(ages, self.colours())):
+            x0 = plot.left() + slot * i
+            cx = x0 + slot / 2
+            if i == self._hover:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(theme_color("alt")))
+                painter.drawRoundedRect(QRectF(x0 + 1, 2, slot - 2, self.height() - 4), 5, 5)
+            height = plot.height() * a["amount"] / peak
+            if a["amount"] >= 0.005:
+                rect = QRectF(cx - bar_w / 2, plot.bottom() - max(3.0, height), bar_w, max(3.0, height))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(_mix(colour, theme_color("fg"), 0.14) if i == self._hover else colour))
+                painter.drawPath(_bar_path(rect, 3.0, True))
+                painter.setFont(font)
+                painter.setPen(fg)
+                painter.drawText(QRectF(x0, rect.top() - fm.height() - 2, slot, fm.height()), int(Qt.AlignmentFlag.AlignCenter.value),
+                                 short_money(a["amount"]))
+            painter.setFont(small)
+            label = a["label"]
+            if sfm.horizontalAdvance(label) > slot - 4:                           # no room for "Over 90 days": say "90+"
+                label = "90+" if label.startswith("Over") else label.replace(" days", "")
+            painter.setPen(fg)
+            painter.drawText(QRectF(x0, base + 5, slot, sfm.height()), int(Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value), label)
+            painter.setPen(muted)
+            painter.drawText(QRectF(x0, base + 5 + sfm.height(), slot, sfm.height()),
+                             int(Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value),
+                             _plural(a["invoices"], "invoice") if a["invoices"] else "none")
+            self._spots.append((QRectF(x0, 0, slot, self.height()), self.hint_for(a)))
+
+
+class _ChartPanel(QFrame):
+    """One chart in its own card: a title, a line with the headline figure, the picture and a note saying what is counted."""
+
+    def __init__(self, title: str, canvas: _ChartCanvas, note: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        set_role(self, "card")
+        self.canvas = canvas
+        self.setAccessibleName(title)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 12, 16, 10)
+        lay.setSpacing(2)
+        lay.addWidget(make_label(title, "h3"))
+        self.headline = make_elided_label("", "muted")
+        lay.addWidget(self.headline)
+        lay.addSpacing(8)
+        lay.addWidget(canvas, 1)
+        lay.addSpacing(4)
+        self.note = make_elided_label(note, "small")
+        lay.addWidget(self.note)
+
+    def set_headline(self, text: str) -> None:
+        self.headline.setText(text)
+
+
+class ChartsView(QScrollArea):
+    """The Invoices page as pictures: what was billed each month, who the best customers are and what is overdue by age. Three
+    cards on a page that scrolls: the monthly one across the full width, the other two side by side -- or one above the other
+    in a narrow window."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setAccessibleName("Charts")
+        body = QWidget()
+        column = QVBoxLayout(body)
+        column.setContentsMargins(0, 0, 0, 4)
+        column.setSpacing(12)
+        self.monthly, self.customers, self.ages = MonthlyChart(), CustomerChart(), AgeChart()
+        self.month_card = _ChartPanel("Billed each month", self.monthly, "Credit notes are taken off. The dashed bar is this month so far.")
+        self.customer_card = _ChartPanel("Top customers", self.customers, "The last 12 months, after credit notes.")
+        self.age_card = _ChartPanel("Overdue by age", self.ages, "Money still to collect, by how many days it is late.")
+        column.addWidget(self.month_card)
+        pair = _ReflowGrid(2, 330, align_top=False)
+        pair.add(self.customer_card)
+        pair.add(self.age_card)
+        column.addWidget(pair)
+        column.addStretch(1)
+        self.setWidget(body)
+
+    def set_figures(self, fig: Mapping[str, Any]) -> None:
+        """Draws the figures of build_chart_figures."""
+        months = fig["months"]
+        self.monthly.set_months(months)
+        busy = any(m["invoices"] or m["credit_notes"] for m in months)
+        if busy:
+            best = max(months, key=lambda m: m["billed"])
+            self.month_card.set_headline(f"{fmt_money(fig['billed'])} billed in the last {len(months)} months"
+                                         + (f"  ·  best month: {best['name']}" if best["billed"] > 0 else ""))
+        else:
+            self.month_card.set_headline("Nothing billed yet")
+        self.customers.set_customers(fig["customers"], fig["customer_count"])
+        count = int(fig["customer_count"])
+        self.customer_card.set_headline(_plural(count, "customer") + " billed" + (f"  ·  the top {len(fig['customers'])} are shown" if count > len(fig["customers"]) else "")
+                                        if count else "No customers yet")
+        self.ages.set_ages(fig["ages"], fig["late_total"])
+        late = int(fig["late_count"])
+        self.age_card.set_headline(f"{fmt_money(fig['late_total'])} overdue on {_plural(late, 'invoice')}" if late else "Nothing is overdue")
+
+    def show_problem(self, text: str) -> None:
+        """The charts could not be worked out just now: they say so instead of showing old figures."""
+        for card, canvas in ((self.month_card, self.monthly), (self.customer_card, self.customers), (self.age_card, self.ages)):
+            card.set_headline("")
+            canvas.set_empty(text)
+
+
 class DashboardFrame(QWidget):
     STATUS_FILTERS = ["All", "Due", "Overdue", "Partial", "Paid", "Overpaid", "Complimentary", "Cancelled"]
     RARE_FILTERS = ("Overpaid", "Complimentary", "Cancelled")   # tucked under "More" when the row is too narrow
@@ -21238,6 +21964,8 @@ class DashboardFrame(QWidget):
     MIN_CLIENT_WIDTH = 150
     PAGE_SIZE_OPTIONS = [25, 50, 100]
     DEFAULT_PAGE_SIZE = 50
+    LIST_SUBTITLE = "All your invoices in one place. Double-click an invoice to open it."
+    CHARTS_SUBTITLE = "Your billing at a glance."
 
     def __init__(self, parent, controller):
         super().__init__(parent)
@@ -21255,6 +21983,8 @@ class DashboardFrame(QWidget):
         self._scroll_top_pending = False  # set when the result set changes (search/filter/sort/page): next populate starts at the top
         self._bulk_binned = True          # the invoices being deleted by the running bulk delete go to the Recycle Bin
         self._bulk_result: Dict[str, Any] = {}   # how the last bulk delete ended
+        self._charts_shown = False        # the room under the four figures shows the charts instead of the list of invoices
+        self._charts_stale = True         # what the charts show is older than the data: they are worked out when next shown
         self._build()
         self._debounce_search = Debouncer(self, 200, self._populate)
 
@@ -21268,17 +21998,29 @@ class DashboardFrame(QWidget):
         self._header(outer)
         self._stat_cards(outer)
         self._reminder_bar(outer)
-        self._filter_bar(outer)
-        self._table(outer)
-        self._pagination_bar(outer)
-        self._action_bar(outer)
+        # The list of invoices and the charts share the room under the figures: one of them is shown at a time (the
+        # Charts / Invoices button at the top, or Ctrl+G).
+        self.pages = QStackedWidget()
+        list_page = QWidget()
+        listing = QVBoxLayout(list_page)
+        listing.setContentsMargins(0, 0, 0, 0)
+        listing.setSpacing(0)
+        self._filter_bar(listing)
+        self._table(listing)
+        self._pagination_bar(listing)
+        self._action_bar(listing)
+        self.charts_view = ChartsView()
+        self.pages.addWidget(list_page)
+        self.pages.addWidget(self.charts_view)
+        outer.addWidget(self.pages, 1)
 
     def _header(self, outer: QVBoxLayout):
         row = QHBoxLayout()
         left = QVBoxLayout()
         left.setSpacing(2)
         left.addWidget(make_label("Invoices", "h1"))
-        left.addWidget(make_elided_label("All your invoices in one place. Double-click an invoice to open it.", "muted"))
+        self.subtitle_lbl = make_elided_label(self.LIST_SUBTITLE, "muted")
+        left.addWidget(self.subtitle_lbl)
         row.addLayout(left, 1)
 
         self.refresh_btn = refresh_btn = make_button("🔄  Refresh", "secondary-outline", self._act_refresh,
@@ -21298,7 +22040,10 @@ class DashboardFrame(QWidget):
                                                     "correction, an event that got smaller (Ctrl+Shift+C)", min_height=38)
         row.addWidget(self.recurring_btn)
         row.addSpacing(8)
+        self.charts_btn = make_button("📈  Charts", "secondary-outline", self.toggle_charts, min_height=38)
         row.addWidget(self.credit_notes_btn)
+        row.addSpacing(8)
+        row.addWidget(self.charts_btn)
         row.addSpacing(8)
         row.addWidget(refresh_btn)
         row.addSpacing(8)
@@ -21307,6 +22052,7 @@ class DashboardFrame(QWidget):
         row.addWidget(new_inv_btn)
         refresh_btn.setAccessibleName("Refresh")
         self.export_csv_btn.setAccessibleName("Save as Spreadsheet")
+        self._sync_charts_button()
         outer.addLayout(row)
         outer.addSpacing(18)
 
@@ -21380,13 +22126,76 @@ class DashboardFrame(QWidget):
         self._update_filter_density()
 
     def _update_header_density(self):
-        """In a narrow window the two longest header buttons say less (the picture and a shorter name), so that all five
-        buttons still fit beside the title."""
-        narrow = self.width() < 920
-        if narrow != getattr(self, "_header_narrow", None):
-            self._header_narrow = narrow
+        """In a narrower window the longest header buttons say less, so that all six buttons still fit beside the title: first
+        the Charts button is only its picture, then Refresh is too and Save as Spreadsheet gets a shorter name."""
+        width = self.width()
+        level = 2 if width < 920 else 1 if width < 1000 else 0
+        if level != getattr(self, "_header_level", None):
+            self._header_level = level
+            self._header_narrow = narrow = level == 2
             self.refresh_btn.setText("🔄" if narrow else "🔄  Refresh")
             self.export_csv_btn.setText("📊  Spreadsheet" if narrow else "📊  Save as Spreadsheet")
+            self._sync_charts_button()
+
+    # ------------------------------------------------------------------ #
+    #  The charts (the list of invoices and the charts take turns under the four figures)
+    # ------------------------------------------------------------------ #
+    def _sync_charts_button(self) -> None:
+        """The button that swaps the list of invoices and the charts says what pressing it will show next."""
+        shown = self._charts_shown
+        compact = getattr(self, "_header_level", 0) >= 1
+        picture, word = ("📄", "Invoices") if shown else ("📈", "Charts")
+        self.charts_btn.setText(picture if compact else f"{picture}  {word}")
+        self.charts_btn.setToolTip("Go back to the list of your invoices (Ctrl+G)" if shown else
+                                   "See your billing as pictures: each month, your best customers and what is overdue (Ctrl+G)")
+        self.charts_btn.setAccessibleName("Show the list of invoices" if shown else "Show the charts")
+        self.charts_btn.setAccessibleDescription("Swaps the charts and the list of invoices")
+        set_role(self.charts_btn, "primary-outline" if shown else "secondary-outline")
+
+    def toggle_charts(self) -> None:
+        """The Charts / Invoices button and Ctrl+G."""
+        if self._charts_shown:
+            self.show_list_view()
+        else:
+            self.show_charts_view()
+
+    def show_charts_view(self) -> None:
+        """Shows the charts in the room of the list of invoices."""
+        if self._charts_shown:
+            return
+        self._charts_shown = True
+        self.pages.setCurrentWidget(self.charts_view)
+        self.subtitle_lbl.setText(self.CHARTS_SUBTITLE)
+        self._sync_charts_button()
+        if self._charts_stale:
+            self._refresh_charts()
+
+    def show_list_view(self) -> None:
+        """Shows the list of invoices (what the page is when it opens)."""
+        if not self._charts_shown:
+            return
+        self._charts_shown = False
+        self.pages.setCurrentIndex(0)
+        self.subtitle_lbl.setText(self.LIST_SUBTITLE)
+        self._sync_charts_button()
+
+    def _refresh_charts(self) -> None:
+        """Works the figures out and draws them -- but only while the charts are on screen; otherwise they are just marked as
+        old and are drawn the moment they are asked for. Trouble with the figures never stops the page from showing."""
+        if not self._charts_shown:
+            self._charts_stale = True
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)       # a very large book of invoices takes a moment
+        try:
+            self.charts_view.set_figures(self.db_manager.get_chart_figures())
+        except Exception as exc:
+            logger.error("Could not work out the figures for the charts: %s", exc, exc_info=True)
+            self.charts_view.show_problem("The charts could not be drawn just now. Press Refresh to try again.")
+            self._charts_stale = True
+        else:
+            self._charts_stale = False
+        finally:
+            QApplication.restoreOverrideCursor()
 
     @staticmethod
     def _filter_label(status: str) -> str:
@@ -21980,6 +22789,7 @@ class DashboardFrame(QWidget):
                                         if s["total"] else "None yet")
         self._filter_btns["Overdue"].setText(f"Overdue ({late['count']})" if late["count"] else "Overdue")
         self._update_filter_density()
+        self._refresh_charts()
 
     # ------------------------------------------------------------------ #
     #  Single-invoice actions
@@ -22523,7 +23333,8 @@ class DashboardFrame(QWidget):
     # ------------------------------------------------------------------ #
     def focus_search(self):
         """Ctrl+F: jump into this screen's search box, with any existing text selected so typing
-        immediately replaces it."""
+        immediately replaces it. (The search box belongs to the list: with the charts showing, the list comes back first.)"""
+        self.show_list_view()
         self.search_entry.setFocus()
         self.search_entry.selectAll()
 
@@ -22531,10 +23342,20 @@ class DashboardFrame(QWidget):
         """Ctrl+R: reload the invoice list and stats, exactly like the Refresh button."""
         self._act_refresh()
 
+    def _list_is_showing(self, what: str) -> bool:
+        """For a shortcut that works on the invoice picked in the list: False (after bringing the list back and saying what to
+        do) while the charts are showing, so that nothing is ever done to an invoice that is out of sight."""
+        if not self._charts_shown:
+            return True
+        self.show_list_view()
+        notify(self.controller, f"Click an invoice in the list first, then {what}.", "info")
+        return False
+
     def select_all(self):
         """Ctrl+A: select every invoice on the currently-shown page of the list. Selection lives in the
         table widget itself, so this can only select rows actually on screen -- with pagination, that
         means the current page; switch pages first to select rows elsewhere."""
+        self.show_list_view()
         self.table.selectAll()
 
     def prepare_selected_pdf(self):
@@ -22542,6 +23363,8 @@ class DashboardFrame(QWidget):
         (or re-use) the PDF and open it in the viewer -- the dedicated Print/Save buttons there (and their
         own Ctrl+P/Ctrl+E shortcuts) handle the actual print-or-save step. Mirrors the existing
         single-vs-bulk split already used by the right-click context menu."""
+        if not self._list_is_showing("print it or save it as a PDF"):
+            return
         ids = self._selected_ids()
         if len(ids) >= 2:
             self._act_bulk_print()
@@ -22550,7 +23373,8 @@ class DashboardFrame(QWidget):
 
     def duplicate_selected(self):
         """Ctrl+D: duplicate the single selected invoice."""
-        self._act_duplicate()
+        if self._list_is_showing("make a copy of it"):
+            self._act_duplicate()
 
     # ------------------------------------------------------------------ #
     #  Background workers
@@ -27736,6 +28560,8 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+R", DashboardFrame, self._sc_refresh_dashboard,   "Show the Latest Invoices",    around, display="Ctrl+R")
         sc.register_contextual("Ctrl+A", DashboardFrame, self._sc_select_all_invoices, "Select All Invoices",         around, display="Ctrl+A")
 
+        sc.register_contextual("Ctrl+G", DashboardFrame, self._sc_toggle_charts, "Show the Charts or the Invoices", around,
+                               display="Ctrl+G")
         sc.register_contextual("Ctrl+Shift+R", DashboardFrame, self._sc_open_recurring, "Open the Recurring Invoices Page", around,
                                display="Ctrl+Shift+R")
         sc.register_contextual("Ctrl+Shift+C", DashboardFrame, self._sc_open_credit_notes, "Open the Credit Notes Page", around,
@@ -27957,6 +28783,9 @@ class InvoiceApp(QMainWindow):
     def _sc_refresh_dashboard(self):
         self.frames[DashboardFrame].refresh()
 
+    def _sc_toggle_charts(self):
+        self.frames[DashboardFrame].toggle_charts()
+
     def _sc_select_all_invoices(self):
         self.frames[DashboardFrame].select_all()
 
@@ -28015,6 +28844,8 @@ class InvoiceApp(QMainWindow):
                   "ReportsFrame" if frame_class is PurchasesFrame else "DashboardFrame")
         self.sidebar.set_active(active)
         self._current_frame_class = frame_class
+        if refresh and frame_class is DashboardFrame:
+            frame.show_list_view()                 # the Invoices page opens on its list of invoices; the charts are one click away
         if refresh and hasattr(frame, "on_show"):
             frame.on_show(*args)
         if page_changed and self.isVisible():
