@@ -1,14 +1,15 @@
 ====================================================================================================
 VYAPRIX - CHANGELOG
 ====================================================================================================
-  Latest version : v2.7
-  Latest build   : 2.7.237
-  Released on    : 29 December 2026
+  Latest version : v2.8
+  Latest build   : 2.8.253
+  Released on    : 31 December 2026
 
-  A build number such as 2.7.237 is the version (v2.7) plus a running count of every change made
+  A build number such as 2.8.253 is the version (v2.8) plus a running count of every change made
   since v1.5 (build 1.5.2). Each change adds one; the count never goes back. Newest first.
 
 VERSIONS AT A GLANCE
+  v2.8 31 December 2026 2.8.253  16 changes   Welcome, drafts, search everything
   v2.7 29 December 2026 2.7.237  91 changes   Credit notes, TDS, purchases, receipts, charts
   v2.6 7 December 2026  2.6.146  12 changes   Multi Manager: your own lists
   v2.5 5 December 2026  2.5.134  52 changes   Reminders, statements, quotations, recurring, reports
@@ -18,6 +19,26 @@ VERSIONS AT A GLANCE
   v2.1 9 November 2026  2.1.21   14 changes   Quantity, unit, rate, GST, HSN / SAC
   v2.0 6 November 2026  2.0.7     7 changes   The whole app rebuilt
   v1.5 22 October 2026  1.5.2                 Starting point of this record (Tkinter build)
+----------------------------------------------------------------------------------------------------
+v2.8 | 31 December 2026 | newest build 2.8.253 | 16 changes
+First-start welcome, invoice drafts, search everything and easier-to-read boxes
+31 December 2026 - builds 2.8.238 to 2.8.253: screen improvements, first part
+  2.8.253  Help: two new topics, about searching everything and finishing an invoice later.
+  2.8.252  Items page: the search also finds by description and HSN / SAC code.
+  2.8.251  Clients page: the search also finds by contact details and GSTIN.
+  2.8.250  A magnifying glass beside New Invoice opens the same search (wide menu only).
+  2.8.249  Ctrl+K searches invoices, quotations, clients and items together, from any page.
+  2.8.248  A returned draft has Start a blank invoice; New Invoice pressed again asks first.
+  2.8.247  The draft is also saved every few seconds, so a crash or power cut loses very little.
+  2.8.246  A new invoice left unfinished is kept as a draft and comes back at New Invoice.
+  2.8.245  The welcome can be skipped, and is not shown once anything has been entered or saved.
+  2.8.244  First start: a two-step welcome asks for your business, logo, UPI and bank details.
+  2.8.243  Narrow windows: shorter free-of-charge switch and credit note reason, so forms fit.
+  2.8.242  Statement window: a long client name ends in ... and shows in full when pointed at.
+  2.8.241  Invoices page: the rows-per-page box is wider, so 50 is no longer cut off.
+  2.8.240  Repeating invoices: "Until I stop it" replaces a longer choice that was cut off.
+  2.8.239  GST choice now reads "One rate for all", so small windows no longer cut it off.
+  2.8.238  Coloured summary boxes: the writing is now easy to read in every colour theme.
 ----------------------------------------------------------------------------------------------------
 v2.7 | 29 December 2026 | newest build 2.7.237 | 91 changes
 Credit notes, TDS, instalments, purchases, accountant pack, receipts, import, charts
@@ -297,7 +318,7 @@ Rebuilt for a sharper, faster app
 FOR THE DEVELOPER   (not needed by users; delete this part before publishing the file online)
 ====================================================================================================
 Recording the next build
-  - Next build: 2.7.238. A new version (v2.8) would start at 2.8.238: the last part only counts up.
+  - Next build: 2.8.254. The last part only counts up.
   - Change APP_VERSION, APP_BUILD_VERSION and APP_RELEASE_DATE in section 1 of Vyaprix.py, add one
     short line per change here (newest first, about 90 characters, plain words), update the top
     lines and the table. Keep this file compact.
@@ -306,58 +327,54 @@ Recording the next build
     https://github.com/EllowDigital/vyaprix/blob/main/Vyaprix_Changelog.txt. It shows whatever is at
     that address, so publish this file there (main branch) without this developer part. An empty
     CHANGELOG_URL hides the link.
-  - v1.5 / build 1.5.2 was the Tkinter build of 22 October 2026. For v2.0 to v2.3 only one date per
-    version is known: the day its newest build was handed over.
 
-Version 2.7 is complete
-  - Five stages: A (2.7.147 to 2.7.162, 13 December 2026): number series, credit notes, cancel
-    invoice, Recycle Bin. B (2.7.163 to 2.7.183, 16 December): UPI QR, TDS, payment plans, event
-    details. C (2.7.184 to 2.7.199, 19 December): purchases, GST to pay, GSTR-1 style tables,
-    Accountant Pack. D (2.7.200 to 2.7.225, 26 December): client defaults, extra details, A5 and 80
-    mm receipts, Bill of Supply, Excel / CSV import. E (2.7.226 to 2.7.237, this file): charts, the
-    What's New link and an EXE packaging fix.
-  - Not built, on purpose: Hindi or other language screens and documents.
+Version 2.8 plan
+  - First part (2.8.238 to 2.8.253, this file): done. Next part: optional sections of the long
+    invoice form closed until needed, with the total and Save always in view; a More menu for the
+    less used buttons on the Invoices page; click a chart bar to open those invoices, and choose 3,
+    6 or 12 months; a Text size setting (Normal or Large); a Today panel (payments due, overdue,
+    recurring invoices coming up).
+  - Taken off the plan: Hindi or another language.
 
-Inside build 2.7.237 (stage E)
-  - One file, nothing removed, and the data file is unchanged (format 6): builds 2.7.225 and 2.7.237
+Inside build 2.8.253
+  - One file, nothing removed, and the data file is unchanged (format 6): builds 2.7.237 and 2.8.253
     read the same data, and nothing is upgraded.
-  - What's New: only an http or https address with a host is handed to the browser
-    (QDesktopServices.openUrl); Vyaprix itself opens no network connection. If no browser answers,
-    the address is copied and shown.
-  - Charts: DatabaseManager.get_chart_figures reads everything in one snapshot; build_chart_figures
-    works out the figures; the pictures are painted by Qt (no chart package). Billed = invoice
-    totals less the credit notes dated in the month, without cancelled or complimentary invoices
-    (the Reports page's Total billed). Top customers: five, the same 12 months, the saved client's
-    spelling. Overdue by age: each late instalment of a payment plan has its own age; the totals
-    match the Invoices page. Ctrl+G swaps list and charts.
-  - Found and fixed in stage E testing: a customer name could take its spelling from a credit note;
-    a short amount just under the next unit was written oddly; the top row was crowded; the tallest
-    bar touched the top; bar colours were weak in dark looks; a negative month's number ran into the
-    month names.
-  - Found while packaging: reportlab loads some barcode parts while running, so PyInstaller left
-    them out and a built program printed invoices without the UPI QR code. A small never-called
-    function now names them.
+  - Summary boxes: _tile_fill darkens a box colour until white writing reads at 4.5 to 1 or better;
+    boxes with dark writing are left as they were.
+  - Welcome (SetupGuide): only when setup_done (new in config.json) is off, no business name, GSTIN,
+    UPI or bank details are typed and nothing is saved anywhere, the Recycle Bin included. Finish or
+    Skip turns setup_done on. Messages about a damaged file come first.
+  - Drafts: new invoices only. Written to unfinished-invoice-<Windows account>.json in the data
+    folder every 3 seconds and on leaving the page or closing; removed once the invoice is saved. A
+    draft that cannot be read is renamed to .unreadable, not deleted.
+  - Search: at most 8 of each kind. get_all_clients now also looks at contact and GSTIN,
+    get_all_catalog_items at description and HSN, so the Clients and Items pages find more too. A
+    cancelled invoice opens in the list, not in the form.
+  - Found and fixed while testing: the welcome's example texts were first set as real text, which
+    would have saved them; the invoice form was wider than a narrow window; the credit note reason
+    hint was cut at 880 px; a full number typed in the search could leave another result
+    highlighted.
 
 Packages (tested at exactly these versions; pin them, ideally with hashes)
-  - Python 3.15.3 (final) and 3.15.0b4; the program uses PEP 810 lazy imports, so Python 3.14 and
-    older cannot read it. PySide6-Essentials, PySide6-Addons and shiboken6 6.12.0, PySide6-Pdf
-    6.12.0.140, reportlab 5.1.0, pypdf 7.1.1, python-barcode 0.16.1, pillow 13.0.0,
-    charset-normalizer 3.5.2. Build the program you hand out with a final 3.15 release, not a beta.
-  - New: PySide6 6.12 moved the PDF preview into PySide6-Pdf. The earlier package list here left it
-    out; without it the built-in preview and print window are silently replaced by the computer's
-    PDF program. requirements.txt is fine as it is (PySide6 brings it in).
+  - Python 3.15.3 (final); the program uses PEP 810 lazy imports, so Python 3.14 and older cannot
+    read it. PySide6-Essentials, PySide6-Addons and shiboken6 6.12.0, PySide6-Pdf 6.12.0.140,
+    reportlab 5.1.0, pypdf 7.1.1, python-barcode 0.16.1, pillow 13.0.0, charset-normalizer 3.5.2.
+    Build the program you hand out with a final 3.15 release, not a beta.
+  - PySide6 6.12 moved the PDF preview into PySide6-Pdf; without it the built-in preview and print
+    window are silently replaced by the computer's PDF program. requirements.txt is fine as it is
+    (PySide6 brings it in).
   - Known vulnerabilities (PyPI's data for these versions, read 29 December 2026): pypdf 7.1.1
     GHSA-vxwm-8m4v-3m2w (CVE-2026-150312), a crafted PDF can make it use much memory; fixed in
     7.2.0. Vyaprix only joins PDFs it made, so this is hard to reach, but upgrade to 7.4.2 (the join
-    gave the same pages and text with 7.1.1, 7.2.0 and 7.4.2). pillow 13.0.0 GHSA-rr9w-vmjp-9cg9
-    (CVE-2026-137940, ImageMath, no fix yet): Vyaprix does not use ImageMath. None listed for the
-    others. Newer releases exist, not tried: PySide6 6.12.1, reportlab 5.2.0, charset-normalizer
-    3.5.3. Run pip-audit before every release.
+    gave the same pages and text with 7.1.1, 7.2.0 and 7.4.2 for build 2.7.237). pillow 13.0.0
+    GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940, ImageMath, no fix then): Vyaprix does not use ImageMath.
+    None listed for the others. Run pip-audit before every release.
 
 Data location - decide before the Microsoft Store
   - All data is in one shared folder, C:\Users\Public\EllowDigital\Vyaprix (PUBLIC variable):
-    Vyaprix.db, config.json (+ .bak) and the folders invoices, quotations, statements, reports,
-    logs, backups, damaged, assets and fonts.
+    Vyaprix.db, config.json (+ .bak), the folders invoices, quotations, statements, reports, logs,
+    backups, damaged, assets and fonts, and now an unfinished invoice (client details and items)
+    while one exists.
   - Privacy: every Windows account on the computer can read the Public folder (check with icacls)
     and it stays after an uninstall (test it). Nothing is encrypted; Store policy 10.5.4 asks for
     modern cryptography for stored personal information, and BitLocker does not separate accounts.
@@ -369,7 +386,7 @@ Data location - decide before the Microsoft Store
 
 Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run on Windows)
   - Nothing here says Vyaprix is, or will be, certified or accepted by the Store.
-  - Package version has four parts and the Store reserves the last: use 2.7.237.0. Name and
+  - Package version has four parts and the Store reserves the last: use 2.8.253.0. Name and
     Publisher must match Partner Center.
   - Making the EXE: build on Windows with Python 3.15.3 or a newer 3.15, in a fresh environment: pip
     install PySide6==6.12.0 reportlab==5.1.0 pypdf==7.4.2 python-barcode==0.16.1 pillow==13.0.0
@@ -378,10 +395,10 @@ Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run
     --windowed --name Vyaprix --icon assets\app_logo.ico --add-data fonts:fonts --add-data
     assets:assets Vyaprix.py. The program is then dist\Vyaprix\Vyaprix.exe (keep the whole folder
     together).
-  - PyInstaller has supported 3.15 since 6.21.0. Tried here on Linux only (6.22.3): the built
-    program started, and 16 checks run inside a build passed (save, PDF with QR and barcode,
-    preview, charts, join, spreadsheet export and import, statement, backup). Nuitka 4.4 also lists
-    3.15 support; it was not tried.
+  - PyInstaller has supported 3.15 since 6.21.0. Tried here on Linux only (6.22.3): a program built
+    from this file started, and 20 checks run inside it passed (save, PDF with QR and barcode,
+    preview, charts, join, spreadsheet export and import, statement, search, welcome, draft,
+    backup). Nuitka 4.4 also lists 3.15 support; it was not tried.
   - The packaged program needs the runFullTrust capability in MSIX (not checked against Microsoft's
     pages: check when the manifest is written). The install folder is read-only; Vyaprix writes to
     the data folder and one small file (session.running) in %LOCALAPPDATA%\EllowDigital\Vyaprix. One
@@ -391,31 +408,32 @@ Microsoft Store and MSIX (Microsoft's pages read on 5 December 2026; nothing run
     a person types for invoices if they agree. Run the Windows App Certification Kit on the package
     (Windows 10 or 11); it was not run here.
 
-What was tested for build 2.7.237 (final file; Linux, offscreen, Python 3.15.3)
-  - Stage E: screens 223 of 223 (What's New link in all eight looks, the charts page, widths 1280 to
-    880, empty data), figures 57 of 57 (against hand-worked sums), keys 12 of 12.
-  - The built-in preview and printing with Qt's real PDF engine, not a stand-in: 46 of 46 (A4, A5,
-    receipt, Bill of Supply, three pages, statement; zoom, pages, save; printed to a file).
-  - Earlier stages, run again on this file: reading import files 103 of 103, the Import window 96 of
+What was tested for build 2.8.253 (final file; Linux, offscreen, Python 3.15.3)
+  - New in 2.8: the welcome 28 of 28 (finishing it, skipping it, an existing user), drafts 28 of 28,
+    search 62 of 62, the Help search button 2 of 2, box colours 8 of 8 looks (lowest 4.52 to 1), and
+    the invoice, quotation, recurring and credit note forms fit an 880 px window.
+  - Earlier work, run again on this file: reading import files 103 of 103, the Import window 96 of
     96, the warning for letters a PDF cannot print 37 of 37 and on every screen that saves text 43
-    of 43, stage D screens 143 of 143, a whole-program quick check 5 of 5, start-up 29 of 29, data
-    187 of 187 (a 2.7.199 file upgrades with every figure unchanged).
-  - Documents: 27 A4 test documents (32 pages) print picture for picture as with build 2.7.225; 37
+    of 43, stage D screens 143 of 143, stage E screens 223 of 223, figures 57 of 57 and keys 12 of
+    12, preview and printing with Qt's real PDF engine 46 of 46, a whole-program quick check 5 of 5,
+    start-up 29 of 29, data 187 of 187 (a 2.7.199 file upgrades with every figure unchanged).
+  - Documents: 27 A4 test documents (32 pages) print picture for picture as with build 2.7.237; 37
     more (A5, receipts, Bills of Supply, extra details) were made without an error. Joining 6 files
-    kept every page and word with pypdf 7.1.1, 7.2.0 and 7.4.2. A scanner program read the UPI QR
-    code of an invoice made by the packaged build.
-  - A 130-round run through every page and window, charts and About included: widgets, threads and
-    Python objects exactly flat; memory grew about 3.1 MB over rounds 10 to 130.
-  - Clipping sweep of 67 pages, forms and windows with long names at 1280, 1080, 960 and 880 px: 2,
-    8, 33 and 34 findings, no screen raised an error. The only additions since build 2.7.225 are the
-    compact side menu's inner box, listed on the new charts page as on every page at 960 and 880 px.
+    kept every page and word with pypdf 7.1.1.
+  - A 130-round run through every page and window, the search and welcome windows and drafts
+    included: widgets, threads and Python objects exactly flat; memory grew about 3.1 MB over rounds
+    10 to 130.
+  - Clipping sweep of 67 pages, forms and windows with long names at 1280, 1080, 960 and 880 px: 26
+    findings at each, no screen raised an error. None hides anything: 25 are the measure of the New
+    Invoice button beside the new magnifying glass (its words fit) or, at 960 and 880 px, of the
+    closed side menu's inner box, and one is the long client name that now ends in ... on purpose.
   - pyflakes: two unused imports (QFormLayout, QTabWidget), both there before.
-  - Not tested (needs Windows or real devices): Windows itself and the Windows EXE; a real web
-    browser opening the What's New page (a stand-in was used); a real printer and the Windows print
-    window; Microsoft Excel; the GST portal; a phone scanning the QR codes; Public-folder
-    permissions; 125 to 200 percent scaling; Narrator; antivirus; a power cut during a save; real
-    data files of formats 1 to 4; MSIX, install and uninstall, the Certification Kit, a Store
-    submission. The longest run lasted minutes, not days.
+  - Not tested (needs Windows or real devices): Windows itself and the Windows EXE; a real printer
+    and the Windows print window; a real web browser opening the What's New page; Microsoft Excel;
+    the GST portal; a phone scanning the QR codes; Public-folder permissions; 125 to 200 percent
+    scaling; Narrator; antivirus; a power cut during a save; real data files of formats 1 to 4;
+    MSIX, install and uninstall, the Certification Kit, a Store submission. The longest run lasted
+    minutes, not days.
 
 Known limits and next steps
   1. Decide the data location and encryption questions before any Store submission: the biggest open
@@ -426,40 +444,39 @@ Known limits and next steps
   4. Two Windows accounts open at once share the data: saves are all or nothing and wait up to ten
      seconds; an open page shows what it read when it opened. Sign the program for copies given out
      outside the Store.
-  5. Everything new in v2.7 was driven by test scripts on a simulated screen; nobody has used it by
-     hand on real Windows, with a screen reader or at a high display scale. Do that before handing
-     the build out.
-  6. Credit notes, cancelling, TDS and GST follow the usual practice; ask your accountant whether it
+  5. Everything new in v2.7 and v2.8 was driven by test scripts on a simulated screen; nobody has
+     used it by hand on real Windows, with a screen reader or at a high display scale. Try the
+     welcome, the draft and Ctrl+K there before handing the build out.
+  6. Drafts are kept for a new invoice only (not edits, quotations, recurring invoices or credit
+     notes), one per Windows account.
+  7. Search everything lists at most 8 of each kind (type more to narrow it down). The narrow menu
+     strip has no search button; Ctrl+K still works. On Linux a text box keeps Ctrl+K for itself.
+  8. Credit notes, cancelling, TDS and GST follow the usual practice; ask your accountant whether it
      suits your filing, and how to book TDS received, before relying on the reports.
-  7. By design a unit rename changes items, not invoices, quotations or payments already made;
+  9. By design a unit rename changes items, not invoices, quotations or payments already made;
      removing a list entry never changes what uses it.
-  8. The exact-amount QR code was read back by a decoder, not a phone, and the one on an 80 mm
-     receipt is smaller. Scan a printed invoice and receipt with your customers' UPI apps. The
-     amount is that due on the day the PDF was made.
-  9. A customer statement ages an invoice with a payment plan by its last due date; the Invoices
-     page, the charts, reminders and the Overdue list go instalment by instalment.
-  10. The GSTR-1 style tables were never loaded into the GST portal or its offline tool: treat the
+  10. The exact-amount QR code was read back by a decoder, not a phone, and the one on an 80 mm
+      receipt is smaller. Scan a printed invoice and receipt with your customers' UPI apps. The
+      amount is that due on the day the PDF was made.
+  11. A customer statement ages an invoice with a payment plan by its last due date; the Invoices
+      page, the charts, reminders and the Overdue list go instalment by instalment.
+  12. The GSTR-1 style tables were never loaded into the GST portal or its offline tool: treat the
       pack as a working file for your accountant, and check B2CL_LIMIT and the rate rules against
       the rules in force.
-  11. Purchases are plain bills and credit notes: no reverse charge, imports, blocked-credit rules
+  13. Purchases are plain bills and credit notes: no reverse charge, imports, blocked-credit rules
       beyond the credit switch, GSTR-2B matching or credit carried from an earlier period.
-  12. Neither the pack nor any import file ever came from Microsoft Excel. If Excel reports a
+  14. Neither the pack nor any import file ever came from Microsoft Excel. If Excel reports a
       problem with the pack, look at write_xlsx; if a real Excel file will not import, at
       read_import_file.
-  13. Contrast: white writing on the four older coloured boxes reads 2.07 to 2.93 to 1 in the worst
-      of the eight looks (WCAG AA asks 4.5). Darker box colours or dark writing would fix it.
-  14. Languages are not built: the program warns instead of printing Hindi and other scripts
+  15. Hindi and other scripts cannot be printed properly: the program warns instead of printing them
       wrongly.
-  15. A Bill of Supply only prints (no composition return). The usual terms of a client are the
+  16. A Bill of Supply only prints (no composition return). The usual terms of a client are the
       payment terms only. Extra details are limited to six and are not in spreadsheet exports.
-  16. Import: first sheet only, 5,000 rows, 40 columns; .xls is not read; formulas never calculated
+  17. Import: first sheet only, 5,000 rows, 40 columns; .xls is not read; formulas never calculated
       read as blank; a name already listed is skipped, not updated.
-  17. An A5 invoice with a payment box, notes and terms may need two pages; quotations and credit
+  18. An A5 invoice with a payment box, notes and terms may need two pages; quotations and credit
       notes print on A4 or A5 only, statements and reports on A4. Printing was tested to a file, not
       to a real printer.
-  18. In windows of 1080 px or less a few older boxes cut their text (GST Applied, 'Never, until I
-      stop it', the Statement window's client box with a very long name, the Invoices page's '50'
-      box).
   19. Charts: with about 20,000 invoices in the 12 months they take about 1.3 to 1.8 s (here) with a
       wait pointer; the customer chart's period is fixed at 12 months; the middle age colour looks
       brownish in the light looks.
@@ -467,11 +484,12 @@ Known limits and next steps
       pass over invoices, payments, statements and the GST report before handing out.
   21. Upgrade pypdf to 7.4.2 (see Packages) and check the printed documents again afterwards.
 
-Build 2.7.225 (stage D, 26 December 2026), as handed over
-  - Builds 2.7.200 to 2.7.225; one file, no new package; data format 6 (older data upgrades after a
-    safety copy): usual terms, GST and discount per client, extra details, A5 and 80 mm receipts,
-    Bill of Supply, Excel / CSV import, a warning for letters a PDF cannot print. Tested then:
-    import reading 103, Import window 96, print warning 37 and 43, screens 143, start-up 29, data
-    187, 27 A4 documents compared with build 2.7.199, a 130-round run (memory +3.2 MB).
+Build 2.7.237 (29 December 2026), as handed over
+  - Builds 2.7.147 to 2.7.237 (five stages): number series, credit notes, cancel invoice, Recycle
+    Bin, UPI QR, TDS, payment plans, event details, purchases, GST to pay, Accountant Pack, client
+    defaults, extra details, A5 and 80 mm receipts, Bill of Supply, Excel / CSV import, charts, the
+    What's New link and an EXE packaging fix. Tested then: screens 223, figures 57, keys 12, preview
+    and print 46, data 187, 27 A4 documents picture for picture as before, a 130-round run (memory
+    +3.1 MB).
 
 End of file.
