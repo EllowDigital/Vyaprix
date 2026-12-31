@@ -71,7 +71,8 @@ from PySide6.QtWidgets import (
     QColorDialog, QComboBox, QCompleter, QDateEdit, QDialog, QFileDialog, QFormLayout, QFrame, QGraphicsOpacityEffect,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTabWidget,
+    QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QStyle,
+    QStyleOptionComboBox, QStylePainter, QTabWidget,
     QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
@@ -143,9 +144,9 @@ else:
 # with this program, not in this file: when a new build is handed over, change the version, the build number and the
 # release date below and add the build to that file. CHANGELOG_URL says where that file is published on the web.
 APP_NAME: str          = "Vyaprix"
-APP_VERSION: str       = "v2.7"
-APP_BUILD_VERSION: str = "2.7.237"
-APP_RELEASE_DATE: str  = "29 December 2026"
+APP_VERSION: str       = "v2.8"
+APP_BUILD_VERSION: str = "2.8.253"
+APP_RELEASE_DATE: str  = "31 December 2026"
 APP_TAGLINE: str       = "Business Made Smarter."
 #: Where that changelog file is published on the web. The About window has a "What's New" link that hands this address to
 #: the person's own web browser -- Vyaprix itself makes no network connection. An empty text ("") hides the link.
@@ -628,7 +629,7 @@ RECURRING_REPEAT_CHOICES: List[Tuple[str, int, str]] = [
 RECURRING_DEFAULT_REPEAT: int = 2                       # "Every month"
 #: When a schedule stops: never, after a number of invoices, or after a last date
 RECURRING_END_NEVER, RECURRING_END_COUNT, RECURRING_END_DATE = "never", "count", "date"
-RECURRING_END_CHOICES: List[Tuple[str, str]] = [(RECURRING_END_NEVER, "Never, until I stop it"),
+RECURRING_END_CHOICES: List[Tuple[str, str]] = [(RECURRING_END_NEVER, "Until I stop it"),
                                                 (RECURRING_END_COUNT, "After a number of invoices"),
                                                 (RECURRING_END_DATE, "After a last date")]
 RECURRING_TONES: Dict[str, str] = {RECURRING_ACTIVE: "success", RECURRING_PAUSED: "warning", RECURRING_FINISHED: "secondary"}
@@ -688,6 +689,7 @@ def get_default_config() -> Dict[str, Any]:
         "animations": True,                 # smooth movement: the sliding menu, fading pages, pop-up messages
         "show_splash": True,                # the opening animation (off = the window simply appears)
         "sidebar_collapsed": False,         # the menu was last left as the narrow strip
+        "setup_done": False,                # the first-time setup guide has been finished or skipped
     }
 
 
@@ -3119,11 +3121,13 @@ class DatabaseManager:
     #  Clients
     # ------------------------------------------------------------------ #
     def get_all_clients(self, search: str = "") -> List[Dict]:
+        """Clients by name; `search` looks in the name, the contact details and the GSTIN."""
         with closing(self._conn()) as c:
             if search:
                 rows = c.execute(
-                    "SELECT * FROM clients WHERE name LIKE ? ESCAPE '\\' ORDER BY name",
-                    (like_pattern(search),),
+                    "SELECT * FROM clients WHERE name LIKE ? ESCAPE '\\' OR contact LIKE ? ESCAPE '\\' "
+                    "OR gstin LIKE ? ESCAPE '\\' ORDER BY name",
+                    (like_pattern(search),) * 3,
                 ).fetchall()
             else:
                 rows = c.execute("SELECT * FROM clients ORDER BY name").fetchall()
@@ -3195,11 +3199,13 @@ class DatabaseManager:
     #  Catalog
     # ------------------------------------------------------------------ #
     def get_all_catalog_items(self, search: str = "") -> List[Dict]:
+        """Items by title; `search` looks in the title, the description and the HSN/SAC code."""
         with closing(self._conn()) as c:
             if search:
                 rows = c.execute(
-                    "SELECT * FROM catalog WHERE title LIKE ? ESCAPE '\\' ORDER BY title",
-                    (like_pattern(search),),
+                    "SELECT * FROM catalog WHERE title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' "
+                    "OR hsn LIKE ? ESCAPE '\\' ORDER BY title",
+                    (like_pattern(search),) * 3,
                 ).fetchall()
             else:
                 rows = c.execute("SELECT * FROM catalog ORDER BY title").fetchall()
@@ -3799,6 +3805,14 @@ class DatabaseManager:
     # ------------------------------------------------------------------ #
     #  Customer statements
     # ------------------------------------------------------------------ #
+    def is_empty(self) -> bool:
+        """Nothing has been saved yet: no invoices, quotations, clients, items, purchases, credit notes or recurring invoices
+        (not even in the Recycle Bin)."""
+        tables = ("invoices", "quotations", "clients", "catalog", "purchases", "credit_notes", "recurring_invoices",
+                  "recycle_bin")
+        with closing(self._conn()) as c:
+            return not any(c.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in tables)
+
     def get_statement_clients(self) -> List[str]:
         """The clients a statement can be made for: every name that has at least one invoice that is not free, each client once
         however its name was typed (capitals and extra spaces make no difference), in alphabetical order. A client who is
@@ -10559,6 +10573,17 @@ def _readable(color: str, on: str, minimum: float = 3.2) -> str:
     return c
 
 
+def _tile_fill(fill: str, on: str) -> str:
+    """The colour of a solid figure box: `fill`, made darker step by step until white writing on it is easy to read (4.5 to 1,
+    the usual accessibility level). A pale fill that carries dark writing is left as it is."""
+    colour = fill
+    for _ in range(30):
+        if _lum(on) < 0.5 or _contrast(colour, on) >= 4.5:
+            break
+        colour = _mix(colour, "#000000", 0.05)
+    return colour
+
+
 def resolve_palette(theme: Dict[str, Any]) -> Dict[str, str]:
     """Theme dict -> flat dict of every token the QSS / QPalette need."""
     p: Dict[str, str] = {k: v for k, v in theme.items() if isinstance(v, str)}
@@ -10583,6 +10608,8 @@ def resolve_palette(theme: Dict[str, Any]) -> Dict[str, str]:
     # An amber box reads best with dark writing (white on it is about 2 to 1). Only the GST To Pay box on Reports is amber.
     if _contrast(p["warning"], "#1F2937") > _contrast(p["warning"], "#FFFFFF"):
         p["warning_tile_on"] = "#1F2937"
+    for tone in TONES:
+        p[f"{tone}_tile"] = _tile_fill(p[tone], p[f"{tone}_tile_on"])
     p["muted_text"] = _readable(p["muted"], p["surface"], 3.0)
     p["nav_sel_fg"] = p["fg"] if dark else p["primary_text"]       # the chosen page in Settings: plain text on a dark theme
     p["hero_bg"] = p["primary"]
@@ -10898,7 +10925,7 @@ def _label_tone_rules() -> str:
         out.append(f'QLabel[role="badge"][tone="{tone}"] {{ background: @{tone}@; color: @{tone}_on@; }}')
         out.append(f'QLabel[role="badge-soft"][tone="{tone}"] {{ background: @{tone}_soft@; color: @{tone}_text@; font-weight: 700; '
                    f'border-radius: 9px; padding: 3px 10px; font-size: 11px; }}')
-        out.append(f'QFrame[role="stat-solid"][tone="{tone}"] {{ background: @{tone}@; }}')
+        out.append(f'QFrame[role="stat-solid"][tone="{tone}"] {{ background: @{tone}_tile@; }}')
         out.append(f'QLabel[role="stat-solid-title"][tone="{tone}"], QLabel[role="stat-solid-value"][tone="{tone}"], '
                    f'QLabel[role="stat-solid-note"][tone="{tone}"] {{ color: @{tone}_tile_on@; }}')
     out.append('QLabel[tone="muted"] { color: @muted_text@; }')
@@ -11227,6 +11254,11 @@ def _ic_quotes(p: QPainter, color: QColor) -> None:
     p.drawPath(tick)
 
 
+def _ic_search(p: QPainter, color: QColor) -> None:
+    p.drawEllipse(QPointF(10.4, 10.4), 6.4, 6.4)
+    p.drawLine(QPointF(15.1, 15.1), QPointF(20.2, 20.2))
+
+
 def _ic_clients(p: QPainter, color: QColor) -> None:
     p.drawEllipse(QPointF(9, 8.2), 3.2, 3.2)
     body = QPainterPath()
@@ -11337,7 +11369,7 @@ _ICON_SHAPES: Dict[str, Callable[[QPainter, QColor], None]] = {
     "plus": _ic_plus, "invoices": _ic_invoices, "quotes": _ic_quotes, "clients": _ic_clients, "items": _ic_items, "settings": _ic_settings,
     "help": _ic_help, "info": _ic_info, "chevrons-left": _ic_chevrons_left, "chevrons-right": _ic_chevrons_right,
     "check": _ic_check, "alert": _ic_alert, "cross": _ic_cross, "book": _ic_book, "reports": _ic_reports,
-    "manager": _ic_manager,
+    "manager": _ic_manager, "search": _ic_search,
 }
 
 
@@ -12008,6 +12040,10 @@ class Debouncer(QObject):
     def cancel(self):
         self._timer.stop()
 
+    def pending(self) -> bool:
+        """True while a call is waiting for its delay to run out."""
+        return self._timer.isActive()
+
 
 class PlaceholderEntry(QLineEdit):
     """Single-line hint-text field, replacing the Tkinter build's
@@ -12406,6 +12442,33 @@ class ElidedLabel(QLabel):
         if shown != QLabel.text(self):
             QLabel.setText(self, shown)
         QLabel.setToolTip(self, self._tip or (self._full if shown != self._full else ""))
+
+
+class ElidedComboBox(QComboBox):
+    """A drop-down whose chosen entry ends in "…" when there is no room for it; resting the mouse on it shows the whole entry."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._tip = ""
+        self.currentTextChanged.connect(self._update_tip)
+
+    def setToolTip(self, tip: str) -> None:
+        self._tip = str(tip)
+        self._update_tip()
+
+    def _update_tip(self, *_args) -> None:
+        text = self.currentText()
+        QComboBox.setToolTip(self, "\n".join(part for part in (text, self._tip) if part))
+
+    def paintEvent(self, event) -> None:
+        painter = QStylePainter(self)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+        room = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option,
+                                           QStyle.SubControl.SC_ComboBoxEditField, self).width()
+        option.currentText = self.fontMetrics().elidedText(option.currentText, Qt.TextElideMode.ElideRight, room - 4)
+        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
 
 
 def make_elided_label(text: str = "", role: Optional[str] = None, tone: Optional[str] = None) -> ElidedLabel:
@@ -15313,7 +15376,9 @@ class StatementDialog(_EditDialog):
                                         "they still owe.", "muted", wrap=True))
         self._root.addSpacing(14)
 
-        self.client_box = QComboBox()
+        self.client_box = ElidedComboBox()
+        self.client_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.client_box.setMinimumContentsLength(24)
         self.client_box.addItems(self.clients)
         self.client_box.setToolTip("Every customer you have made an invoice for")
         guard_wheel(self.client_box)
@@ -16062,9 +16127,17 @@ class HelpDialog(QDialog):
          "Save a backup copy now and then, on a USB drive or in a folder that is copied to the cloud. If something ever "
          "goes wrong you can bring everything back from it in Settings.",
          "Save a backup now", "backup"),
+        ("Find anything from anywhere",
+         "Press Ctrl+K, or the magnifying glass beside New Invoice, and type a name, a number or a word. Invoices, "
+         "quotations, clients and items are listed together; choose one with the arrow keys and press Enter.",
+         "Search everything", "search"),
+        ("Finish an invoice later",
+         "If you leave a new invoice before saving it, Vyaprix keeps it as a draft, even when you close the program, and "
+         "brings it back the next time you press New Invoice. Press Start a blank invoice to throw the draft away.",
+         "", ""),
         ("Get around faster",
-         "Press Ctrl+\\ to hide or show the menu, Ctrl+N to start something new and Ctrl+F to search. There are many "
-         "more.",
+         "Press Ctrl+\\ to hide or show the menu, Ctrl+N to start something new, Ctrl+F to search the page you are on "
+         "and Ctrl+K to search everything. There are many more.",
          "See all shortcuts", "shortcuts"),
     ]
 
@@ -16147,6 +16220,7 @@ class HelpDialog(QDialog):
             "clients": lambda: app.show_frame_by_name("ClientsFrame"),
             "credit_notes": lambda: app.show_frame_by_name("CreditNotesFrame"),
             "purchases": lambda: app.show_frame_by_name("PurchasesFrame"),
+            "search": app.open_search,
         }
         handler = actions.get(action)
         if handler is not None:
@@ -17655,6 +17729,7 @@ class SettingsFrame(QWidget):
             "currency_symbol": self._currency_symbol(),
             "animations": self.animations_check.isChecked(),
             "show_splash": self.splash_check.isChecked(),
+            "setup_done": bool(self._cfg.get("setup_done")),
         }
 
     def _snapshot(self) -> str:
@@ -17913,6 +17988,188 @@ def _column_letter(index: int) -> str:
         index, rest = divmod(index - 1, 26)
         letters = chr(65 + rest) + letters
     return letters
+
+
+def setup_guide_wanted(config: Mapping[str, Any], db_manager: "DatabaseManager") -> bool:
+    """True only for a brand-new installation: the guide has not been finished or skipped, no business or payment details
+    have been typed, and nothing has been saved yet. Somebody who already uses Vyaprix never sees it."""
+    if config.get("setup_done"):
+        return False
+    company = config.get("company_details", {})
+    pay = config.get("payment_details", {})
+    if str(company.get("name", "")).strip() not in ("", APP_NAME) or str(company.get("gstin", "")).strip():
+        return False
+    if any(str(pay.get(key, "")).strip() for key in ("upi_id", "bank_name", "account_number")):
+        return False
+    try:
+        return db_manager.is_empty()
+    except sqlite3.Error:
+        logger.warning("Could not check whether this is a new installation", exc_info=True)
+        return False
+
+
+class SetupGuide(_EditDialog):
+    """The first-time setup guide, shown once on a brand-new installation: two short steps (the business, then how it gets
+    paid). It saves into the same settings as the Settings screen. Skip keeps the standard settings; every detail can be
+    typed or changed later in Settings."""
+
+    STEPS = ("Step 1 of 2 — Your business", "Step 2 of 2 — How customers pay you")
+
+    def __init__(self, parent):
+        super().__init__(parent, "Welcome to Vyaprix", "👋  Welcome! Let's set up your invoices", width=520)
+        self._root.addWidget(make_label("These details are printed on your invoices. You can change them any time in "
+                                        "Settings.", "muted", wrap=True))
+        self._root.addSpacing(10)
+        self.step_label = make_label("", "h3")
+        self._root.addWidget(self.step_label)
+        self._root.addSpacing(8)
+        self.stack = QStackedWidget()
+        self._root.addWidget(self.stack, 1)
+        self._checks: List[List[_Field]] = [[], []]
+
+        # ---- the business
+        self.business = PlaceholderEntry(placeholder="e.g. Sharma Events")
+        self.gstin = PlaceholderEntry(placeholder="22ABCDE1234F1Z5")
+        self.phone = PlaceholderEntry(placeholder="+91 98765 43210")
+        self.address = PlaceholderEntry(placeholder="Street / building / area")
+        self.city = PlaceholderEntry(placeholder="e.g. Lucknow")
+        self.state = PlaceholderEntry(placeholder="e.g. Uttar Pradesh")
+        state_names = QCompleter([name for _code, name in INDIAN_STATES], self.state)
+        state_names.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        state_names.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.state.setCompleter(state_names)
+        self.logo_row = _AssetRow("logo", "Logo", "logo.png", "Printed at the top of your invoices.")
+        current = str(load_config().get("asset_paths", {}).get("logo", ""))
+        self.logo_row.set_path(current if current and (DATA_DIR / current).exists() else "")
+        self._logo_before = self.logo_row.rel_path
+        grid = self._step_page()
+        self._place(grid, 0, 0, 2, "Business name", self.business,
+                    check=lambda: "" if self.business.text().strip() else "Type your business name, or press Skip for now.")
+        self._place(grid, 1, 0, 1, "GSTIN", self.gstin, optional=True,
+                    check=lambda: SettingsFrame._check_gstin(self.gstin.text()))
+        self._place(grid, 1, 1, 1, "Phone number", self.phone, optional=True,
+                    check=lambda: SettingsFrame._check_phone(self.phone.text()))
+        self._place(grid, 2, 0, 2, "Address", self.address, optional=True)
+        self._place(grid, 3, 0, 1, "City", self.city, optional=True)
+        self._place(grid, 3, 1, 1, "State", self.state, optional=True,
+                    hint="Decides CGST + SGST or IGST (without a GSTIN).")
+        grid.addWidget(self.logo_row, 4, 0, 1, 2)
+        grid.setRowStretch(5, 1)
+
+        # ---- getting paid
+        self.upi = PlaceholderEntry(placeholder="yourname@bank")
+        self.bank = PlaceholderEntry(placeholder="e.g. State Bank of India")
+        self.holder = PlaceholderEntry(placeholder="e.g. Priya Sharma")
+        self.account = PlaceholderEntry(placeholder="e.g. 000123456789")
+        self.ifsc = PlaceholderEntry(placeholder="e.g. SBIN0001234")
+        grid = self._step_page()
+        self._place(grid, 0, 0, 2, "UPI ID", self.upi, optional=True,
+                    hint="Invoices get a QR code for it that customers can scan.",
+                    check=lambda: "" if not self.upi.text().strip() or is_valid_upi_id(self.upi.text())
+                    else "A UPI ID looks like name@bank, for example asha@okicici.")
+        self._place(grid, 1, 0, 1, "Bank name", self.bank, optional=True)
+        self._place(grid, 1, 1, 1, "Account holder name", self.holder, optional=True)
+        self._place(grid, 2, 0, 1, "Account number", self.account, optional=True)
+        self._place(grid, 2, 1, 1, "IFSC code", self.ifsc, optional=True)
+        grid.setRowStretch(3, 1)
+
+        self._root.addSpacing(6)
+        self._root.addWidget(hline())
+        self._root.addSpacing(10)
+        row = QHBoxLayout()
+        self.skip_btn = make_button("Skip for now", "secondary-outline", self.reject,
+                                    tooltip="Start using Vyaprix now; add the details later in Settings")
+        self.back_btn = make_button("‹ Back", "secondary-outline", lambda: self._show_step(0))
+        self.next_btn = make_button("Next ›", "success", self._next)
+        self.next_btn.setDefault(True)
+        for btn in (self.skip_btn, self.back_btn):
+            btn.setAutoDefault(False)
+        row.addWidget(self.skip_btn)
+        row.addStretch()
+        row.addWidget(self.back_btn)
+        row.addSpacing(8)
+        row.addWidget(self.next_btn)
+        self._root.addLayout(row)
+        self._show_step(0)
+        _fit_to_screen(self, 560, 680, 520, 420)
+
+    def _step_page(self) -> QGridLayout:
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        grid = QGridLayout(body)
+        grid.setContentsMargins(0, 0, 4, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        area.setWidget(body)
+        self.stack.addWidget(area)
+        return grid
+
+    def _place(self, grid: QGridLayout, row: int, column: int, span: int, caption: str, entry: QWidget, hint: str = "",
+               optional: bool = False, check: Optional[Callable[[], str]] = None) -> None:
+        field = _Field(caption, entry, hint, optional)
+        grid.addWidget(field, row, column, 1, span, Qt.AlignmentFlag.AlignTop)
+        if check is not None:
+            field.validator = check
+            self._checks[self.stack.count() - 1].append(field)
+            entry.textEdited.connect(lambda _t, f=field: f.validate() if f.has_error else None)
+
+    def _show_step(self, step: int) -> None:
+        self.stack.setCurrentIndex(step)
+        self.step_label.setText(self.STEPS[step])
+        self.back_btn.setVisible(step > 0)
+        self.next_btn.setText("Next ›" if step == 0 else "✔ Finish")
+        (self.business if step == 0 else self.upi).setFocus()
+
+    def _step_is_right(self, step: int) -> bool:
+        wrong = [field for field in self._checks[step] if not field.validate()]
+        if wrong:
+            wrong[0].widget.setFocus()
+        return not wrong
+
+    def _next(self) -> None:
+        step = self.stack.currentIndex()
+        if not self._step_is_right(step):
+            return
+        if step == 0:
+            self._show_step(1)
+        else:
+            self._finish()
+
+    def _finish(self) -> None:
+        config = load_config()
+        company = config.setdefault("company_details", {})
+        company["name"] = self.business.text().strip()
+        if self.gstin.text().strip():
+            company["gstin"] = self.gstin.text().strip().upper()
+        for section, values in (("user_details", (("phone", self.phone), ("address", self.address), ("city", self.city),
+                                                  ("state", self.state))),
+                                ("payment_details", (("upi_id", self.upi), ("bank_name", self.bank),
+                                                     ("account_holder_name", self.holder),
+                                                     ("account_number", self.account), ("ifsc_code", self.ifsc)))):
+            target = config.setdefault(section, {})
+            for key, entry in values:
+                if entry.text().strip():
+                    target[key] = entry.text().strip()
+        if self.logo_row.rel_path != self._logo_before:
+            config.setdefault("asset_paths", {})["logo"] = self.logo_row.rel_path
+        config["setup_done"] = True
+        try:
+            save_config(config)
+        except OSError as exc:
+            logger.error("Could not save the setup details", exc_info=True)
+            Messagebox.show_error("Could not save", friendly_os_error(exc), parent=self)
+            return
+        self.logo_row.commit()
+        self.accept()
+
+    def reject(self) -> None:
+        self.logo_row.undo_copy()                    # a logo chosen and then skipped is not kept
+        super().reject()
 
 
 class ImportDialog(_EditDialog):
@@ -21483,6 +21740,212 @@ class InvoicePickerDialog(QDialog):
 
 
 # =============================================================================
+#  SEARCH EVERYTHING (Ctrl+K)
+# =============================================================================
+class SearchDialog(QDialog):
+    """Ctrl+K, and the magnifying glass in the menu: one box that finds invoices, quotations, clients and items. The arrow
+    keys move through what was found and Enter opens the highlighted one. `chosen` is then (kind, record), where kind is
+    "invoice", "quotation", "client" or "item" (None when the box was simply closed)."""
+    PER_KIND = 8
+
+    def __init__(self, parent, db_manager: "DatabaseManager"):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.chosen: Optional[Tuple[str, Dict[str, Any]]] = None
+        self._found: Dict[int, Tuple[str, Dict[str, Any]]] = {}       # table row -> (kind, record); headings are not in it
+        self.setWindowTitle("Search")
+        self.setModal(True)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(0)
+        root.addWidget(make_label("Search everything", "h2"))
+        root.addSpacing(2)
+        root.addWidget(make_label("Invoices, quotations, clients and items: type a name, a number or a word.", "muted",
+                                  wrap=True))
+        root.addSpacing(10)
+        self.search_entry = QLineEdit()
+        self.search_entry.setClearButtonEnabled(True)
+        self.search_entry.setPlaceholderText("Search…")
+        self.search_entry.setAccessibleName("Search invoices, quotations, clients and items")
+        self.search_entry.installEventFilter(self)                       # the arrow keys move through the list below
+        self._debounce = Debouncer(self, 150, self._fill)
+        self.search_entry.textChanged.connect(lambda _text: self._debounce())
+        root.addWidget(self.search_entry)
+        root.addSpacing(8)
+        self.table = KeyTable(0, 3)
+        self.table.setAccessibleName("What was found")
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)                # typing stays in the box
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(32)
+        header = self.table.horizontalHeader()
+        header.setVisible(False)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(0, 190)
+        self.table.setColumnWidth(2, 130)
+        self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.itemDoubleClicked.connect(self._on_double_click)
+        self.empty_state = EmptyState(self.table)
+        root.addWidget(self.table, 1)
+        root.addSpacing(6)
+        root.addWidget(make_label("↑ ↓ choose  •  Enter opens  •  Esc closes", "small"))
+        root.addSpacing(8)
+        root.addWidget(hline())
+        root.addSpacing(10)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.open_btn = make_button("Open  ➜", "primary", self._accept, tooltip="Open what is highlighted (Enter)")
+        self.open_btn.setDefault(True)
+        close_btn = make_button("✕ Close", "secondary-outline", self.reject)
+        close_btn.setAutoDefault(False)
+        buttons.addWidget(self.open_btn)
+        buttons.addSpacing(8)
+        buttons.addWidget(close_btn)
+        root.addLayout(buttons)
+        _fit_to_screen(self, 720, 560, 560, 420)
+        self._fill()
+        self.search_entry.setFocus()
+
+    # ---- what is found ------------------------------------------------------------------------------------------ #
+    @staticmethod
+    def _line(*parts: Any) -> str:
+        return "  ·  ".join(str(part) for part in parts if part)
+
+    def _invoice_cells(self, inv: Dict[str, Any]) -> Tuple[str, str, str]:
+        gone, free = bool(inv.get("is_cancelled")), bool(inv.get("is_complimentary"))
+        status = str(inv.get("status") or "Due")
+        total = DatabaseManager.totals_for(inv)["grand_total"] if gone else inv.get("grand_total")   # (as the list does)
+        return (str(inv["invoice_number"]),
+                self._line(inv.get("bill_to"), parse_date(inv.get("invoice_date"), DB_DATE_FORMAT, DISPLAY_DATE_FORMAT),
+                           STATUS_DISPLAY_LABELS.get(status, status).title()),
+                "No Charge" if free else fmt_money(total))
+
+    def _quotation_cells(self, quote: Dict[str, Any]) -> Tuple[str, str, str]:
+        day = quote.get("quotation_date")
+        return (str(quote["quotation_number"]),
+                self._line(quote.get("bill_to"), parse_date(day, DB_DATE_FORMAT, DISPLAY_DATE_FORMAT) if day else "",
+                           quote.get("shown_status")),
+                fmt_money(quote.get("grand_total")))
+
+    def _client_cells(self, client: Dict[str, Any]) -> Tuple[str, str, str]:
+        contact = ", ".join(part.strip() for part in str(client.get("contact") or "").splitlines() if part.strip())
+        return str(client["name"]), self._line(contact, client.get("gstin")), ""
+
+    def _item_cells(self, item: Dict[str, Any]) -> Tuple[str, str, str]:
+        return str(item["title"]), " ".join(str(item.get("description") or "").split()), fmt_money(item.get("amount"))
+
+    def _groups(self, text: str) -> List[Tuple[str, str, int, List[Tuple[Dict[str, Any], Tuple[str, str, str]]]]]:
+        """[(heading, kind, how many match, [(record, (name, details, amount)), ...]), ...] without the empty kinds; with
+        nothing typed, the latest invoices."""
+        count = self.PER_KIND
+        rows, total = self.db_manager.get_invoices_page(search_query=text, sort_col="date", sort_desc=True, page_size=count)
+        invoices = [(record, self._invoice_cells(record)) for record in map(dict, rows)]
+        if not text:
+            return [("Latest invoices", "invoice", len(invoices), invoices)] if invoices else []
+        groups = [("Invoices", "invoice", total, invoices)]
+        for heading, kind, found, cells in (
+                ("Quotations", "quotation", self.db_manager.get_quotations(text), self._quotation_cells),
+                ("Clients", "client", self.db_manager.get_all_clients(text), self._client_cells),
+                ("Items", "item", self.db_manager.get_all_catalog_items(text), self._item_cells)):
+            groups.append((heading, kind, len(found), [(record, cells(record)) for record in found[:count]]))
+        return [group for group in groups if group[3]]
+
+    def _fill(self) -> None:
+        self._debounce.cancel()
+        text = self.search_entry.text().strip()
+        groups = self._groups(text)
+        table = self.table
+        table.ensurePolished()                                            # the style sheet's font, to make it bold
+        heading_font = QFont(table.font())
+        heading_font.setBold(True)
+        shade = QBrush(QColor(theme_color("alt")))
+        table.setUpdatesEnabled(False)
+        table.blockSignals(True)
+        table.clearSelection()
+        table.clearSpans()
+        self._found.clear()
+        table.setRowCount(sum(1 + len(rows) for _heading, _kind, _total, rows in groups))
+        at = 0
+        exact: Optional[int] = None                  # a name or number typed in full is highlighted, wherever it is listed
+        for heading, kind, total, rows in groups:
+            title = QTableWidgetItem(heading if total <= len(rows) else
+                                     f"{heading}  ({len(rows)} of {total}: type more to narrow it down)")
+            title.setFlags(Qt.ItemFlag.ItemIsEnabled)                     # a heading cannot be picked
+            title.setFont(heading_font)
+            title.setBackground(shade)
+            table.setItem(at, 0, title)
+            table.setSpan(at, 0, 1, 3)
+            at += 1
+            for record, cells in rows:
+                for column, value in enumerate(cells):
+                    cell = QTableWidgetItem(value)
+                    side = Qt.AlignmentFlag.AlignRight if column == 2 else Qt.AlignmentFlag.AlignLeft
+                    cell.setTextAlignment(side | Qt.AlignmentFlag.AlignVCenter)
+                    if column < 2:
+                        cell.setToolTip(value)
+                    table.setItem(at, column, cell)
+                self._found[at] = (kind, record)
+                if exact is None and cells[0].casefold() == text.casefold():
+                    exact = at
+                at += 1
+        table.blockSignals(False)
+        table.setUpdatesEnabled(True)
+        table.scrollToTop()
+        if self._found:
+            self._highlight(min(self._found) if exact is None else exact)
+        self._on_select()
+        self.empty_state.show_message("" if groups else
+                                      f"Nothing matches “{text}”.\nTry part of a name, a number or a word." if text else
+                                      "Type a name, a number or a word to find an invoice, quotation, client or item.")
+
+    # ---- moving through the list -------------------------------------------------------------------------------- #
+    def _current(self) -> Optional[int]:
+        return next((i.row() for i in self.table.selectedIndexes() if i.row() in self._found), None)
+
+    def _highlight(self, row: int) -> None:
+        self.table.select_only_row(row)
+        self.table.scrollToItem(self.table.item(row, 0))
+
+    def _move(self, step: int) -> None:
+        rows = sorted(self._found)
+        if not rows:
+            return
+        current = self._current()
+        at = ((0 if step > 0 else len(rows) - 1) if current is None
+              else max(0, min(len(rows) - 1, rows.index(current) + step)))
+        self._highlight(rows[at])
+        if at == 0:
+            self.table.scrollToTop()                                      # so the heading above the first one shows
+
+    def eventFilter(self, obj, event):
+        if obj is self.search_entry and event.type() == QEvent.Type.KeyPress:
+            step = {Qt.Key.Key_Down: 1, Qt.Key.Key_Up: -1, Qt.Key.Key_PageDown: 8, Qt.Key.Key_PageUp: -8}.get(event.key())
+            if step:
+                self._move(step)
+                return True
+        return super().eventFilter(obj, event)
+
+    def _on_select(self) -> None:
+        self.open_btn.setEnabled(self._current() is not None)
+
+    def _on_double_click(self, item: QTableWidgetItem) -> None:
+        if item.row() in self._found:
+            self._accept()
+
+    def _accept(self) -> None:
+        if self._debounce.pending():                      # Enter straight after typing: search for what is there now
+            self._fill()
+        row = self._current()
+        if row is not None:
+            self.chosen = self._found[row]
+            self.accept()
+
+
+# =============================================================================
 #  DASHBOARD CHARTS: THE PICTURES
 #  Drawn with Qt alone (no chart package) in the live theme colours, so a change of colours shows at once. The figures come
 #  from DatabaseManager.get_chart_figures; the Invoices page shows them (see DashboardFrame._toggle_charts).
@@ -22266,7 +22729,8 @@ class DashboardFrame(QWidget):
         # Flexible: 96-260 px, so the bar still fits when the window is at its minimum width.
         self.search_entry.setMinimumWidth(96)
         self.search_entry.setMaximumWidth(260)
-        self.search_entry.setToolTip("Find an invoice by its number, the client's name or a note (Ctrl+F)")
+        self.search_entry.setToolTip("Find an invoice by its number, the client's name or a note (Ctrl+F).\n"
+                                     "Ctrl+K searches quotations, clients and items too.")
         self.search_entry.setPlaceholderText("Search…")
         self.search_entry.setAccessibleName("Search invoices")
         # Ctrl+A means "Select All invoices" on this screen (see select_all() below), but inside the
@@ -22429,7 +22893,7 @@ class DashboardFrame(QWidget):
         self.page_size_combo.addItems([str(n) for n in self.PAGE_SIZE_OPTIONS])
         self.page_size_combo.setCurrentText(str(self._page_size))
         guard_wheel(self.page_size_combo)
-        self.page_size_combo.setFixedWidth(76)
+        self.page_size_combo.setFixedWidth(86)
         self.page_size_combo.currentIndexChanged.connect(lambda _i: self._on_page_size_change())
         row.addWidget(self.page_size_combo)
         row.addSpacing(16)
@@ -24151,6 +24615,76 @@ class _SummaryRow(QWidget):
             self.label.setText(label)
 
 
+def draft_path() -> Path:
+    """Where this person's unfinished new invoice is kept: in the data folder, one per Windows account."""
+    user = os.environ.get("USERNAME") or os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+    safe = "".join(ch if ch.isalnum() else "-" for ch in user)[:40] or "user"
+    return DATA_DIR / f"unfinished-invoice-{safe}.json"
+
+
+def set_draft_aside() -> None:
+    """An unfinished invoice that cannot be shown is renamed, never silently thrown away."""
+    path = draft_path()
+    try:
+        os.replace(path, path.with_suffix(".unreadable"))
+    except OSError as exc:
+        logger.warning("Could not set the unfinished invoice aside: %s", exc)
+
+
+def read_draft() -> Optional[Dict[str, Any]]:
+    """The unfinished invoice kept earlier, or None."""
+    try:
+        data = json.loads(draft_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.warning("The unfinished invoice could not be read: %s", exc)
+        set_draft_aside()
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("state"), dict):
+        set_draft_aside()
+        return None
+    return data
+
+
+def write_draft(data: Dict[str, Any]) -> bool:
+    try:
+        with atomic_write(draft_path(), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        return True
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Could not keep the unfinished invoice: %s", exc)
+        return False
+
+
+def delete_draft() -> None:
+    try:
+        draft_path().unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not remove the unfinished invoice: %s", exc)
+
+
+def draft_worth_keeping(state: Mapping[str, Any]) -> bool:
+    """Something has been typed that it would be a pity to lose (not only a switch or a date)."""
+    if any(str(state.get(key) or "").strip() for key in ("bill_to", "client_contact", "client_gstin", "po_number", "notes",
+                                                          "customer_notes")):
+        return True
+    if any(item.get("title") or item.get("description") or item.get("amount") for item in state.get("items") or []):
+        return True
+    return any(pay.get("amount") or pay.get("tds") for pay in state.get("payments") or [])
+
+
+def draft_to_document(state: Mapping[str, Any]) -> Dict[str, Any]:
+    """The kept state of the form, under the names a saved invoice uses (what InvoiceFormFrame._fill_from reads)."""
+    document = dict(state)
+    document.update(
+        is_complimentary=state.get("no_charge"), show_qr_code=state.get("show_qr", True), is_gst_invoice=state.get("gst", True),
+        reverse_charge=state.get("reverse"), global_discount_value=state.get("g_disc"),
+        global_discount_type=state.get("g_disc_type"), place_of_supply=state.get("place"), round_off=state.get("round_off"),
+        custom_fields=custom_fields_json(state.get("extras")), items=json.dumps(state.get("items") or []))
+    return document
+
+
 class InvoiceFormFrame(QWidget):
     """Create / edit an invoice: billing info, items, tax & discount, and a
     payment history ledger that supports multiple partial payments.
@@ -24183,6 +24717,11 @@ class InvoiceFormFrame(QWidget):
         self._catalog_cache: List[Dict] = []
         self._client_cache:  List[Dict] = []
         self._initial_snapshot: Optional[str] = None
+        self._draft_done = False                            # saved (or cleared on purpose): no draft is kept any more
+        self._draft_written: Optional[str] = None           # the state the draft file holds
+        self._draft_timer = QTimer(self)                    # keeps the unfinished invoice while it is typed
+        self._draft_timer.setInterval(3000)
+        self._draft_timer.timeout.connect(self._keep_draft_quietly)
         self._catalog_exact: Dict[str, Dict] = {}     # catalog items by title (exact spelling / ignoring case)
         self._catalog_fold:  Dict[str, Dict] = {}
         self._place_auto = False         # the place of supply was filled in from the customer's GSTIN, not typed
@@ -24211,9 +24750,10 @@ class InvoiceFormFrame(QWidget):
         header = QHBoxLayout()
         header.setContentsMargins(24, 16, 24, 6)
         header.setSpacing(20)
-        self.top_back_btn = make_button("←  Back to Invoices  (Esc)", "secondary-outline", self._go_back,
-                                        tooltip="Return to the invoice list (Esc). Unsaved changes will ask first.",
-                                        min_height=36)
+        self.top_back_btn = make_button(
+            "←  Back to Invoices  (Esc)", "secondary-outline", self._go_back, min_height=36,
+            tooltip="Return to the invoice list (Esc). " + ("An unfinished new invoice is kept as a draft; changes to a "
+                    "saved one ask first." if type(self) is InvoiceFormFrame else "Unsaved changes will ask first."))
         header.addWidget(self.top_back_btn)
         self.title_lbl = make_label("New Invoice", "h1")
         header.addWidget(self.title_lbl)
@@ -24221,6 +24761,23 @@ class InvoiceFormFrame(QWidget):
         header.addWidget(self.status_badge)
         header.addStretch()
         outer.addLayout(header)
+
+        self._draft_bar = QWidget()                          # shown when an unfinished invoice has been brought back
+        holder = QHBoxLayout(self._draft_bar)
+        holder.setContentsMargins(24, 0, 24, 6)
+        card = QFrame()
+        set_role(card, "stat", "info")
+        bar = QHBoxLayout(card)
+        bar.setContentsMargins(14, 8, 10, 8)
+        self._draft_label = make_elided_label("")
+        bar.addWidget(self._draft_label, 1)
+        self._draft_blank_btn = make_button("Start a blank invoice", "secondary-outline", self._start_blank,
+                                            tooltip="Clear the unfinished invoice and begin again")
+        _no_default_button(self._draft_blank_btn)
+        bar.addWidget(self._draft_blank_btn)
+        holder.addWidget(card)
+        self._draft_bar.setVisible(False)
+        outer.addWidget(self._draft_bar)
 
         # The page scrolls as a whole (Tk: ScrolledFrame). Up/Down/PageUp/PageDown scroll it natively whenever focus
         # is in a single-line field; combo boxes, text boxes and the suggestion list keep those keys for themselves.
@@ -24433,7 +24990,8 @@ class InvoiceFormFrame(QWidget):
         lay.addWidget(self._watermark_row)
 
         lay.addSpacing(4)
-        self.no_charge_toggle = ToggleSwitch("Free of charge (complimentary) - nothing to pay")
+        self.no_charge_toggle = ToggleSwitch("Free of charge (complimentary)")
+        self.no_charge_toggle.setToolTip("Nothing to pay: a free or complimentary invoice")
         self.no_charge_toggle.clicked.connect(self._toggle_no_charge)
         self.no_charge_toggle.toggled.connect(self._update_number_hint)
         lay.addWidget(self.no_charge_toggle)
@@ -24477,7 +25035,7 @@ class InvoiceFormFrame(QWidget):
         lay.addWidget(self.gst_toggle)
 
         self.tax_mode_combo = QComboBox()
-        self.tax_mode_combo.addItem("One rate for the whole invoice", TAX_MODE_OVERALL)
+        self.tax_mode_combo.addItem("One rate for all", TAX_MODE_OVERALL)
         self.tax_mode_combo.addItem("A rate for each item", TAX_MODE_PER_ITEM)
         self.tax_mode_combo.setToolTip("Overall: one GST rate on everything.  Per item: every item line gets its own GST % "
                                        "and the totals show tax per rate.")
@@ -25556,6 +26114,9 @@ class InvoiceFormFrame(QWidget):
         return self._snapshot() != self._initial_snapshot
 
     def confirm_navigate_away(self) -> bool:
+        if self._draft_mode() and self._keep_draft():
+            notify(self.controller, "📝 Your unfinished invoice is kept as a draft.")
+            return True
         if not self.has_unsaved_changes():
             return True
         return Messagebox.yesno(
@@ -25563,6 +26124,121 @@ class InvoiceFormFrame(QWidget):
             f"This {self.NOUN} has unsaved changes. Leave without saving?",
             parent=self.controller,
         )
+
+    # ------------------------------------------------------------------ #
+    #  Drafts: a new invoice is kept while it is being written
+    # ------------------------------------------------------------------ #
+    def _draft_mode(self) -> bool:
+        """A new invoice (not an edit, a quotation, a recurring invoice or a credit note) that has not been saved."""
+        return type(self) is InvoiceFormFrame and self.editing_id is None and not self._draft_done
+
+    def _keep_draft(self) -> bool:
+        """Writes the unfinished invoice, or removes the draft when there is nothing worth keeping. True when it is kept."""
+        if not self._draft_mode() or self._loading or self._initial_snapshot is None:
+            return False
+        snapshot = self._snapshot()
+        try:
+            state = json.loads(snapshot)
+        except ValueError:
+            return False
+        if snapshot == self._initial_snapshot or not draft_worth_keeping(state):
+            delete_draft()
+            self._draft_written = None
+            return False
+        if snapshot != self._draft_written:
+            data = {"saved_at": datetime.datetime.now().isoformat(timespec="seconds"), "build": APP_BUILD_VERSION,
+                    "state": state, "number_suggested": self._number_suggested, "series": self._series_id(),
+                    "touched": sorted(self._touched), "filled": self._filled, "event_date_set": self._event_date_set}
+            if not write_draft(data):
+                return False
+            self._draft_written = snapshot
+        return True
+
+    def _keep_draft_quietly(self) -> None:
+        """Every few seconds while the new invoice is on screen, so that a crash or a power cut loses very little."""
+        if self.controller._current_frame_class is not InvoiceFormFrame or not self._draft_mode():
+            self._draft_timer.stop()
+            return
+        try:
+            self._keep_draft()
+        except Exception:
+            logger.warning("Could not keep the unfinished invoice", exc_info=True)
+
+    def _blank_new(self) -> None:
+        self._loading = True
+        try:
+            self._reset()
+            self._prepare_new()
+        finally:
+            self._loading = False
+        self._apply_field_states()
+        self._recalc_totals()
+
+    def _offer_draft(self) -> None:
+        """A new invoice picks up the unfinished one kept earlier; a bar on top says so."""
+        self._draft_bar.setVisible(False)
+        self._draft_timer.stop()
+        if not self._draft_mode():
+            return
+        draft = read_draft()
+        if draft is not None:
+            try:
+                self._restore_draft(draft)
+            except Exception:
+                logger.error("The unfinished invoice could not be shown", exc_info=True)
+                set_draft_aside()
+                self._blank_new()
+                Messagebox.show_warning("Draft Not Shown", "Your unfinished invoice could not be opened. It was set aside in "
+                                        "your data folder, and this is a blank invoice.", parent=self.controller)
+        self._draft_timer.start()
+
+    def _restore_draft(self, draft: Mapping[str, Any]) -> None:
+        state = draft["state"]
+        self._loading = True
+        try:
+            self._reset()
+            self._refresh_series()
+            self._fill_from(draft_to_document(state))
+            for pay in state.get("payments") or []:
+                self._add_payment_row(safe_float(pay.get("amount")), pay.get("payment_date"), pay.get("mode") or "Cash",
+                                      pay.get("note") or "", reference=pay.get("reference") or "", tds=safe_float(pay.get("tds")))
+            self.tds_toggle.setChecked(bool(state.get("tds_on")))
+            self._apply_tds_columns()
+            if draft.get("series") is not None:
+                self.series_combo.setCurrentIndex(max(0, self.series_combo.findData(draft["series"])))
+            self._touched = set(draft.get("touched") or [])
+            self._filled = {key: tuple(value) for key, value in (draft.get("filled") or {}).items()}
+            self._event_date_set = bool(draft.get("event_date_set"))
+            self._number_suggested = bool(draft.get("number_suggested"))
+            self._suggested_text = self.invoice_number_entry.text()
+        finally:
+            self._loading = False
+        self._suggest_number()                               # a number that was only suggested moves on past ones used since
+        self._apply_field_states()
+        self._recalc_totals()
+        try:
+            when = datetime.datetime.fromisoformat(str(draft.get("saved_at"))).strftime("%d %b %Y, %H:%M")
+        except ValueError:
+            when = "earlier"
+        self._draft_label.setText(f"📝  This is your unfinished invoice, kept on {when}.")
+        self._draft_bar.setVisible(True)
+        self._draft_written = self._snapshot()
+
+    def _start_blank(self) -> None:
+        if not Messagebox.yesno("Start a Blank Invoice?", "The unfinished invoice will be cleared.", parent=self.controller):
+            return
+        delete_draft()
+        self._draft_done = True                              # nothing of what is on screen is kept
+        self.on_show()
+
+    def confirm_start_again(self) -> bool:
+        """New Invoice asked for while a new invoice is on screen: clear it only if the person says so."""
+        if self.has_unsaved_changes() and not Messagebox.yesno(
+                "Start Again?", "Clear this unfinished invoice and start a blank one?", parent=self.controller):
+            return False
+        delete_draft()
+        self._draft_done = True
+        return True
 
     # ------------------------------------------------------------------ #
     #  Totals calculation (live, mirrors DatabaseManager.calculate_totals)
@@ -25732,6 +26408,7 @@ class InvoiceFormFrame(QWidget):
     def on_show(self, *args):
         invoice_id: Optional[str] = args[0] if args else None
         self._initial_snapshot = None          # nothing to compare against (and no "unsaved changes") while loading
+        self._draft_done, self._draft_written = False, None
         self._loading = True
         try:
             self._refresh_suggestions()
@@ -25744,7 +26421,8 @@ class InvoiceFormFrame(QWidget):
             self._loading = False
         self._apply_field_states()
         self._recalc_totals()
-        self._initial_snapshot = self._snapshot()
+        self._initial_snapshot = self._snapshot()      # (of a blank invoice: what a brought-back draft is compared with)
+        self._offer_draft()
         self.scroll.verticalScrollBar().setValue(0)
         QTimer.singleShot(0, self._focus_first_field)
 
@@ -26144,6 +26822,9 @@ class InvoiceFormFrame(QWidget):
                                                       safe_float(item.get("rate", item["amount"])),
                                                       item.get("unit", ""), item.get("hsn", ""), item.get("tax_rate"))
 
+        if type(self) is InvoiceFormFrame and not is_update:
+            delete_draft()
+            self._draft_done = True
         self._initial_snapshot = self._snapshot()
         printed = {"terms": ("terms",), "notes": ("customer_notes",), "none": ()}.get(data["print_extras"], ("customer_notes", "terms"))
         note = print_warning(inv_num, bill_to, your_name, data["client_contact"], data["your_contact"], data["payment_terms"],
@@ -26259,7 +26940,6 @@ class QuotationFormFrame(InvoiceFormFrame):
         self.bill_kind_combo.setToolTip("The kind of bill the invoice made from this quotation will be. A Bill of Supply "
                                         "(for exempt supplies or a composition dealer) charges no GST.")
         self.gst_toggle.setText("GST applies to this quotation")
-        self.tax_mode_combo.setItemText(0, "One rate for the whole quotation")
         self._print_hint.setText("Choose what is printed on the quotation, under the totals. A box you leave empty prints nothing.")
         self._print_caption.setText("Print on the quotation")
         self.print_extras_combo.setToolTip("Print the note, the terms, both, or neither on this quotation. "
@@ -26774,7 +27454,6 @@ class CreditNoteFormFrame(InvoiceFormFrame):
                                     "you chose in Settings > Invoice Design.")
         self._bill_row.setVisible(False)                 # it is the kind of bill its invoice was
         self.gst_toggle.setText("GST applies to this credit note")
-        self.tax_mode_combo.setItemText(0, "One rate for the whole credit note")
         self._print_hint.setText("Choose what is printed on the credit note, under the totals. A box you leave empty prints nothing.")
         self._print_caption.setText("Print on the credit note")
         self.print_extras_combo.setToolTip("Print the note, the terms, both, or neither on this credit note. "
@@ -26794,10 +27473,10 @@ class CreditNoteFormFrame(InvoiceFormFrame):
         self.reason_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.reason_combo.addItems(list(CREDIT_REASONS))
         self.reason_combo.setCurrentIndex(-1)
-        self.reason_combo.lineEdit().setPlaceholderText("Say why (optional)")
+        self.reason_combo.lineEdit().setPlaceholderText("Optional")
         self.reason_combo.lineEdit().setMaxLength(120)
         self.reason_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.reason_combo.setMinimumContentsLength(12)
+        self.reason_combo.setMinimumContentsLength(8)
         self.reason_combo.setAccessibleName("Reason for the credit note")
         self.reason_combo.setToolTip("Printed on the credit note. Pick one of the usual reasons or type your own.")
         guard_wheel(self.reason_combo)
@@ -27450,6 +28129,7 @@ class NavButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._short = False
         self._tight = False
+        self._icon_only = False
         self.setFixedHeight(self.HEIGHT)
         self.setAccessibleName(label)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -27527,8 +28207,13 @@ class NavButton(QPushButton):
             self.setFixedHeight(self._height_now())
             self.updateGeometry()
 
+    def set_icon_only(self) -> None:
+        """A square button with the picture alone (its name still shows as the tooltip and is read aloud)."""
+        self._icon_only = True
+        self.setFixedWidth(self.CELL)
+
     def sizeHint(self) -> QSize:
-        return QSize(SIDEBAR_WIDTH - 2 * self.SIDE, self._height_now())
+        return QSize(self.CELL if self._icon_only else SIDEBAR_WIDTH - 2 * self.SIDE, self._height_now())
 
     def minimumSizeHint(self) -> QSize:
         return QSize(self.CELL, self._height_now())
@@ -27572,7 +28257,7 @@ class NavButton(QPushButton):
         draw_icon(p, self._icon, QRectF((self.CELL - icon_size) / 2.0, (h - icon_size) / 2.0, icon_size, icon_size),
                   icon_c, 1.7 + 0.2 * lit)
         alpha = self.label_alpha()
-        if alpha > 0.01 and self.text():
+        if alpha > 0.01 and self.text() and not self._icon_only:
             font = QFont(self.font())
             font.setPixelSize(14)
             font.setWeight(QFont.Weight.DemiBold if (lit > 0.5 or self._kind == "action") else QFont.Weight.Medium)
@@ -27901,9 +28586,16 @@ class Sidebar(QFrame):
         root.addLayout(divider)
 
         quick = self._layout((2, 12), (0, 6))
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(6)
         self.new_invoice_btn = self._add_button(
-            quick, "plus", "New Invoice", "Start a new invoice (Ctrl+N)",
+            quick_row, "plus", "New Invoice", "Start a new invoice (Ctrl+N)",
             lambda: self.controller.show_frame_by_name("InvoiceFormFrame"), kind="action")
+        self.search_btn = self._add_button(quick_row, "search", "Search Everything",
+                                           "Find an invoice, quotation, client or item (Ctrl+K)",
+                                           lambda: self.controller.open_search())
+        self.search_btn.set_icon_only()
+        quick.addLayout(quick_row)
         root.addLayout(quick)
 
         nav = self._layout((0, 0))
@@ -27976,6 +28668,7 @@ class Sidebar(QFrame):
         elif target != self._cur_w:
             self._apply_width(target)
         self._update_toggle()
+        self.search_btn.setVisible(not self.compact)      # no room beside New Invoice in the narrow strip (Ctrl+K still works)
         self._refresh_tooltips()
 
     def _slide_finished(self) -> None:
@@ -28388,7 +29081,7 @@ class InvoiceApp(QMainWindow):
         except Exception:                       # the figures running up is a nicety; the program is open either way
             logger.debug("Could not play the opening movement", exc_info=True)
         QTimer.singleShot(0, self._tell_recurring_news)
-        QTimer.singleShot(0, self._tell_start_notices)
+        QTimer.singleShot(0, self._greet)
         QTimer.singleShot(8000, self._start_daily_backup)        # (a little after the window is up: start-up stays quick)
         self._warn_if_fallback_font()
 
@@ -28411,6 +29104,26 @@ class InvoiceApp(QMainWindow):
                            "Vyaprix and open it again: it will check your data and offer to restore the latest good backup."})
         except Exception:
             logger.warning("Could not make today's automatic backup", exc_info=True)
+
+    def _greet(self) -> None:
+        """Just after opening: first what went wrong and was put right, then, on a new installation, the welcome."""
+        self._tell_start_notices()                   # (each box waits for its answer, so the two never pile up)
+        self._offer_setup_guide()
+
+    def _offer_setup_guide(self) -> None:
+        """The first start of a new installation asks once for the business and payment details (see SetupGuide)."""
+        if self._closing_for_good or not setup_guide_wanted(load_config(), self.db_manager):
+            return
+        if run_dialog(SetupGuide(self)) == QDialog.DialogCode.Accepted:
+            self._on_settings_saved()
+            notify(self, "✔ Your details are saved. Change them any time in Settings.")
+            return
+        config = load_config()
+        config["setup_done"] = True
+        try:
+            save_config(config)
+        except OSError as exc:
+            logger.warning("Could not remember that the setup guide was skipped: %s", exc)
 
     def _tell_start_notices(self) -> None:
         """Once the window is up (and later, every half hour): what went wrong and was put right on its own, in plain words --
@@ -28548,6 +29261,7 @@ class InvoiceApp(QMainWindow):
         sc.register_contextual("Ctrl+N", InvoiceFormFrame, self._sc_new_invoice,      "New Invoice", around, show_in_reference=False)
 
         # ---- Global: identical action wherever you are ----------------
+        sc.register_global("Ctrl+K", self.open_search,         "Search Everything",    around, display="Ctrl+K")
         sc.register_global("Ctrl+O", self._sc_open_invoice,    "Find an Invoice",      around, display="Ctrl+O")
         sc.register_global("Ctrl+Q", self._sc_quit,            "Close Vyaprix",        around, display="Ctrl+Q")
         sc.register_global("Ctrl+B", self._sc_backup_database, "Save a Backup Copy",   around, display="Ctrl+B")
@@ -28767,6 +29481,60 @@ class InvoiceApp(QMainWindow):
     def _sc_export_pdf(self):
         self.frames[DashboardFrame].prepare_selected_pdf()
 
+    def open_search(self) -> None:
+        """Ctrl+K and the magnifying glass in the menu: finds an invoice, quotation, client or item and goes to it."""
+        dialog = SearchDialog(self, self.db_manager)
+        run_dialog(dialog)
+        if dialog.chosen:
+            self._go_to_found(*dialog.chosen)
+
+    def _go_to_found(self, kind: str, record: Dict[str, Any]) -> None:
+        """Opens what was picked in the search: an invoice or a quotation to change, a client or an item highlighted on its
+        page (where Enter changes it)."""
+        if kind == "invoice":
+            number = str(record["invoice_number"])
+            if not record.get("is_cancelled"):
+                self.show_frame(InvoiceFormFrame, number)
+            elif self._show_in_list(DashboardFrame, number, number):         # it cannot be changed: show it in the list
+                Messagebox.show_info("Invoice Cancelled", f"Invoice {number} was cancelled, so it cannot be changed.\n\n"
+                                     "If it should count again, right-click it and choose Bring Back Invoice.", parent=self)
+        elif kind == "quotation":
+            number = str(record["quotation_number"])
+            if record.get("status") == QUOTE_INVOICED:                      # closed for changes: show it in the list
+                self._show_in_list(QuotationsFrame, number, int(record["id"]))
+            else:
+                self.show_frame(QuotationFormFrame, number)
+        elif kind == "client":
+            self._show_in_list(ClientsFrame, str(record["name"]), int(record["id"]))
+        else:
+            self._show_in_list(CatalogFrame, str(record["title"]), int(record["id"]))
+
+    def _show_in_list(self, frame_class: Type, text: str, key: Any) -> bool:
+        """Shows a list page searched for `text`, with the row of `key` (the invoice number, or the row id) highlighted.
+        False when the page on screen was not left."""
+        self.show_frame(frame_class)
+        if self._current_frame_class is not frame_class:
+            return False
+        page = self.frames[frame_class]
+        if frame_class is QuotationsFrame:
+            page.show_all()                                  # a status filter could be hiding it
+        page.search_entry.blockSignals(True)
+        page.search_entry.setText(text)
+        page.search_entry.blockSignals(False)
+        if frame_class is DashboardFrame:
+            page._set_filter("All")                          # (also goes to the first page and reads the list again)
+        else:
+            page._populate()
+        table = page.table
+        for row in range(table.rowCount()):
+            cell = table.item(row, 0)
+            if (cell.text() if frame_class is DashboardFrame else cell.data(Qt.ItemDataRole.UserRole)) == key:
+                table.select_only_row(row)
+                table.scrollToItem(cell)
+                break
+        table.setFocus()
+        return True
+
     def _sc_open_invoice(self):
         """Ctrl+O: always jumps to the invoice list and into its search box, regardless of which screen you are on --
         unlike Ctrl+F, which searches whatever screen is already active."""
@@ -28817,15 +29585,17 @@ class InvoiceApp(QMainWindow):
     # ------------------------------------------------------------------ #
     #  Navigation
     # ------------------------------------------------------------------ #
-    def _may_leave_current_page(self, target: Type) -> bool:
+    def _may_leave_current_page(self, target: Type, again: bool = False) -> bool:
         """Asks the page on screen whether it may be left (a page with unsaved changes asks the user). That includes asking
         for the invoice form while it is already showing -- the sidebar's "New Invoice" button, Ctrl+N: opening it again
         re-initialises the form, which would silently throw the edits away."""
         page = self.frames.get(self._current_frame_class)
+        if again and target is self._current_frame_class and isinstance(page, InvoiceFormFrame) and page._draft_mode():
+            return page.confirm_start_again()
         return page is None or not hasattr(page, "confirm_navigate_away") or page.confirm_navigate_away()
 
     def show_frame(self, frame_class: Type, *args) -> None:
-        if not self._may_leave_current_page(frame_class):
+        if not self._may_leave_current_page(frame_class, again=not args):
             return
         self._activate(frame_class, *args)
 
