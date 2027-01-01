@@ -24615,6 +24615,77 @@ class _SummaryRow(QWidget):
             self.label.setText(label)
 
 
+class _FoldButton(QPushButton):
+    """The title of a FoldCard: Space (as any button) or Enter opens and closes the part."""
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and event.modifiers() in (
+                Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier):
+            self.click()
+            return
+        super().keyPressEvent(event)
+
+
+class FoldCard(QFrame):
+    """A part of a form that can be folded down to its title. The title is a button (click, Space or Enter) that opens and
+    closes it, and while it is closed a short line beside the title says what is inside, so that nothing that will be
+    printed or saved is out of sight without a word. `framed` is a card of its own; without it the part sits inside one."""
+
+    chosen = Signal(bool)                       # the person opened (True) or closed it: not emitted when the program does
+
+    def __init__(self, title: str, framed: bool = True, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        if framed:
+            self.setProperty("role", "card")
+        self.title = title
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(*((10, 8, 16, 8) if framed else (0, 0, 0, 0)))
+        lay.setSpacing(0)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(12)
+        self.head_btn = _FoldButton()
+        self.head_btn.setProperty("role", "fold" if framed else "fold-inner")
+        self.head_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        _no_default_button(self.head_btn)
+        self.head_btn.clicked.connect(self._on_clicked)
+        head.addWidget(self.head_btn)
+        self.summary = make_elided_label("", "muted")
+        head.addWidget(self.summary, 1)
+        lay.addLayout(head)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(*((6, 6, 0, 8) if framed else (0, 6, 0, 0)))
+        self.body_layout.setSpacing(0)
+        lay.addWidget(self.body)
+        self.set_open(False)
+
+    def is_open(self) -> bool:
+        return not self.body.isHidden()
+
+    def set_open(self, is_open: bool) -> None:
+        self.body.setVisible(is_open)
+        self.summary.setVisible(not is_open)
+        self.head_btn.setText(f"{'▾' if is_open else '▸'}  {self.title.replace('&', '&&')}")     # (one "&" is a shortcut key)
+        self.head_btn.setAccessibleName(f"{self.title}, {'open' if is_open else 'closed'}")
+        self.head_btn.setToolTip("Close this part" if is_open else "Open this part")
+
+    def set_summary(self, text: str) -> None:
+        self.summary.setText(text)
+        self.head_btn.setAccessibleDescription(text)
+
+    def mouseReleaseEvent(self, event):
+        # (a click beside the title, on the line that says what is inside, opens the part too)
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= self.head_btn.geometry().bottom() + 2:
+            self.head_btn.click()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _on_clicked(self) -> None:
+        self.set_open(not self.is_open())
+        self.chosen.emit(self.is_open())
+
+
 def draft_path() -> Path:
     """Where this person's unfinished new invoice is kept: in the data folder, one per Windows account."""
     user = os.environ.get("USERNAME") or os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
