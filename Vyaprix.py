@@ -691,6 +691,7 @@ def get_default_config() -> Dict[str, Any]:
         "sidebar_collapsed": False,         # the menu was last left as the narrow strip
         "setup_done": False,                # the first-time setup guide has been finished or skipped
         "form_parts_open": [],              # optional parts of the invoice form the person keeps open (see FoldCard)
+        "chart_months": 12,                 # how many months the charts show: 3, 6 or 12 (see ChartsView)
     }
 
 
@@ -3763,12 +3764,13 @@ class DatabaseManager:
             late.append(inv)
         return late
 
-    def get_chart_figures(self, today: Optional[datetime.date] = None) -> Dict[str, Any]:
+    def get_chart_figures(self, today: Optional[datetime.date] = None, span: Optional[int] = None) -> Dict[str, Any]:
         """The figures behind the three charts on the Invoices page -- each month's billing, the best customers and what is
         overdue by age (see build_chart_figures). Everything is read in ONE go (a single snapshot of the data file), so that
         the three pictures can never disagree with one another, whatever another copy of Vyaprix saves at that very moment."""
         day = today or datetime.date.today()
-        first, last = (d.strftime(DB_DATE_FORMAT) for d in chart_window(day))
+        span = span or CHART_MONTHS
+        first, last = (d.strftime(DB_DATE_FORMAT) for d in chart_window(day, span))
         with closing(self._conn()) as c:
             c.execute("BEGIN")
             rows = [dict(r) for r in c.execute(
@@ -3779,7 +3781,7 @@ class DatabaseManager:
             late = [dict(r) for r in c.execute(f"SELECT * FROM invoices WHERE {self._OVERDUE_SQL}",
                                                [day.strftime(DB_DATE_FORMAT)])]
             saved = [r["name"] for r in c.execute("SELECT name FROM clients")]
-        return build_chart_figures(day, rows, credits, late, saved)
+        return build_chart_figures(day, rows, credits, late, saved, span)
 
     def record_reminder(self, invoice_numbers: List[str], day: Optional[str] = None) -> int:
         """Writes down that the client was reminded about these invoices (today, unless `day` is given): the day is kept
@@ -3967,7 +3969,8 @@ class DatabaseManager:
 
     def get_invoices_page(self, search_query: str = "", status_filter: str = "All",
                            sort_col: str = "date", sort_desc: bool = True,
-                           page: int = 1, page_size: int = 50) -> Tuple[List[sqlite3.Row], int]:
+                           page: int = 1, page_size: int = 50,
+                           chart_bar: Optional[Mapping[str, Any]] = None) -> Tuple[List[sqlite3.Row], int]:
         """Search + filter + sort + pagination, all done in SQL. This is
         the core of keeping the Dashboard fast at any invoice count: it
         never pulls more than one page's worth of rows into Python, no
@@ -3978,6 +3981,8 @@ class DatabaseManager:
         Returns (rows_for_this_page, total_matching_rows) -- the total is
         needed for the pagination bar's "Page X of Y" and comes from a
         second, cheap COUNT(*) query using the same WHERE clause.
+
+        `chart_bar` narrows the list to the invoices behind one bar of a chart (see _chart_bar_clause).
         """
         clauses, params = [], []
         if search_query:
@@ -3988,6 +3993,10 @@ class DatabaseManager:
         if status_filter and status_filter != "All":
             clause, extra = self._status_clause(status_filter)
             clauses.append(clause)
+            params += extra
+        if chart_bar:
+            clause, extra = self._chart_bar_clause(chart_bar)
+            clauses.append(f"({clause})")
             params += extra
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
@@ -4010,6 +4019,31 @@ class DatabaseManager:
                 params + [page_size, offset],
             ).fetchall()
         return rows, total
+
+    def _chart_bar_clause(self, bar: Mapping[str, Any]) -> Tuple[str, List[Any]]:
+        """(SQL, parameters) picking out the invoices behind one bar of a chart on the Invoices page (see ChartsView), by the
+        same rules as build_chart_figures. It is worked out afresh each time the list is read, so an invoice that is added,
+        changed or paid meanwhile is listed -- or left out -- as it should be."""
+        today = datetime.date.today()
+        counted = "COALESCE(is_cancelled, 0) = 0 AND COALESCE(is_complimentary, 0) = 0"
+        if bar["kind"] == "month":
+            first, last = (d.strftime(DB_DATE_FORMAT) for d in report_month_days(bar["year"], bar["month"]))
+            return f"invoice_date >= ? AND invoice_date <= ? AND {counted}", [first, last]
+        if bar["kind"] == "customer":
+            first, last = (d.strftime(DB_DATE_FORMAT) for d in chart_window(today, bar["span"]))
+            window = f"invoice_date >= ? AND invoice_date <= ? AND {counted}"
+            key = client_key(bar["name"])                 # the name however it was typed (capitals, extra spaces)
+            with closing(self._conn()) as c:
+                names = [r[0] for r in c.execute(f"SELECT DISTINCT bill_to FROM invoices WHERE {window}", (first, last))
+                         if client_key(r[0]) == key]
+            return f"{window} AND bill_to IN (SELECT value FROM json_each(?))", [first, last, json.dumps(names)]
+        if bar["kind"] == "age":
+            with closing(self._conn()) as c:
+                numbers = [r["invoice_number"] for r in c.execute(f"SELECT * FROM invoices WHERE {self._OVERDUE_SQL}",
+                                                                  [today.strftime(DB_DATE_FORMAT)])
+                           if any(bar["low"] <= days <= bar["high"] for days, _amount in _late_parts(dict(r), today))]
+            return "invoice_number IN (SELECT value FROM json_each(?))", [json.dumps(numbers)]
+        raise ValueError(f"Unknown chart choice: {bar['kind']!r}")
 
     def get_invoices_by_ids(self, inv_ids: List[str]) -> List[sqlite3.Row]:
         if not inv_ids:
@@ -8278,7 +8312,8 @@ def check_sales_report(report: Dict[str, Any]) -> List[str]:
 #  DASHBOARD CHARTS: THE FIGURES
 #  (the pictures themselves -- ChartsView and the chart classes -- are drawn further down; this is only what they show)
 # =============================================================================
-CHART_MONTHS = 12                  # the monthly chart shows this many months, the month of today the last
+CHART_MONTHS = 12                  # the monthly chart shows this many months, the month of today the last ...
+CHART_MONTH_CHOICES = (3, 6, 12)   # ... or fewer, when the person chooses so above the charts
 CHART_TOP_CUSTOMERS = 5            # the customer chart names this many customers
 #: The ages of the late money on the overdue chart: (name, fewest days late, most days late) -- the "late" rows of
 #: STATEMENT_AGE_GROUPS, so a chart and a customer statement sort the same money the same way.
@@ -8286,15 +8321,24 @@ CHART_AGE_GROUPS: Tuple[Tuple[str, int, int], ...] = tuple(
     (name.replace(" late", ""), low, high) for name, low, high in STATEMENT_AGE_GROUPS[1:])
 
 
-def chart_months(today: datetime.date) -> List[Tuple[int, int]]:
-    """(year, month) of each month on the monthly chart: CHART_MONTHS of them, the oldest first, the month of `today` last."""
-    first = add_months(today.replace(day=1), 1 - CHART_MONTHS)
-    return [(day.year, day.month) for day in (add_months(first, n) for n in range(CHART_MONTHS))]
+def chart_months_setting() -> int:
+    """How many months the person chose for the charts (12 until they choose)."""
+    try:
+        chosen = int(CONFIG.get("chart_months", CHART_MONTHS))
+    except (TypeError, ValueError):
+        return CHART_MONTHS
+    return chosen if chosen in CHART_MONTH_CHOICES else CHART_MONTHS
 
 
-def chart_window(today: datetime.date) -> Tuple[datetime.date, datetime.date]:
+def chart_months(today: datetime.date, span: int = CHART_MONTHS) -> List[Tuple[int, int]]:
+    """(year, month) of each month on the monthly chart: `span` of them, the oldest first, the month of `today` last."""
+    first = add_months(today.replace(day=1), 1 - span)
+    return [(day.year, day.month) for day in (add_months(first, n) for n in range(span))]
+
+
+def chart_window(today: datetime.date, span: int = CHART_MONTHS) -> Tuple[datetime.date, datetime.date]:
     """(first day, last day) of what the monthly and the customer chart cover: whole calendar months, this one included."""
-    months = chart_months(today)
+    months = chart_months(today, span)
     return report_month_days(*months[0])[0], report_month_days(*months[-1])[1]
 
 
@@ -8348,11 +8392,12 @@ def _late_parts(row: Mapping[str, Any], today: datetime.date) -> List[Tuple[int,
 
 
 def build_chart_figures(today: datetime.date, rows: Iterable[Mapping[str, Any]], credit_rows: Iterable[Mapping[str, Any]],
-                        late_rows: Iterable[Mapping[str, Any]], saved_names: Iterable[Any] = ()) -> Dict[str, Any]:
+                        late_rows: Iterable[Mapping[str, Any]], saved_names: Iterable[Any] = (),
+                        span: int = CHART_MONTHS) -> Dict[str, Any]:
     """What the three charts on the Invoices page show. `rows` are the invoices and `credit_rows` the credit notes dated in the
     chart window (see chart_window), `late_rows` the invoices that are overdue today and `saved_names` the clients saved on the
     Clients page. Returns:
-      months    -- one entry for each of the CHART_MONTHS months, oldest first: year, month, label ("Dec"), name ("December
+      months    -- one entry for each of the `span` months, oldest first: year, month, label ("Dec"), name ("December
                    2026"), billed (what the invoices came to less the credit notes dated in that month -- the Reports page's
                    "Total billed" for the month), invoices (how many), credited (the credit notes' amount), credit_notes (how
                    many) and current (the month of today, which is not over yet)
@@ -8364,7 +8409,7 @@ def build_chart_figures(today: datetime.date, rows: Iterable[Mapping[str, Any]],
       ages      -- what is overdue, by how late it is: for each of CHART_AGE_GROUPS its label, low, high, amount and invoices
       late_total, late_count -- all that is overdue and on how many invoices: exactly what get_overdue_summary says
     The amounts are floats (they are for drawing), made from exact two-place sums."""
-    months = chart_months(today)
+    months = chart_months(today, span)
     slots = {ym: n for n, ym in enumerate(months)}
     zero = Decimal("0.00")
     billed, credited = [zero] * len(months), [zero] * len(months)
@@ -16064,11 +16109,14 @@ class HelpDialog(QDialog):
          "", ""),
         ("See your billing as pictures",
          "On the Invoices page, press Charts (or Ctrl+G) to swap the list for three pictures. Billed each month shows "
-         "what you billed in each of the last 12 months, with credit notes taken off; the dashed bar is this month so far. "
-         "Top customers names the five customers you billed most over those months and what share of everything billed "
-         "each one is. Overdue by age shows the money that is late in four bars (1 to 30, 31 to 60, 61 to 90 and over 90 "
-         "days) and how many invoices each bar is on. Rest the mouse on a bar for the exact figures. The pictures are drawn "
-         "again whenever the page is refreshed. Press Invoices (or Ctrl+G) to go back to your list.",
+         "what you billed in each of the last 3, 6 or 12 months (choose above the pictures), with credit notes taken off; "
+         "the dashed bar is this month so far. Top customers names the five customers you billed most over those months and "
+         "what share of everything billed each one is. Overdue by age shows the money that is late in four bars (1 to 30, "
+         "31 to 60, 61 to 90 and over 90 days) and how many invoices each bar is on. Rest the mouse on a bar for the exact "
+         "figures. Click a bar or a customer to see just those invoices in the list, and press Show All Invoices to see "
+         "the rest again. With the keyboard, press Tab until a picture is marked, choose a bar with the arrow keys and "
+         "press Enter. The pictures are drawn again whenever the page is refreshed. Press Invoices (or Ctrl+G) to go back "
+         "to your list.",
          "", ""),
         ("See what is new in Vyaprix",
          "Press About at the bottom of the menu, then What's New. Your web browser opens the page that lists what changed "
@@ -21986,14 +22034,24 @@ def _plural(count: int, noun: str) -> str:
 class _ChartCanvas(QWidget):
     """What the three pictures have in common: they are drawn from the live theme colours, show a hint for the bar under the
     mouse, say in words that there is nothing to show when that is so, and describe themselves in words for a screen
-    reader (setAccessibleDescription), because a picture cannot be read out."""
+    reader (setAccessibleDescription), because a picture cannot be read out.
+
+    A bar that has invoices behind it can be chosen -- clicked, or picked with the arrow keys and Enter after tabbing to the
+    picture -- and `picked` then says which invoices those are (see DatabaseManager._chart_bar_clause)."""
+
+    picked = Signal(object)                               # what a chosen bar stands for
+    LATEST_FIRST = False                                  # the keyboard starts on the last bar (the newest month)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._spots: List[Tuple[QRectF, str]] = []        # where the mouse shows a hint: (the area, the hint)
+        self._targets: List[Optional[Dict[str, Any]]] = []   # beside _spots: what choosing it shows (None: nothing)
         self._hover = -1                                  # the spot the mouse is on
+        self._current = -1                                # the spot the keyboard is on
+        self._pressed = -1                                # the spot the mouse button went down on
+        self._about = ""                                  # the description for a screen reader, without the chosen bar
         self._empty = ""                                  # what to say instead of a picture ("" when there is one)
 
     def sizeHint(self) -> QSize:
@@ -22001,8 +22059,73 @@ class _ChartCanvas(QWidget):
 
     def set_empty(self, text: str) -> None:
         self._empty = text
-        self._hover = -1
+        self._hover = self._current = self._pressed = -1
+        self.unsetCursor()
+        if text:
+            self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.update()
+
+    def _set_choosable(self, choosable: bool, about: str) -> None:
+        """Keeps the keyboard and the screen reader up to date with the figures just given."""
+        self._current = -1
+        self._about = about + (" Use the arrow keys to choose a bar and press Enter to see its invoices." if choosable else "")
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus if choosable else Qt.FocusPolicy.NoFocus)
+        self.setAccessibleDescription(self._about)
+
+    def _add_spot(self, area: QRectF, hint: str, target: Optional[Dict[str, Any]]) -> None:
+        self._spots.append((area, hint))
+        self._targets.append(target)
+
+    def _lit(self, n: int) -> bool:
+        """Is bar `n` the one under the mouse, or the one the keyboard is on?"""
+        return n == self._hover or (n == self._current and self.hasFocus())
+
+    # ---- the keyboard ------------------------------------------------------------------------------------------------
+    def _choices(self) -> List[int]:
+        return [n for n, target in enumerate(self._targets) if target is not None]
+
+    def _choose(self, n: int, show_hint: bool = True) -> None:
+        self._current = n
+        area, hint = self._spots[n]
+        self.setAccessibleDescription(f"{self._about} Chosen: {', '.join(hint.splitlines())}.")
+        if show_hint:
+            QToolTip.showText(self.mapToGlobal(area.center().toPoint()), hint, self, area.toRect())
+        self.update()
+
+    def focusInEvent(self, event) -> None:
+        choices = self._choices()
+        if choices and self._current not in choices:
+            self._choose(choices[-1] if self.LATEST_FIRST else choices[0], show_hint=False)
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:
+        QToolTip.hideText()
+        super().focusOutEvent(event)
+        self.update()
+
+    def keyPressEvent(self, event) -> None:
+        choices = self._choices()
+        key = event.key()
+        plain = not (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+        if choices and plain:
+            here = choices.index(self._current) if self._current in choices else None
+            start = len(choices) - 1 if self.LATEST_FIRST else 0
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_Right, Qt.Key.Key_Down):
+                step = -1 if key in (Qt.Key.Key_Left, Qt.Key.Key_Up) else 1
+                self._choose(choices[start if here is None else max(0, min(len(choices) - 1, here + step))])
+                return
+            if key in (Qt.Key.Key_Home, Qt.Key.Key_End):
+                self._choose(choices[0 if key == Qt.Key.Key_Home else -1])
+                return
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                if here is None:
+                    self._choose(choices[start])
+                else:
+                    QToolTip.hideText()
+                    self.picked.emit(self._targets[self._current])
+                return
+        super().keyPressEvent(event)
 
     # ---- the mouse ---------------------------------------------------------------------------------------------------
     def _spot_at(self, pos: Any) -> int:
@@ -22016,20 +22139,43 @@ class _ChartCanvas(QWidget):
         n = self._spot_at(event.position())
         if n != self._hover:
             self._hover = n
+            if n >= 0 and self._targets[n] is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
             self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
         if self._hover != -1:
             self._hover = -1
+            self.unsetCursor()
             self.update()
         super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        n = self._spot_at(event.position())
+        chosen = event.button() == Qt.MouseButton.LeftButton and n >= 0 and self._targets[n] is not None
+        self._pressed = n if chosen else -1
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        n, self._pressed = self._pressed, -1
+        if (0 <= n < len(self._targets) and event.button() == Qt.MouseButton.LeftButton
+                and self._spot_at(event.position()) == n and self._targets[n] is not None):
+            event.accept()
+            QToolTip.hideText()
+            self.picked.emit(self._targets[n])
+            return
+        super().mouseReleaseEvent(event)
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.ToolTip:
             n = self._spot_at(event.pos())
             if n >= 0:
                 area, hint = self._spots[n]
+                if self._targets[n] is not None:
+                    hint += "\nClick to see the invoices"
                 QToolTip.showText(event.globalPos(), hint, self, area.toRect())
             else:
                 QToolTip.hideText()
@@ -22048,13 +22194,17 @@ class _ChartCanvas(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        self._spots = []
+        self._spots, self._targets = [], []
         if self._empty:
             painter.setPen(QColor(theme_color("muted_text")))
             painter.drawText(QRectF(self.rect()).adjusted(10, 0, -10, 0),
                              int(Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value), self._empty)
         else:
             self._draw(painter)
+            if self.hasFocus() and 0 <= self._current < len(self._spots):      # where the keyboard is
+                painter.setPen(QPen(QColor(theme_color("primary_text")), 2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(self._spots[self._current][0].adjusted(1.5, 1.5, -1.5, -1.5), 5, 5)
         painter.end()
 
     def _draw(self, painter: QPainter) -> None:
@@ -22062,8 +22212,10 @@ class _ChartCanvas(QWidget):
 
 
 class MonthlyChart(_ChartCanvas):
-    """What was billed in each of the last twelve months, as bars (see build_chart_figures, "months"). The month that is not
+    """What was billed in each of the last months, as bars (see build_chart_figures, "months"). The month that is not
     over yet is drawn with a dashed edge; a month in which the credit notes came to more than the invoices hangs below the line."""
+
+    LATEST_FIRST = True
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -22078,9 +22230,10 @@ class MonthlyChart(_ChartCanvas):
         self._months = list(months)
         busy = any(m["invoices"] or m["credit_notes"] for m in self._months)
         self.set_empty("" if busy else "Nothing has been billed in these months yet.")
-        self.setAccessibleDescription(
-            "Billed each month: " + ", ".join(f"{m['name']}{' so far' if m['current'] else ''} {fmt_money(m['billed'])}" for m in self._months)
-            if busy else "Nothing has been billed in the last twelve months.")
+        self._set_choosable(
+            busy and any(m["invoices"] for m in self._months),
+            "Billed each month: " + ", ".join(f"{m['name']}{' so far' if m['current'] else ''} {fmt_money(m['billed'])}" for m in self._months) + "."
+            if busy else f"Nothing has been billed in the last {len(self._months)} months.")
         self.update()
 
     @staticmethod
@@ -22128,12 +22281,12 @@ class MonthlyChart(_ChartCanvas):
             painter.drawText(QRectF(0, y - line / 2, left - 6, line),
                              int(Qt.AlignmentFlag.AlignRight.value | Qt.AlignmentFlag.AlignVCenter.value), text)
 
-        bar_w = max(3.0, min(slot * 0.62, 46.0))
+        bar_w = max(3.0, min(slot * 0.62, 46.0 if n > 6 else 72.0))
         primary, danger, surface = theme_color("primary_text"), theme_color("danger_text"), theme_color("surface")
         for i, m in enumerate(months):
             x0 = plot.left() + slot * i
             cx = x0 + slot / 2
-            hovered = i == self._hover
+            hovered = self._lit(i)
             if hovered:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(theme_color("alt")))
@@ -22163,11 +22316,13 @@ class MonthlyChart(_ChartCanvas):
                     painter.setPen(muted)
                     painter.drawText(QRectF(cx - 20, plot.bottom() + under + 5 + line, 40, line),
                                      int(Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value), str(m["year"]))
-            self._spots.append((QRectF(x0, 0, slot, self.height()), self.hint_for(m)))
+            self._add_spot(QRectF(x0, 0, slot, self.height()), self.hint_for(m),
+                           {"kind": "month", "year": m["year"], "month": m["month"], "text": f"invoices dated in {m['name']}"}
+                           if m["invoices"] else None)
 
 
 class CustomerChart(_ChartCanvas):
-    """The customers who were billed most over the last twelve months: their name, what they were billed and their share of
+    """The customers who were billed most over the last months: their name, what they were billed and their share of
     everything billed, with a bar under each (see build_chart_figures, "customers")."""
     LISTED = CHART_TOP_CUSTOMERS
 
@@ -22175,6 +22330,7 @@ class CustomerChart(_ChartCanvas):
         super().__init__(parent)
         self._customers: List[Dict[str, Any]] = []
         self._more = 0                                    # how many customers there are besides the ones listed
+        self._span = CHART_MONTHS                         # the months the figures cover
         self.setAccessibleName("Top customers")
 
     def _row_height(self) -> int:
@@ -22183,13 +22339,15 @@ class CustomerChart(_ChartCanvas):
     def minimumSizeHint(self) -> QSize:
         return QSize(240, self._row_height() * self.LISTED + QFontMetrics(_scaled_font(self.font(), 0.88)).height() + 8)
 
-    def set_customers(self, customers: List[Dict[str, Any]], count: int) -> None:
+    def set_customers(self, customers: List[Dict[str, Any]], count: int, span: int = CHART_MONTHS) -> None:
         self._customers = list(customers)
         self._more = max(0, int(count) - len(self._customers))
+        self._span = span
         self.set_empty("" if self._customers else "No customers have been billed in these months yet.")
-        self.setAccessibleDescription(
-            "Top customers: " + ", ".join(f"{k}. {c['name']} {fmt_money(c['amount'])}" for k, c in enumerate(self._customers, 1))
-            if self._customers else "No customers have been billed in the last twelve months.")
+        self._set_choosable(
+            bool(self._customers),
+            "Top customers: " + ", ".join(f"{k}. {c['name']} {fmt_money(c['amount'])}" for k, c in enumerate(self._customers, 1)) + "."
+            if self._customers else f"No customers have been billed in the last {span} months.")
         self.update()
 
     @staticmethod
@@ -22209,7 +22367,7 @@ class CustomerChart(_ChartCanvas):
         for i, c in enumerate(rows):
             y = i * row_h
             area = QRectF(0, y, width, row_h - 2)
-            if i == self._hover:
+            if self._lit(i):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(theme_color("alt")))
                 painter.drawRoundedRect(area, 5, 5)
@@ -22228,9 +22386,11 @@ class CustomerChart(_ChartCanvas):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(theme_color("border")))
             painter.drawRoundedRect(track, 3.5, 3.5)
-            painter.setBrush(QColor(_mix(theme_color("primary_text"), theme_color("fg"), 0.2 if i == self._hover else 0.0)))
+            painter.setBrush(QColor(_mix(theme_color("primary_text"), theme_color("fg"), 0.2 if self._lit(i) else 0.0)))
             painter.drawRoundedRect(QRectF(track.left(), track.top(), max(7.0, track.width() * c["amount"] / peak), track.height()), 3.5, 3.5)
-            self._spots.append((area, self.hint_for(c)))
+            self._add_spot(area, self.hint_for(c),
+                           {"kind": "customer", "name": c["name"], "span": self._span,
+                            "text": f"invoices to {c['name']} from the last {self._span} months"})
         if self._more:
             small = _scaled_font(font, 0.88)
             painter.setFont(small)
@@ -22257,8 +22417,9 @@ class AgeChart(_ChartCanvas):
         self._ages = list(ages)
         busy = total >= 0.005 and any(a["amount"] >= 0.005 for a in self._ages)
         self.set_empty("" if busy else "Nothing is overdue.")
-        self.setAccessibleDescription(
-            "Overdue by age: " + ", ".join(f"{a['label']} late {fmt_money(a['amount'])} on {_plural(a['invoices'], 'invoice')}" for a in self._ages)
+        self._set_choosable(
+            busy,
+            "Overdue by age: " + ", ".join(f"{a['label']} late {fmt_money(a['amount'])} on {_plural(a['invoices'], 'invoice')}" for a in self._ages) + "."
             if busy else "Nothing is overdue.")
         self.update()
 
@@ -22296,7 +22457,7 @@ class AgeChart(_ChartCanvas):
         for i, (a, colour) in enumerate(zip(ages, self.colours())):
             x0 = plot.left() + slot * i
             cx = x0 + slot / 2
-            if i == self._hover:
+            if self._lit(i):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(theme_color("alt")))
                 painter.drawRoundedRect(QRectF(x0 + 1, 2, slot - 2, self.height() - 4), 5, 5)
@@ -22304,7 +22465,7 @@ class AgeChart(_ChartCanvas):
             if a["amount"] >= 0.005:
                 rect = QRectF(cx - bar_w / 2, plot.bottom() - max(3.0, height), bar_w, max(3.0, height))
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(_mix(colour, theme_color("fg"), 0.14) if i == self._hover else colour))
+                painter.setBrush(QColor(_mix(colour, theme_color("fg"), 0.14) if self._lit(i) else colour))
                 painter.drawPath(_bar_path(rect, 3.0, True))
                 painter.setFont(font)
                 painter.setPen(fg)
@@ -22320,7 +22481,9 @@ class AgeChart(_ChartCanvas):
             painter.drawText(QRectF(x0, base + 5 + sfm.height(), slot, sfm.height()),
                              int(Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value),
                              _plural(a["invoices"], "invoice") if a["invoices"] else "none")
-            self._spots.append((QRectF(x0, 0, slot, self.height()), self.hint_for(a)))
+            self._add_spot(QRectF(x0, 0, slot, self.height()), self.hint_for(a),
+                           {"kind": "age", "low": a["low"], "high": a["high"], "text": f"overdue invoices: {a['label'].lower()} late"}
+                           if a["invoices"] else None)
 
 
 class _ChartPanel(QFrame):
@@ -22340,7 +22503,7 @@ class _ChartPanel(QFrame):
         lay.addSpacing(8)
         lay.addWidget(canvas, 1)
         lay.addSpacing(4)
-        self.note = make_elided_label(note, "small")
+        self.note = make_label(note, "small", wrap=True)
         lay.addWidget(self.note)
 
     def set_headline(self, text: str) -> None:
@@ -22350,10 +22513,14 @@ class _ChartPanel(QFrame):
 class ChartsView(QScrollArea):
     """The Invoices page as pictures: what was billed each month, who the best customers are and what is overdue by age. Three
     cards on a page that scrolls: the monthly one across the full width, the other two side by side -- or one above the other
-    in a narrow window."""
+    in a narrow window. Above them the person chooses how many months the first two cover."""
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    picked = Signal(object)                               # a bar was chosen (see _ChartCanvas)
+    span_chosen = Signal(int)                             # a number of months was chosen
+
+    def __init__(self, parent: Optional[QWidget] = None, span: int = CHART_MONTHS):
         super().__init__(parent)
+        self.span = span
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -22362,10 +22529,26 @@ class ChartsView(QScrollArea):
         column = QVBoxLayout(body)
         column.setContentsMargins(0, 0, 0, 4)
         column.setSpacing(12)
+        periods = QHBoxLayout()
+        periods.setSpacing(6)
+        periods.addWidget(make_label("Months shown:", "small"))
+        self.span_btns: Dict[int, QPushButton] = {}
+        for n in CHART_MONTH_CHOICES:
+            btn = make_button(f"{n} months", "secondary-outline", lambda n=n: self._choose_span(n),
+                              tooltip=f"Show the last {n} months")
+            btn.setAccessibleName(f"Show the last {n} months")
+            self.span_btns[n] = btn
+            periods.addWidget(btn)
+        periods.addStretch(1)
+        column.addLayout(periods)
         self.monthly, self.customers, self.ages = MonthlyChart(), CustomerChart(), AgeChart()
-        self.month_card = _ChartPanel("Billed each month", self.monthly, "Credit notes are taken off. The dashed bar is this month so far.")
-        self.customer_card = _ChartPanel("Top customers", self.customers, "The last 12 months, after credit notes.")
-        self.age_card = _ChartPanel("Overdue by age", self.ages, "Money still to collect, by how many days it is late.")
+        for canvas in (self.monthly, self.customers, self.ages):
+            canvas.picked.connect(self.picked)
+        self.month_card = _ChartPanel("Billed each month", self.monthly,
+                                      "Click a bar to see its invoices. Credit notes are taken off; the dashed bar is this month.")
+        self.customer_card = _ChartPanel("Top customers", self.customers, "")
+        self.age_card = _ChartPanel("Overdue by age", self.ages, "Money still to collect. Click a bar to see its invoices.")
+        self._sync_span()
         column.addWidget(self.month_card)
         pair = _ReflowGrid(2, 330, align_top=False)
         pair.add(self.customer_card)
@@ -22373,6 +22556,19 @@ class ChartsView(QScrollArea):
         column.addWidget(pair)
         column.addStretch(1)
         self.setWidget(body)
+
+    def _choose_span(self, span: int) -> None:
+        if span != self.span:
+            self.span = span
+            self._sync_span()
+            self.span_chosen.emit(span)
+
+    def _sync_span(self) -> None:
+        """The chosen number of months looks chosen, and the notes say what they count."""
+        for n, btn in self.span_btns.items():
+            set_role(btn, "primary" if n == self.span else "secondary-outline")
+            btn.setAccessibleDescription("Chosen" if n == self.span else "")
+        self.customer_card.note.setText(f"The last {self.span} months, after credit notes. Click a name to see its invoices.")
 
     def set_figures(self, fig: Mapping[str, Any]) -> None:
         """Draws the figures of build_chart_figures."""
@@ -22385,7 +22581,7 @@ class ChartsView(QScrollArea):
                                          + (f"  ·  best month: {best['name']}" if best["billed"] > 0 else ""))
         else:
             self.month_card.set_headline("Nothing billed yet")
-        self.customers.set_customers(fig["customers"], fig["customer_count"])
+        self.customers.set_customers(fig["customers"], fig["customer_count"], len(months))
         count = int(fig["customer_count"])
         self.customer_card.set_headline(_plural(count, "customer") + " billed" + (f"  ·  the top {len(fig['customers'])} are shown" if count > len(fig["customers"]) else "")
                                         if count else "No customers yet")
@@ -22444,6 +22640,7 @@ class DashboardFrame(QWidget):
         self.controller     = controller
         self.db_manager     = controller.db_manager
         self._status_filter = "All"
+        self._chart_bar: Optional[Dict[str, Any]] = None   # the chart bar the list is narrowed to (see _show_chart_bar)
         self._sort_col      = "date"
         self._sort_rev      = True
         self._filter_btns: Dict[str, QPushButton] = {}
@@ -22481,7 +22678,9 @@ class DashboardFrame(QWidget):
         self._table(listing)
         self._pagination_bar(listing)
         self._action_bar(listing)
-        self.charts_view = ChartsView()
+        self.charts_view = ChartsView(span=chart_months_setting())
+        self.charts_view.picked.connect(self._show_chart_bar)
+        self.charts_view.span_chosen.connect(self._set_chart_span)
         self.pages.addWidget(list_page)
         self.pages.addWidget(self.charts_view)
         outer.addWidget(self.pages, 1)
@@ -22652,7 +22851,7 @@ class DashboardFrame(QWidget):
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)       # a very large book of invoices takes a moment
         try:
-            self.charts_view.set_figures(self.db_manager.get_chart_figures())
+            self.charts_view.set_figures(self.db_manager.get_chart_figures(span=self.charts_view.span))
         except Exception as exc:
             logger.error("Could not work out the figures for the charts: %s", exc, exc_info=True)
             self.charts_view.show_problem("The charts could not be drawn just now. Press Ctrl+R to try again.")
@@ -22661,6 +22860,44 @@ class DashboardFrame(QWidget):
             self._charts_stale = False
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _set_chart_span(self, months: int) -> None:
+        """3, 6 or 12 months was chosen above the charts: remembered, and the pictures are drawn again."""
+        CONFIG["chart_months"] = months
+        try:
+            config = load_config()
+            config["chart_months"] = months
+            save_config(config)
+        except Exception:
+            logger.warning("Could not remember the months chosen for the charts", exc_info=True)
+        self._refresh_charts()
+
+    def _show_chart_bar(self, bar: Mapping[str, Any]) -> None:
+        """A bar of a chart was chosen: the list shows just the invoices behind it, until Show All Invoices."""
+        self.search_entry.blockSignals(True)
+        self.search_entry.clear()
+        self.search_entry.blockSignals(False)
+        self.show_list_view()
+        self._set_filter("All", chart_bar=dict(bar))
+        self.table.setFocus()
+
+    def clear_chart_choice(self) -> None:
+        """Takes off what a chart bar narrowed the list to (the list is read again by whoever calls this)."""
+        self._chart_bar = None
+        self._page = 1
+        self._sync_chart_bar()
+
+    def _show_everything(self) -> None:
+        """The Show All Invoices button under the status buttons."""
+        self.search_entry.blockSignals(True)
+        self.search_entry.clear()
+        self.search_entry.blockSignals(False)
+        self._set_filter("All")
+        self.table.setFocus()
+
+    def _sync_chart_bar(self) -> None:
+        self.chart_bar_card.setVisible(self._chart_bar is not None)
+        self.chart_bar_lbl.setText(f"Showing only {self._chart_bar['text']}" if self._chart_bar else "")
 
     @staticmethod
     def _filter_label(status: str) -> str:
@@ -22750,12 +22987,34 @@ class DashboardFrame(QWidget):
         outer.addLayout(row)
         outer.addSpacing(8)
 
+        # Shown while a chart bar has narrowed the list (see _show_chart_bar).
+        self.chart_bar_card = QWidget()
+        holder = QVBoxLayout(self.chart_bar_card)
+        holder.setContentsMargins(0, 0, 0, 8)
+        card = QFrame()
+        set_role(card, "stat", "info")
+        inner = QHBoxLayout(card)
+        inner.setContentsMargins(14, 6, 8, 6)
+        self.chart_bar_lbl = make_elided_label("")
+        inner.addWidget(self.chart_bar_lbl, 1)
+        self.show_all_btn = make_button("Show All Invoices", "secondary-outline", self._show_everything,
+                                        tooltip="Stop showing only these and list all your invoices again")
+        inner.addWidget(self.show_all_btn)
+        holder.addWidget(card)
+        self.chart_bar_card.setVisible(False)
+        outer.addWidget(self.chart_bar_card)
+
     def _on_search_changed(self):
         self._page = 1  # a new search query invalidates the old page position
         self._scroll_top_pending = True
         self._debounce_search()
 
-    def _set_filter(self, status: str):
+    def _set_filter(self, status: str, chart_bar: Optional[Dict[str, Any]] = None):
+        """Chooses a status button. "All" also takes off what a chart bar narrowed the list to (unless `chart_bar` gives a
+        new one)."""
+        if chart_bar is not None or status == "All":
+            self._chart_bar = chart_bar
+            self._sync_chart_bar()
         self._status_filter = status
         self._page = 1  # a new filter invalidates the old page position
         self._scroll_top_pending = True
@@ -23041,7 +23300,7 @@ class DashboardFrame(QWidget):
         rows, total = self.db_manager.get_invoices_page(
             search_query=search_query, status_filter=self._status_filter,
             sort_col=self._sort_col, sort_desc=self._sort_rev,
-            page=self._page, page_size=self._page_size,
+            page=self._page, page_size=self._page_size, chart_bar=self._chart_bar,
         )
         self._total_pages = max(1, -(-total // self._page_size))  # ceiling division
         if self._page > self._total_pages:
@@ -23051,7 +23310,7 @@ class DashboardFrame(QWidget):
             rows, total = self.db_manager.get_invoices_page(
                 search_query=search_query, status_filter=self._status_filter,
                 sort_col=self._sort_col, sort_desc=self._sort_rev,
-                page=self._page, page_size=self._page_size,
+                page=self._page, page_size=self._page_size, chart_bar=self._chart_bar,
             )
 
         start = (self._page - 1) * self._page_size
@@ -23134,6 +23393,8 @@ class DashboardFrame(QWidget):
         self._on_select()  # Re-evaluate button states
         if rows:
             self.empty_state.show_message("")
+        elif self._chart_bar:
+            self.empty_state.show_message("No invoices to show here.\nPress “Show All Invoices” to see all of them.")
         elif search_query or self._status_filter != "All":
             self.empty_state.show_message("No invoices match what you are looking for.\nTry a different search, or choose “All”.")
         else:
@@ -26904,6 +27165,8 @@ class InvoiceFormFrame(QWidget):
 
     def _after_saved(self, number: str, is_update: bool) -> None:
         """What happens once it is saved: back to the list, with a short message."""
+        if not is_update:                                # a new invoice must not be hidden by a chart choice
+            self.controller.frames[DashboardFrame].clear_chart_choice()
         self.controller.show_frame(DashboardFrame)
         notify(self.controller, f"Invoice {number} {'updated' if is_update else 'saved'}.")
 
@@ -29786,7 +30049,11 @@ class InvoiceApp(QMainWindow):
         unlike Ctrl+F, which searches whatever screen is already active."""
         self.show_frame(DashboardFrame)
         if self._current_frame_class is DashboardFrame:
-            self.frames[DashboardFrame].focus_search()
+            page = self.frames[DashboardFrame]
+            if page._chart_bar:                          # looking for an invoice: look among all of them
+                page.clear_chart_choice()
+                page._populate()
+            page.focus_search()
 
     def _sc_quit(self):
         self.close()
