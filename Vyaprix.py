@@ -690,6 +690,7 @@ def get_default_config() -> Dict[str, Any]:
         "show_splash": True,                # the opening animation (off = the window simply appears)
         "sidebar_collapsed": False,         # the menu was last left as the narrow strip
         "setup_done": False,                # the first-time setup guide has been finished or skipped
+        "form_parts_open": [],              # optional parts of the invoice form the person keeps open (see FoldCard)
     }
 
 
@@ -10760,6 +10761,7 @@ QFrame[role="tpl"]     { background: @surface@; border: 2px solid @border@; bord
 QFrame[role="tpl"][selected="true"] { border: 2px solid @primary@; }
 QFrame[role="thumb"][dropping="true"] { background: @primary_soft@; border: 2px dashed @primary@; }   /* a picture dragged over its row */
 QFrame[role="key"]     { background: @alt@; border: 1px solid @border_strong@; border-radius: 4px; }
+QFrame[role="footer"]  { background: @surface@; border: none; border-top: 1px solid @border@; }   /* total and Save, under a form */
 
 /* ---------- labels ---------- */
 QLabel { background: transparent; }
@@ -10834,6 +10836,12 @@ QPushButton[role="link"] { background: transparent; border: none; color: @primar
 QPushButton[role="link"]:hover { background: @primary_soft@; }
 QPushButton[role="tool"] { padding: 4px 8px; min-width: 22px; font-size: 14px; background: @surface@; }
 QPushButton[glyph="true"] { padding: 7px 6px; }                                 /* one-symbol buttons ("✕"): no wide side padding */
+/* the title of a part of a form that can be folded away (FoldCard) */
+QPushButton[role="fold"], QPushButton[role="fold-inner"] { background: transparent; border: 1px solid transparent; text-align: left;
+    padding: 4px 6px; font-size: 15px; font-weight: 600; }
+QPushButton[role="fold-inner"] { padding: 3px 6px 3px 0px; font-size: 13px; color: @primary_text@; }
+QPushButton[role="fold"]:hover, QPushButton[role="fold-inner"]:hover { background: @alt@; border-color: @border@; }
+QPushButton[role="fold"]:focus, QPushButton[role="fold-inner"]:focus { border-color: @primary@; }
 QToolButton { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px; }
 QToolButton:hover { background: @alt@; border-color: @border@; }
 
@@ -16082,8 +16090,8 @@ class HelpDialog(QDialog):
          "items and prices, and opens it so you can check it. The quotation then shows as Invoiced.",
          "Make a quotation", "quotation"),
         ("Make invoices that repeat by themselves",
-         "For rent, a retainer or a subscription, press Recurring at the top of the Invoices page and then New Recurring "
-         "Invoice (or right-click an invoice you already have and choose Repeat This Invoice). Fill it in like an invoice, "
+         "For rent, a retainer or a subscription, press More on the Invoices page, choose Recurring Invoices and then "
+         "New Recurring Invoice (or right-click an invoice you already have and choose Repeat This Invoice). Fill it in like an invoice, "
          "then choose how often it repeats, the date of the first invoice and when it stops. From then on Vyaprix writes "
          "each invoice for you when its date comes: when you open it, and every half hour while it is open. A date that "
          "came while Vyaprix was closed is made the next time you open it, dated on the day it belonged to. You can pause a "
@@ -16101,7 +16109,8 @@ class HelpDialog(QDialog):
          "Open Reports", "reports"),
         ("Put a mistake right: credit notes, cancelling and the Recycle Bin",
          "A finished invoice should not be changed. If it was too high, or the customer sends something back or the event "
-         "gets smaller, right-click the invoice and choose Issue Credit Note (or open Credit Notes from the Invoices page). "
+         "gets smaller, right-click the invoice and choose Issue Credit Note (or press More on the Invoices page and "
+         "choose Credit Notes). "
          "The credit note starts as a copy of the invoice: keep the lines you are taking back, change a quantity or a price "
          "when only part is, and save. The invoice then owes less, and your statements and GST report follow. If an invoice "
          "was made by mistake and nothing was paid, right-click it and choose Cancel Invoice: it keeps its number and is "
@@ -22486,38 +22495,46 @@ class DashboardFrame(QWidget):
         left.addWidget(self.subtitle_lbl)
         row.addLayout(left, 1)
 
-        self.refresh_btn = refresh_btn = make_button("🔄  Refresh", "secondary-outline", self._act_refresh,
-                                  tooltip="Show the latest invoices and totals (Ctrl+R)", min_height=38)
-        self.export_csv_btn = make_button("📊  Save as Spreadsheet", "info-outline", self._export_csv,
-                                          tooltip="Save all your invoices in a spreadsheet file that opens in Excel", min_height=38)
-        new_inv_btn = make_button("＋  New Invoice", "primary",
-                                  lambda: self.controller.show_frame(InvoiceFormFrame),
-                                  tooltip="Start a new invoice (Ctrl+N)", min_height=38)
-        self.recurring_btn = make_button("🔁  Recurring", "secondary-outline",
-                                         lambda: self.controller.show_frame(RecurringFrame),
-                                         tooltip="Invoices that Vyaprix makes for you again and again: rent, a retainer, a "
-                                                 "subscription (Ctrl+Shift+R)", min_height=38)
-        self.credit_notes_btn = make_button("🧾  Credit Notes", "secondary-outline",
-                                            lambda: self.controller.show_frame(CreditNotesFrame),
-                                            tooltip="Take back part or all of an invoice without changing it: a return, a "
-                                                    "correction, an event that got smaller (Ctrl+Shift+C)", min_height=38)
-        row.addWidget(self.recurring_btn)
-        row.addSpacing(8)
+        # The everyday buttons stay in the row; the ones used now and then are in the "More" menu, so the row is short enough
+        # for any window.
         self.charts_btn = make_button("📈  Charts", "secondary-outline", self.toggle_charts, min_height=38)
-        row.addWidget(self.credit_notes_btn)
-        row.addSpacing(8)
+        self.more_btn = make_button("More  ▾", "secondary-outline", self._show_header_menu,
+                                    tooltip="Recurring invoices, credit notes, save as a spreadsheet and refresh", min_height=38)
+        self.more_btn.setAccessibleName("More actions")
+        self.new_inv_btn = make_button("＋  New Invoice", "primary",
+                                       lambda: self.controller.show_frame(InvoiceFormFrame),
+                                       tooltip="Start a new invoice (Ctrl+N)", min_height=38)
+        self.header_menu = QMenu(self)
+        self.header_menu.setToolTipsVisible(True)
+        self.recurring_action = self._menu_action(
+            "🔁  Recurring Invoices\tCtrl+Shift+R", lambda: self.controller.show_frame(RecurringFrame),
+            "Invoices that Vyaprix makes for you again and again: rent, a retainer, a subscription")
+        self.credit_notes_action = self._menu_action(
+            "🧾  Credit Notes\tCtrl+Shift+C", lambda: self.controller.show_frame(CreditNotesFrame),
+            "Take back part or all of an invoice without changing it: a return, a correction, an event that got smaller")
+        self.export_action = self._menu_action(
+            "📊  Save as Spreadsheet…", self._export_csv,
+            "Save all your invoices in a spreadsheet file that opens in Excel")
+        self.header_menu.addSeparator()
+        self.refresh_action = self._menu_action("🔄  Refresh\tCtrl+R", self._act_refresh,
+                                                "Show the latest invoices and totals")
         row.addWidget(self.charts_btn)
         row.addSpacing(8)
-        row.addWidget(refresh_btn)
+        row.addWidget(self.more_btn)
         row.addSpacing(8)
-        row.addWidget(self.export_csv_btn)
-        row.addSpacing(8)
-        row.addWidget(new_inv_btn)
-        refresh_btn.setAccessibleName("Refresh")
-        self.export_csv_btn.setAccessibleName("Save as Spreadsheet")
+        row.addWidget(self.new_inv_btn)
         self._sync_charts_button()
         outer.addLayout(row)
         outer.addSpacing(18)
+
+    def _menu_action(self, text: str, slot: Callable[[], None], tip: str):
+        action = self.header_menu.addAction(text)
+        action.setToolTip(tip)
+        action.triggered.connect(lambda _checked=False: slot())
+        return action
+
+    def _show_header_menu(self) -> None:
+        self.header_menu.exec(self.more_btn.mapToGlobal(QPoint(0, self.more_btn.height())))
 
     def _stat_cards(self, outer: QVBoxLayout):
         row = QHBoxLayout()
@@ -22585,20 +22602,7 @@ class DashboardFrame(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_card_density()
-        self._update_header_density()
         self._update_filter_density()
-
-    def _update_header_density(self):
-        """In a narrower window the longest header buttons say less, so that all six buttons still fit beside the title: first
-        the Charts button is only its picture, then Refresh is too and Save as Spreadsheet gets a shorter name."""
-        width = self.width()
-        level = 2 if width < 920 else 1 if width < 1000 else 0
-        if level != getattr(self, "_header_level", None):
-            self._header_level = level
-            self._header_narrow = narrow = level == 2
-            self.refresh_btn.setText("🔄" if narrow else "🔄  Refresh")
-            self.export_csv_btn.setText("📊  Spreadsheet" if narrow else "📊  Save as Spreadsheet")
-            self._sync_charts_button()
 
     # ------------------------------------------------------------------ #
     #  The charts (the list of invoices and the charts take turns under the four figures)
@@ -22606,9 +22610,7 @@ class DashboardFrame(QWidget):
     def _sync_charts_button(self) -> None:
         """The button that swaps the list of invoices and the charts says what pressing it will show next."""
         shown = self._charts_shown
-        compact = getattr(self, "_header_level", 0) >= 1
-        picture, word = ("📄", "Invoices") if shown else ("📈", "Charts")
-        self.charts_btn.setText(picture if compact else f"{picture}  {word}")
+        self.charts_btn.setText("📄  Invoices" if shown else "📈  Charts")
         self.charts_btn.setToolTip("Go back to the list of your invoices (Ctrl+G)" if shown else
                                    "See your billing as pictures: each month, your best customers and what is overdue (Ctrl+G)")
         self.charts_btn.setAccessibleName("Show the list of invoices" if shown else "Show the charts")
@@ -22653,7 +22655,7 @@ class DashboardFrame(QWidget):
             self.charts_view.set_figures(self.db_manager.get_chart_figures())
         except Exception as exc:
             logger.error("Could not work out the figures for the charts: %s", exc, exc_info=True)
-            self.charts_view.show_problem("The charts could not be drawn just now. Press Refresh to try again.")
+            self.charts_view.show_problem("The charts could not be drawn just now. Press Ctrl+R to try again.")
             self._charts_stale = True
         else:
             self._charts_stale = False
@@ -22963,7 +22965,7 @@ class DashboardFrame(QWidget):
         # Every button that can kick off a bulk-scale operation -- disabled together while one is
         # running (see _start_bulk_op()/_end_bulk_op()), so the user can never have two running at once
         # and always has a clear, consistent signal that one currently is.
-        self._bulk_buttons = self._bulk_group + [self.export_csv_btn]
+        self._bulk_buttons = self._bulk_group + [self.export_action]
 
         for b in self._single_buttons + self._bulk_group:
             row.addSpacing(4)
@@ -23785,8 +23787,8 @@ class DashboardFrame(QWidget):
                               self._bulk_export_work_factory(path, None), self._on_bulk_export_done)
 
     def _act_refresh(self):
-        """Reloads the invoice list and summary stats from the database -- used by both the Refresh
-        button and Ctrl+R. This is the same query _populate()/_update_stats() already run on every
+        """Reloads the invoice list and summary stats from the database -- used by both Refresh (in the More
+        menu) and Ctrl+R. This is the same query _populate()/_update_stats() already run on every
         navigation; refresh just triggers it on demand (e.g. after editing data outside the app, or just
         to be sure the numbers are current) without changing which page or filter is active."""
         self._populate()
@@ -23803,7 +23805,7 @@ class DashboardFrame(QWidget):
         self.search_entry.selectAll()
 
     def refresh(self):
-        """Ctrl+R: reload the invoice list and stats, exactly like the Refresh button."""
+        """Ctrl+R: reload the invoice list and stats, exactly like Refresh in the More menu."""
         self._act_refresh()
 
     def _list_is_showing(self, what: str) -> bool:
@@ -24808,6 +24810,7 @@ class InvoiceFormFrame(QWidget):
         self._filled: Dict[str, Tuple[Any, Any]] = {}     # what a picked customer put in a box: (what it held before, what it was given)
         self._bill_on = False            # a Bill of Supply is chosen (so that switching back can bring GST back)
         self._gst_before_bill = True     # ... and whether GST was on before it was chosen
+        self._parts: Dict[str, FoldCard] = {}     # the optional parts that can be folded away, by name
         self._build()
 
     # ------------------------------------------------------------------ #
@@ -24875,8 +24878,8 @@ class InvoiceFormFrame(QWidget):
         self._section_print_notes(self.body_layout)
         self._section_notes(self.body_layout)
         self._section_totals(self.body_layout)
-        self._section_save_bar(self.body_layout)
         self.body_layout.addStretch()
+        self._build_footer(outer)                # the total and Save stay in view under the scrolling form
         name_fields_from_captions(self)
         self._restore_tab_order()
 
@@ -24890,6 +24893,13 @@ class InvoiceFormFrame(QWidget):
         lay.addWidget(make_label(title, "h2"))
         lay.addSpacing(10)
         return frame, lay
+
+    def _fold_card(self, key: str, title: str) -> Tuple[FoldCard, QVBoxLayout]:
+        """The card of an optional part of the form: folded to its title until it holds something, or the person opens it."""
+        card = FoldCard(title)
+        card.chosen.connect(lambda opened, key=key: self._on_part_chosen(key, opened))
+        self._parts[key] = card
+        return card, card.body_layout
 
     @staticmethod
     def _labeled(text: str, widget: QWidget, label_width: int = 140) -> QWidget:
@@ -25037,8 +25047,13 @@ class InvoiceFormFrame(QWidget):
                                        "Settings > Invoice Design.")
         guard_wheel(self.template_combo)
         self._fill_template_combo()
+        look = FoldCard("Print look and paper", framed=False)
+        look.chosen.connect(lambda opened: self._on_part_chosen("look", opened))
+        look.body_layout.setSpacing(8)
+        self._parts["look"] = look
+        lay.addWidget(look)
         self._look_row = self._labeled("Invoice Look", self.template_combo)
-        lay.addWidget(self._look_row)
+        look.body_layout.addWidget(self._look_row)
 
         self.paper_combo = QComboBox()
         self.paper_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -25048,7 +25063,7 @@ class InvoiceFormFrame(QWidget):
         guard_wheel(self.paper_combo)
         self._fill_paper_combo()
         self._paper_row = self._labeled("Paper Size", self.paper_combo)
-        lay.addWidget(self._paper_row)
+        look.body_layout.addWidget(self._paper_row)
 
         self.watermark_combo = QComboBox()
         self.watermark_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -25058,7 +25073,7 @@ class InvoiceFormFrame(QWidget):
         guard_wheel(self.watermark_combo)
         self._fill_watermark_combo()
         self._watermark_row = self._labeled("Status Watermark", self.watermark_combo)
-        lay.addWidget(self._watermark_row)
+        look.body_layout.addWidget(self._watermark_row)
 
         lay.addSpacing(4)
         self.no_charge_toggle = ToggleSwitch("Free of charge (complimentary)")
@@ -25232,7 +25247,7 @@ class InvoiceFormFrame(QWidget):
     def _section_extra(self, parent: QVBoxLayout):
         """One box for each extra detail the person set up in Multi Manager (a booking number, a vehicle number ...). What is
         typed prints with the other details of the document; a box left empty prints nothing."""
-        self._extra_card, lay = self._card("Extra Details")
+        self._extra_card, lay = self._fold_card("extra", "Extra Details")
         self._extra_hint = make_label("", "muted", wrap=True)
         lay.addWidget(self._extra_hint)
         self._extra_grid_host = QWidget()
@@ -25614,7 +25629,7 @@ class InvoiceFormFrame(QWidget):
 
     # ---- Payment History ------------------------------------------------ #
     def _section_payments(self, parent: QVBoxLayout):
-        card, lay = self._card("Payment History")
+        card, lay = self._fold_card("payments", "Payment History")
         self._payments_card = card
         lay.addWidget(make_label("Log each payment received. Status updates automatically.", "muted"))
         lay.addSpacing(6)
@@ -25699,7 +25714,7 @@ class InvoiceFormFrame(QWidget):
 
     # ---- Event & payment plan ------------------------------------------------------------------------------------ #
     def _section_event_plan(self, parent: QVBoxLayout):
-        card, lay = self._card("Event & Payment Plan")
+        card, lay = self._fold_card("event", "Event & Payment Plan")
         self._event_card = card
         lay.setSpacing(8)
         self.event_toggle = ToggleSwitch(f"This {self.NOUN} is for an event")
@@ -25829,7 +25844,7 @@ class InvoiceFormFrame(QWidget):
 
     # ---- Notes & Terms (printed) ------------------------------------------ #
     def _section_print_notes(self, parent: QVBoxLayout):
-        card, lay = self._card("Notes & Terms")
+        card, lay = self._fold_card("print", "Notes & Terms")
         self._print_hint = make_label("Choose what is printed on the invoice, under the totals. A box you leave empty prints nothing.",
                                       "muted", wrap=True)
         lay.addWidget(self._print_hint)
@@ -25917,7 +25932,7 @@ class InvoiceFormFrame(QWidget):
 
     # ---- Notes ------------------------------------------------------------ #
     def _section_notes(self, parent: QVBoxLayout):
-        card, lay = self._card("Internal Notes")
+        card, lay = self._fold_card("notes", "Internal Notes")
         self._notes_hint = make_label("Visible only inside Vyaprix — never printed on the invoice PDF.", "muted")
         lay.addWidget(self._notes_hint)
         lay.addSpacing(6)
@@ -25975,18 +25990,161 @@ class InvoiceFormFrame(QWidget):
             self._tax_pool.append(row)
         return self._tax_pool[index]
 
-    def _section_save_bar(self, parent: QVBoxLayout):
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 4, 0, 12)
-        row.addStretch()
+    # ---- The bar under the form: the total and Save, always in view ------------------------------------------- #
+    def _build_footer(self, outer: QVBoxLayout):
+        self.footer = QFrame()
+        self.footer.setProperty("role", "footer")
+        row = QHBoxLayout(self.footer)
+        row.setContentsMargins(24, 8, 24, 10)
+        row.setSpacing(10)
+        figures = QVBoxLayout()
+        figures.setSpacing(0)
+        line = QHBoxLayout()
+        line.setSpacing(14)
+        self._foot_caption = make_label("Grand Total:", "muted")
+        line.addWidget(self._foot_caption)
+        self._foot_note = make_elided_label("")                 # what is still to be paid (or can still be credited)
+        line.addWidget(self._foot_note, 1)
+        figures.addLayout(line)
+        self._foot_total = make_label("", "stat-value")
+        figures.addWidget(self._foot_total)
+        row.addLayout(figures, 1)
         self.save_btn = make_button("💾  Save Invoice  (Ctrl+S)", "success", self._save, tooltip="Save this invoice (Ctrl+S)",
                                     min_height=40)
         row.addWidget(self.save_btn)
-        row.addSpacing(8)
-        self.back_btn = make_button("←  Back to Invoices  (Esc)", "secondary", self._go_back,
+        self.back_btn = make_button("←  Back  (Esc)", "secondary-outline", self._go_back,
                                     tooltip="Return to the invoice list (Esc). Unsaved changes will ask first.", min_height=40)
         row.addWidget(self.back_btn)
-        parent.addLayout(row)
+        outer.addWidget(self.footer)
+
+    def _footer_note(self) -> Tuple[str, str]:
+        """The few words beside the total in the bar under the form, and their colour: what is still to be paid."""
+        if self.row_balance.isHidden():
+            return "", "muted"
+        tone = str(self.row_balance.value.property("tone") or "muted")
+        return f"{self.row_balance.label.text()} {self.row_balance.value.text()}", tone
+
+    def _sync_footer(self) -> None:
+        """The bar under the form shows the same total as the totals box; the folded parts say what they hold."""
+        self._foot_caption.setText(self.row_grand_total.label.text())
+        self._foot_total.setText(self.row_grand_total.value.text())
+        text, tone = self._footer_note()
+        self._foot_note.setText(text)
+        self._foot_note.setVisible(bool(text))
+        _retone(self._foot_note, tone)
+        self._refresh_part_summaries()
+
+    # ---- the optional parts: folded until they hold something ---------------------------------------------------- #
+    def _default_terms(self) -> str:
+        return str(CONFIG.get("pdf_settings", {}).get("default_terms", "") or "").replace("\r\n", "\n").strip()
+
+    def _stamp_chosen(self) -> bool:
+        return (self.watermark_combo.currentData() or WATERMARK_DEFAULT) != WATERMARK_DEFAULT
+
+    def _part_filled(self, key: str) -> bool:
+        """Whether an optional part holds something that a blank document would not have, so that it has to be in view."""
+        if key == "look":
+            return bool(self.template_combo.currentData() or self.paper_combo.currentData() or self._stamp_chosen())
+        if key == "extra":
+            usual = {label.casefold(): text.strip() for label, text in extra_detail_entries()}
+            return any(box.text().strip() not in ("", usual.get(label.casefold(), "")) for label, box in self._extra_edits)
+        if key == "event":
+            return self.event_toggle.isChecked() or bool(self._plan)
+        if key == "payments":
+            return bool(self.payment_rows)
+        if key == "print":
+            return bool(self.customer_notes_text.toPlainText().strip()
+                        or self.terms_text.toPlainText().strip() not in ("", self._default_terms())
+                        or (self.print_extras_combo.currentData() or "both") != "both")
+        return key == "notes" and bool(self.notes_text.toPlainText().strip())
+
+    def _part_summary(self, key: str) -> str:
+        """The line beside a folded part: what is inside it."""
+        if key == "look":
+            said = [combo.currentText() for combo in (self.template_combo, self.paper_combo) if combo.currentData()]
+            if self._stamp_chosen():
+                said.append(f"stamp {self.watermark_combo.currentText().lower()}")
+            return ", ".join(said) or "As set in Settings"
+        if key == "extra":
+            if not self._extra_edits:
+                return "None set up yet"
+            filled = [f"{label}: {box.text().strip()}" for label, box in self._extra_edits if box.text().strip()]
+            return "  ·  ".join(filled) or "Not filled in: " + ", ".join(label for label, _box in self._extra_edits)
+        if key == "event":
+            said = []
+            if self.event_toggle.isChecked():
+                venue = " ".join(self.event_venue_entry.text().split())
+                said.append(f"Event on {day_text(date_edit_db(self.event_date_edit))}" + (f" at {venue}" if venue else ""))
+            if self._plan and not self.no_charge_toggle.isChecked():
+                said.append(f"payment plan in {len(self._plan)} part{'' if len(self._plan) == 1 else 's'}")
+            return ", ".join(said) or "No event and no payment plan"
+        if key == "payments":
+            entered = [row.values() for row in self.payment_rows]
+            if not entered:
+                return "No payment recorded yet"
+            paid, tds = sum(v["amount"] for v in entered), sum(v["tds"] for v in entered)
+            text = f"{len(entered)} payment{'' if len(entered) == 1 else 's'}: {fmt_money(paid)}"
+            return text + (f" and {fmt_money(tds)} TDS" if tds > 0 else "")
+        if key == "print":
+            choice = self.print_extras_combo.currentData() or "both"
+            terms = self.terms_text.toPlainText().strip()
+            said = []
+            if choice in ("both", "notes") and self.customer_notes_text.toPlainText().strip():
+                said.append("your note")
+            if choice in ("both", "terms") and terms:
+                said.append("your usual terms" if terms == self._default_terms() else "terms")
+            return "Prints " + " and ".join(said) if said else "Prints no note or terms"
+        first = next((line.strip() for line in self.notes_text.toPlainText().splitlines() if line.strip()), "")
+        return first or "Nothing written"
+
+    def _refresh_part_summaries(self) -> None:
+        for key, part in self._parts.items():
+            part.set_summary(self._part_summary(key))
+
+    def _kept_open(self) -> Set[str]:
+        """The optional parts the person likes to have open (as they left them)."""
+        kept = CONFIG.get("form_parts_open")
+        return {str(key) for key in kept} if isinstance(kept, list) else set()
+
+    def _open_parts(self) -> None:
+        """Opens the optional parts that hold something and the ones the person keeps open, and folds the others."""
+        kept = self._kept_open()
+        for key, part in self._parts.items():
+            part.set_open(key in kept or self._part_filled(key))
+        self._refresh_part_summaries()
+
+    def _on_part_chosen(self, key: str, opened: bool) -> None:
+        """The person opened or closed an optional part: it stays that way for the next document too."""
+        self._refresh_part_summaries()
+        try:
+            config = load_config()
+            kept = {str(k) for k in config.get("form_parts_open") or []}
+            if opened:
+                kept.add(key)
+            else:
+                kept.discard(key)
+            config["form_parts_open"] = sorted(kept)
+            save_config(config)
+        except Exception:
+            logger.warning("Could not remember which parts of the form are open", exc_info=True)
+        if opened:
+            QTimer.singleShot(0, lambda: self._reveal_part(self._parts[key]))
+
+    def _reveal_part(self, part: QWidget) -> None:
+        """Scrolls so that a part just opened is seen: all of it when it fits on the screen, else from its top."""
+        if not part.isVisible():
+            return
+        QCoreApplication.sendPostedEvents(None, int(QEvent.Type.LayoutRequest))
+        bar = self.scroll.verticalScrollBar()
+        top = part.mapTo(self.scroll.widget(), QPoint(0, 0)).y()
+        beyond = top + part.height() + 12 - (bar.value() + self.scroll.viewport().height())
+        if beyond > 0:
+            bar.setValue(bar.value() + max(0, min(beyond, top - 12 - bar.value())))
+
+    def _show_part(self, key: str, field: QWidget) -> None:
+        """Opens a part and goes to a field in it (something there has to be put right)."""
+        self._parts[key].set_open(True)
+        self._show_row(field)
 
     def _go_back(self):
         self.controller.show_frame(DashboardFrame)
@@ -25998,21 +26156,22 @@ class InvoiceFormFrame(QWidget):
             self.top_back_btn, self.client_edit, self.client_contact_text, self.client_gstin_entry,
             self.your_name_entry, self.your_contact_text,
             self.series_combo, self.invoice_number_entry, self.invoice_date_edit, self.due_combo, self.due_date_edit,
-            self.payment_terms_entry, self.po_entry, self.template_combo, self.paper_combo, self.watermark_combo,
-            self.no_charge_toggle, self.show_qr_toggle, self.reverse_toggle,
+            self.payment_terms_entry, self.po_entry, self._parts["look"].head_btn, self.template_combo, self.paper_combo,
+            self.watermark_combo, self.no_charge_toggle, self.show_qr_toggle, self.reverse_toggle,
             self.bill_kind_combo, self.gst_toggle, self.tax_mode_combo, self.tax_rate_entry, self.gst_type_combo,
             self.place_combo, self.global_discount_entry, self.disc_type_combo, self.round_off_toggle,
+            self._parts["extra"].head_btn,
         ]
         chain.extend(box for _label, box in self._extra_edits)
         for r in self.item_rows:
             chain.extend(r.focus_widgets())
         chain.append(self.add_item_btn)
-        chain.extend([self.event_toggle, self.event_date_edit, self.event_venue_entry, self.plan_btn, self.plan_remove_btn,
-                      self.tds_toggle])
+        chain.extend([self._parts["event"].head_btn, self.event_toggle, self.event_date_edit, self.event_venue_entry,
+                      self.plan_btn, self.plan_remove_btn, self._parts["payments"].head_btn, self.tds_toggle])
         for r in self.payment_rows:
             chain.extend(r.focus_widgets())
-        chain.extend([self.add_payment_btn, self.print_extras_combo, self.customer_notes_text, self.terms_text,
-                      self.notes_text, self.save_btn, self.back_btn])
+        chain.extend([self.add_payment_btn, self._parts["print"].head_btn, self.print_extras_combo, self.customer_notes_text,
+                      self.terms_text, self._parts["notes"].head_btn, self.notes_text, self.save_btn, self.back_btn])
         for first, second in zip(chain, chain[1:]):
             QWidget.setTabOrder(first, second)
 
@@ -26347,6 +26506,7 @@ class InvoiceFormFrame(QWidget):
             self._set_badge(STATUS_DISPLAY_LABELS[InvoiceStatus.COMPLIMENTARY.value], STATUS_TONES["Complimentary"])
             self._grand_total_now = 0.0
             self._refresh_plan_summary(0.0)
+            self._sync_footer()
             return
 
         items    = self._filled_items()
@@ -26453,6 +26613,7 @@ class InvoiceFormFrame(QWidget):
         # compute_payment_status() just returned, so the badge can never disagree with the numbers above it.
         self._set_badge(STATUS_DISPLAY_LABELS.get(status, status.upper()), STATUS_TONES.get(status, "secondary"))
         self._refresh_plan_summary(totals["grand_total"])
+        self._sync_footer()
 
     # ------------------------------------------------------------------ #
     #  Page life-cycle
@@ -26494,6 +26655,7 @@ class InvoiceFormFrame(QWidget):
         self._recalc_totals()
         self._initial_snapshot = self._snapshot()      # (of a blank invoice: what a brought-back draft is compared with)
         self._offer_draft()
+        self._open_parts()                             # (after the draft: what it brought back is in view)
         self.scroll.verticalScrollBar().setValue(0)
         QTimer.singleShot(0, self._focus_first_field)
 
@@ -26836,12 +26998,14 @@ class InvoiceFormFrame(QWidget):
             for number, row in enumerate(self.payment_rows, start=1):
                 p = row.values()
                 if p["amount"] > 0 and (problem := payment_reference_problem(p["mode"], p["reference"])):
+                    self._show_part("payments", row.reference_edit)
                     return self._error("Check the payment details", f"Payment {number}: {problem}")
             payments = [p for p in self._collect_payments() if p["amount"] > 0 or p["tds"] > 0]
 
         event_on = self.HAS_EVENT_AND_PLAN and self.event_toggle.isChecked()
         plan = [] if (no_charge or not self.HAS_EVENT_AND_PLAN) else plan_fit(self._plan, self._current_total())
         if plan and (earliest := min((s["due"] for s in plan if s["due"]), default="")) and earliest < inv_date:
+            self._show_part("event", self.plan_btn)
             return self._error("Please Check",
                                f"The payment plan has an instalment due on {day_text(earliest)}, before the {noun} date "
                                f"({day_text(inv_date)}). Open the payment plan and change that date, or change the {noun} date.")
@@ -26977,8 +27141,8 @@ class QuotationFormFrame(InvoiceFormFrame):
     def _make_it_a_quotation_form(self) -> None:
         """Gives the invoice form its quotation wording and takes away what an offer does not have."""
         back_tip = "Return to the quotation list (Esc). Unsaved changes will ask first."
+        self.top_back_btn.setText("←  Back to Quotations  (Esc)")
         for button in (self.top_back_btn, self.back_btn):
-            button.setText("←  Back to Quotations  (Esc)")
             button.setToolTip(back_tip)
         self.title_lbl.setText("New Quotation")
         self.save_btn.setText("💾  Save Quotation  (Ctrl+S)")
@@ -27094,6 +27258,7 @@ class QuotationFormFrame(InvoiceFormFrame):
             self._set_badge(self._quote_shown.upper(), QUOTE_TONES.get(self._quote_shown, "secondary"))
         else:
             self._set_badge("", "secondary")
+        self._sync_footer()
 
 
 class RecurringFormFrame(InvoiceFormFrame):
@@ -27128,8 +27293,8 @@ class RecurringFormFrame(InvoiceFormFrame):
         """Gives the invoice form its recurring wording, takes away what a standing order does not have, and adds how often
         it repeats and when it stops."""
         back_tip = "Return to the recurring invoices (Esc). Unsaved changes will ask first."
+        self.top_back_btn.setText("←  Back to Recurring Invoices  (Esc)")
         for button in (self.top_back_btn, self.back_btn):
-            button.setText("←  Back to Recurring Invoices  (Esc)")
             button.setToolTip(back_tip)
         self.title_lbl.setText("New Recurring Invoice")
         self.save_btn.setText("💾  Save Recurring Invoice  (Ctrl+S)")
@@ -27473,6 +27638,7 @@ class RecurringFormFrame(InvoiceFormFrame):
         status = self._rec_status or ""
         self._set_badge(status.upper(), RECURRING_TONES.get(status, "secondary"))
         self._refresh_schedule()
+        self._sync_footer()
 
 
 class CreditNoteFormFrame(InvoiceFormFrame):
@@ -27504,8 +27670,8 @@ class CreditNoteFormFrame(InvoiceFormFrame):
         """Gives the invoice form its credit note wording, takes away what a credit note does not have, and adds the invoice
         it is for, the reason, and how much can still be credited."""
         back_tip = "Return to the credit notes (Esc). Unsaved changes will ask first."
+        self.top_back_btn.setText("←  Back to Credit Notes  (Esc)")
         for button in (self.top_back_btn, self.back_btn):
-            button.setText("←  Back to Credit Notes  (Esc)")
             button.setToolTip(back_tip)
         self.title_lbl.setText("New Credit Note")
         self.save_btn.setText("💾  Save Credit Note  (Ctrl+S)")
@@ -27703,6 +27869,15 @@ class CreditNoteFormFrame(InvoiceFormFrame):
         self.row_balance.setVisible(False)
         self._set_badge("", "secondary")
         self._update_room_note()
+        self._sync_footer()
+
+    def _footer_note(self) -> Tuple[str, str]:
+        """Beside the total: how much of the invoice can still be credited (in red when this credit note is more)."""
+        if not self._against:
+            return "", "muted"
+        if round(self._total_now(), 2) > round(self._room, 2):
+            return f"More than the {fmt_money(self._room)} that can still be credited", "danger"
+        return f"Up to {fmt_money(self._room)} can still be credited", "muted"
 
     def _update_room_note(self) -> None:
         """Under the reason: how much of the invoice can still be credited -- in red when this credit note is more."""
